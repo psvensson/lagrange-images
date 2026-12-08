@@ -296,3 +296,30 @@ test('upgrade planning is three-state reconciliation intent and detach never mea
   assert.equal(Object.hasOwn(detached, 'delete'), false);
   assert.equal(Object.hasOwn(detached, 'destroy'), false);
 });
+
+test('release dependency identity is an opaque pair, not delimiter-joined text', () => {
+  const project = projectFixture();
+  const profile = createDeploymentProfile({project, profileId: 'runtime', members: ['service/api']});
+  const materializations = {
+    'service/api': {representation: 'wasm-component/v1', contentIdentity: 'sha256:component'},
+  };
+  const make = (dependencies) => createProjectReleaseManifest({project, profile, materializations, dependencies});
+  // Both are individually accepted v1 opaque identities, but the previous
+  // NUL-joined key falsely identifies them as the same dependency.
+  const a = {projectId: 'a', releaseId: 'b\u0000c'};
+  const b = {projectId: 'a\u0000b', releaseId: 'c'};
+  assert.deepEqual(make([a]).dependencies, [a]);
+  assert.deepEqual(make([b]).dependencies, [b]);
+  const combined = make([a, b]);
+  assert.deepEqual(combined.dependencies, [a, b]);
+  assert.equal(make([b, a]).releaseId, combined.releaseId);
+  assert.deepEqual(normalizeProjectReleaseManifest(JSON.parse(JSON.stringify(combined))), combined);
+  assert.notEqual(make([a]).releaseId, combined.releaseId);
+  assert.notEqual(make([b]).releaseId, combined.releaseId);
+  assert.throws(() => make([a, b, {...a}]), /duplicate Project release dependency/);
+  assert.throws(() => make([{projectId: project.projectId, releaseId: 'sha256:previous'}]), /must not depend directly/);
+  // Distinct releases of the same dependency Project remain declarations;
+  // the future managed admission owner, not this model, decides satisfiability.
+  const revisions = [{projectId: 'shared', releaseId: 'v1'}, {projectId: 'shared', releaseId: 'v2'}];
+  assert.deepEqual(make(revisions).dependencies, revisions);
+});
