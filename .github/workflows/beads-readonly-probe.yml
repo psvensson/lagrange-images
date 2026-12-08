@@ -61,6 +61,23 @@ jobs:
           fi
           node -e 'if(!Array.isArray(require(process.argv[1]))) process.exit(1)' "$RUNNER_TEMP/beads-ready.json"
           echo "BEADS_PROBE ready-readable"
+          # Allowlisted existing IDs only, and only routing metadata (no descriptions, names or notes).
+          for issue in lagrange-images-0pxf lagrange-images-0pxf.4 lagrange-images-0pxf.12 lagrange-images-ba4c lagrange-images-17wm lagrange-images-f5kd; do
+            if ! timeout 30 "$bd" show "$issue" --json >"$RUNNER_TEMP/beads-status.json" 2>"$RUNNER_TEMP/beads-status.err"; then
+              echo "BEADS_STATUS unavailable $issue"
+              continue
+            fi
+            node -e 'const v=require(process.argv[1]); const x=(Array.isArray(v)?v:[v]).find(x=>x && x.id===process.argv[2]); if(!x) process.exit(1); console.log("BEADS_STATUS "+JSON.stringify({id:x.id,status:x.status,priority:x.priority,type:x.issue_type??x.type}));' "$RUNNER_TEMP/beads-status.json" "$issue"
+          done
+          # Find possible overlapping work without disclosing task contents.
+          for keyword in "self-host" "self-use" "installable service" "decision allocation" "development environment"; do
+            if ! timeout 30 "$bd" list --all --limit 0 --title-contains "$keyword" --json >"$RUNNER_TEMP/beads-match.json" 2>"$RUNNER_TEMP/beads-match.err"; then
+              echo "BEADS_MATCH unavailable"
+              continue
+            fi
+            node -e 'const v=require(process.argv[1]); if(!Array.isArray(v)) process.exit(1); const rows=v.filter(x=>x&&/^lagrange-images-[a-zA-Z0-9.]+$/.test(x.id)).slice(0,40).map(x=>({id:x.id,status:x.status,priority:x.priority})); console.log("BEADS_MATCH "+JSON.stringify({keyword:process.argv[2],rows}));' "$RUNNER_TEMP/beads-match.json" "$keyword"
+          done
+          rm -f "$RUNNER_TEMP/beads-status.json" "$RUNNER_TEMP/beads-status.err" "$RUNNER_TEMP/beads-match.json" "$RUNNER_TEMP/beads-match.err"
           git ls-remote --exit-code origin refs/dolt/data >"$RUNNER_TEMP/beads-remote-ref-after"
           if cmp -s "$RUNNER_TEMP/beads-remote-ref" "$RUNNER_TEMP/beads-remote-ref-after"; then
             echo "BEADS_PROBE remote-ref-unchanged"
