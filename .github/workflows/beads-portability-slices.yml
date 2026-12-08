@@ -1,0 +1,130 @@
+# One-time, source-bound task-graph reconciliation. Do not merge this diagnostic branch.
+name: Reconcile native portability source and infrastructure slices
+on:
+  push:
+    branches: [agent/beads-portability-slices-20261208]
+permissions:
+  contents: write
+concurrency:
+  group: beads-portability-slices-20261208
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.repository == 'psvensson/lagrange-images' && github.ref == 'refs/heads/agent/beads-portability-slices-20261208'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      BEADS_ACTOR: 'images-editable-portability'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read authoritative remote and verify fixed preconditions
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git remote get-url origin)" = "https://github.com/psvensson/lagrange-images"
+          node -e 'if (require("./package.json").devDependencies["@beads/bd"] !== "1.2.2") process.exit(1)'
+          node -e 'const m=require("./.beads/metadata.json"); if(m.dolt_mode!=="embedded" || m.project_id!=="3874351b-29f1-4999-a2d9-4d4bdb4b6777") process.exit(1)'
+          grep -Fx 'sync.remote: "git+https://github.com/psvensson/lagrange-images"' .beads/config.yaml >/dev/null
+          ref="$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)"
+          test "$ref" = "5741d90d5d28c022d42227fd58f08e59e39b5a17" || { echo "BEADS_SYNC stale-remote-ref"; exit 1; }
+          archive="$RUNNER_TEMP/beads-1.2.2.tar.gz"
+          mkdir "$RUNNER_TEMP/beads-bin"
+          curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry 2 -fsSL \
+            https://github.com/gastownhall/beads/releases/download/v1.2.2/beads_1.2.2_linux_amd64.tar.gz -o "$archive"
+          echo "8140098a51d3b81d5548d1c5e6db1a2d9930e5d141efe2a4bff7d079c4d321e8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP/beads-bin" bd
+          chmod +x "$RUNNER_TEMP/beads-bin/bd"
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          "$bd" version
+          if ! timeout 180 "$bd" bootstrap --non-interactive >"$RUNNER_TEMP/bootstrap.log" 2>&1; then
+            echo "BEADS_SYNC bootstrap-failed"; exit 1
+          fi
+          timeout 30 "$bd" prime >"$RUNNER_TEMP/prime.log" 2>&1
+          timeout 30 "$bd" ready --json >"$RUNNER_TEMP/ready.json" 2>"$RUNNER_TEMP/ready.err"
+          timeout 30 "$bd" show lagrange-images-mr65 --json >"$RUNNER_TEMP/parent.json" 2>"$RUNNER_TEMP/parent.err"
+          node -e 'const v=require(process.argv[1]);const x=(Array.isArray(v)?v:[v]).find(x=>x.id==="lagrange-images-mr65");if(!x||x.status!=="open"||x.priority!==1)process.exit(1)' "$RUNNER_TEMP/parent.json"
+          for title in "Portable retained method source resolution" "Portable native infrastructure binding"; do
+            timeout 30 "$bd" list --all --limit 0 --title-contains "$title" --json >"$RUNNER_TEMP/duplicates.json" 2>"$RUNNER_TEMP/duplicates.err"
+            node -e 'const v=require(process.argv[1]);if(!Array.isArray(v)||v.length!==0)process.exit(1)' "$RUNNER_TEMP/duplicates.json"
+          done
+          test "$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)" = "$ref"
+          echo "BEADS_SYNC preconditions-satisfied"
+      - name: Record two separate prerequisite slices
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          cat >"$RUNNER_TEMP/source.txt" <<'BEAD'
+          Problem: methodSource returns null after a native Project release is installed even though the retained source text survived. Observed RED in PR #373 exact head 5cea7a58d3927164b6a4ce84ee8351691ea07d3c, run 48069167531, job 147487087571: both neutral and WASM source subtests reached exact retained bytes via existing provenance before failing the methodSource assertion.
+          Owner: Smalltalk class builder methodSource (ADR 0096); authorized browsing remains its existing interaction owner, with class and method-position checks before graph reads. The executable and semantic artifact owners already define their direct derivation edges. No new graph record, new serializer, or blanket metadata preservation.
+          Plan: read only the local native executable artifact, its direct semantic derivation, and that program's single retained Smalltalk source artifact. Require known native representation/language and well-formed direct edges; absent or ambiguous association returns null, never follow a cross-image ref or infer source from a block ID. Do not recurse into nested/prototype or module provenance. Preserve optional source retention and the current public replacement policy, authority and lane guards. Add focused round-trip proof for both lanes, old/unretained source and malformed/decoy edges; preserve frozen #373 as failure evidence for the broader task. Amend ADR 0096 in place to describe the owner refinement. Exact-head tests required before merge. This slice is not kernel recognition, method evolution, Life, or real cluster acceptance.
+          BEAD
+          cat >"$RUNNER_TEMP/kernel.txt" <<'BEAD'
+          Problem: portable native application installation remints Shape/kernel identities and strips metadata. PR #373 run 48069167531 job 147487087571 confirmed kernel discovery, two native Behavior recognizers, and two MethodDictionary recognizers fail despite selected records being installed. No lowering of existing invariants is authorized.
+          Owners: native Smalltalk kernel, Behavior/MethodDictionary, globals and class-state owners; graph bundle owner and existing managed Project installation owner (ADRs 0044, 0049, 0074-0076). Investigate explicit, versioned semantic infrastructure requirements / verified preboundLocalRefs to already-compatible target infrastructure as anticipated in ADR 0075. A target-owned canonical kernel/namespace must be unique; no blind structural or name equality, source ID restore, global metadata preservation, or application-specific importer. Examine fixed locators embedded in semantic code and primitive/namespace/capture references before selecting a contract. Prove compatible prebinding, incompatible/missing refusal before publication, sharing and replay, authority, actual native method dispatch and later authorized replacement with retained source; keep original RED and Life oracle. Decide narrow cross-owner contract in ADR before implementation. This investigation can proceed independently of the method-source slice; full native Life portability requires both. M6 real Core acceptance remains separate. No runtime change or new deployment controller from this task record.
+          BEAD
+          create_task() {
+            local title="$1" file="$2" output="$3"
+            if ! timeout 45 "$bd" create "$title" --type task --priority 1 --description "$(cat "$file")" --deps discovered-from:lagrange-images-mr65 --json >"$output" 2>"$RUNNER_TEMP/create.err"; then
+              echo "BEADS_SYNC local-create-failed"; exit 1
+            fi
+            node -e 'const v=require(process.argv[1]);const x=Array.isArray(v)?v[0]:v;if(!x||!/^lagrange-images-[a-zA-Z0-9.]+$/.test(x.id)||x.priority!==1)process.exit(1); require("fs").writeFileSync(process.argv[2],x.id)' "$output" "$output.id"
+          }
+          create_task "Portable retained method source resolution" "$RUNNER_TEMP/source.txt" "$RUNNER_TEMP/source.json"
+          create_task "Portable native infrastructure binding" "$RUNNER_TEMP/kernel.txt" "$RUNNER_TEMP/kernel.json"
+          source_id="$(cat "$RUNNER_TEMP/source.json.id")"
+          kernel_id="$(cat "$RUNNER_TEMP/kernel.json.id")"
+          timeout 45 "$bd" update "$source_id" --claim --json >"$RUNNER_TEMP/claim.json" 2>"$RUNNER_TEMP/claim.err"
+          for id in "$source_id" "$kernel_id"; do
+            timeout 45 "$bd" dep add lagrange-images-mr65 "$id" --type blocks >"$RUNNER_TEMP/dep.log" 2>&1
+          done
+          echo "BEADS_SYNC local-reconciliation-verified"
+      - name: Publish only through the existing Dolt remote without force
+        shell: bash
+        env:
+          DOLT_REMOTE_USER: x-access-token
+          DOLT_REMOTE_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)" = "5741d90d5d28c022d42227fd58f08e59e39b5a17" || { echo "BEADS_SYNC concurrent-update-refused"; exit 1; }
+          # Ephemeral auth for Git transport only, never persisted to the repository.
+          basic="$(printf '%s' "x-access-token:$DOLT_REMOTE_PASSWORD" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/psvensson/lagrange-images.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          if ! timeout 120 "$RUNNER_TEMP/beads-bin/bd" dolt push --remote origin >"$RUNNER_TEMP/push.log" 2>&1; then
+            echo "BEADS_SYNC push-failed-or-uncertain"; exit 1
+          fi
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 DOLT_REMOTE_PASSWORD DOLT_REMOTE_USER basic
+          ref="$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)"
+          test "$ref" != "5741d90d5d28c022d42227fd58f08e59e39b5a17"
+          echo "BEADS_SYNC remote-advanced $ref"
+      - name: Independently read back from a fresh clone
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          git clone --quiet --depth 1 --branch main https://github.com/psvensson/lagrange-images "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          timeout 180 "$bd" bootstrap --non-interactive >"$RUNNER_TEMP/verify-bootstrap.log" 2>&1
+          for name in source kernel; do
+            id="$(cat "$RUNNER_TEMP/$name.json.id")"
+            timeout 30 "$bd" show "$id" --json >"$RUNNER_TEMP/verified.json" 2>"$RUNNER_TEMP/verified.err"
+            node -e 'const v=require(process.argv[1]);const x=Array.isArray(v)?v[0]:v;const expected=process.argv[3]==="source"?"in_progress":"open";if(!x||x.id!==process.argv[2]||x.priority!==1||x.status!==expected)process.exit(1);console.log("BEADS_VERIFIED "+JSON.stringify({slice:process.argv[3],id:x.id,status:x.status,priority:x.priority}));' "$RUNNER_TEMP/verified.json" "$id" "$name"
+          done
+          timeout 30 "$bd" dep list lagrange-images-mr65 --json >"$RUNNER_TEMP/verified-deps.json" 2>"$RUNNER_TEMP/verified-deps.err"
+          node -e 'const v=require(process.argv[1]);for(const id of process.argv.slice(2)){if(!JSON.stringify(v).includes(id))process.exit(1)} console.log("BEADS_VERIFIED parent dependencies present")' "$RUNNER_TEMP/verified-deps.json" "$(cat "$RUNNER_TEMP/source.json.id")" "$(cat "$RUNNER_TEMP/kernel.json.id")"
+      - name: Discard temporary work-graph contents
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/verify"
+          rm -f "$RUNNER_TEMP/"{bootstrap.log,prime.log,ready.json,ready.err,parent.json,parent.err,duplicates.json,duplicates.err,source.txt,kernel.txt,source.json,source.json.id,kernel.json,kernel.json.id,create.err,claim.json,claim.err,dep.log,push.log,verify-bootstrap.log,verified.json,verified.err,verified-deps.json,verified-deps.err}
