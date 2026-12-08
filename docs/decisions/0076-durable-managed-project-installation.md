@@ -484,3 +484,28 @@ structurally rather than by apology, retry hint or post-hoc scan.
 Ownership/map consequences: the two owner rows from Decision 4 are current in `docs/ownership.md`,
 the graph bundle owner's row includes the preparation seam, and ADR 0073's "durable storage ...
 remains follow-up work" deferral is implemented here.
+
+## Amendment — whole-graph consistency of optional content reuse
+
+The managed installation coordinator's optional reuse discovery compares closed
+root sub-bundles. PR #377 (RED head 953f286e, run 48087022834, node job
+147550171552) demonstrated that two equal individual root closures can have
+different cross-member aliasing from the requested release: install and
+upgrade both split a desired shared child, or collapse distinct children.
+The coordinator must admit each candidate's complete canonical correspondence
+only if it agrees with all previously admitted mappings in both directions
+(bundle-local ID -> target ObjectRef and target ObjectRef -> bundle-local ID).
+A conflicting candidate contributes no mappings. Later roots may conservatively
+be freshly imported while still referring to already admitted shared nodes.
+No search for maximum reuse is required. Member provenance describes the final
+mapping, including roots covered transitively through an admitted closure.
+The bundle owner still prepares and rewrites records, and existing atomic
+publication, opt-in flags, default behavior, content identity and release/head
+semantics are unchanged.
+
+This is graph correspondence integrity, not a proof of semantic equivalence of
+arbitrary mutable target infrastructure, authority, or fencing against target
+mutation between comparison and publication. Those remain separate prerequisites
+for managed native infrastructure binding. The four original counterexamples
+and the transitive-root provenance case are in
+`test/managed-reuse-alias-integrity.test.js`.
