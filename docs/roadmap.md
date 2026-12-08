@@ -66,6 +66,20 @@ The separate decision-workload experiments are retained, but are no longer the
 first application vertical or a dependency of Life/self-use. Revisit them after
 the first useful self-development loop, or on concrete shared semantic pressure.
 
+### Early Library — discover and inspect installable Projects
+
+[ADR 0102](decisions/0102-library-of-immutable-project-releases.md) adds an early
+Library of immutable releases as a forcing tool for Life and self-development.
+Begin with a trusted local catalog and exact-release inspection, using existing
+release validation and installed descriptors. No automatic installation, upgrade
+or execution; no competing manifest or task tracker. Managed admission must
+prove exact dependency and target-generation compatibility, preserve independent
+mutable state, and enforce existing authority. A separate Image is not by itself
+a sandbox. Make the Library a native tool only after this loop is usable, retaining
+independent recovery. Federated authenticated catalogs and bounded acquisition
+follow; reuse established secure-update protocols rather than inventing one.
+The original Life critical path is unchanged; Beads owns task ordering.
+
 ### Priority 1 — real Lagrange integration and distributed proof (~35% of effort)
 
 **First unblock the existing vertical.** Use the exact recovered Life release and original
