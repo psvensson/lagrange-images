@@ -281,7 +281,7 @@ async function authorizedMethodPosition({images, imageId, classRef, selector, re
       // the execution owners' business and stay there.
       method: binding.method,
       // Delegated to the class builder's `methodSource` owner (ADR 0096): returns the durable
-      // `<blockId>:source` (`symmetric-smalltalk/source-v0`) text when retained for this revision,
+      // `symmetric-smalltalk/source-v0` text on the revision's direct semantic derivation edge,
       // or `null` when absent. The browse seam never walks `CodeArtifact.derivedFrom` itself.
       source,
       provenance,
