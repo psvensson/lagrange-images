@@ -4,11 +4,219 @@ This roadmap is deliberately limited to **image/Project semantics, language/exec
 
 The ordering is by architectural pressure, not language popularity. Completed implementation detail belongs in the ADRs and tests; this file preserves the remaining frontier.
 
-## Primary convergence directive
+## Next strategic phase — useful distributed application worlds
+
+The next phase changes the **overall** priority from widening the substrate to proving useful
+applications that combine durable objects, executable behavior, distributed computation, live
+evolution and human/agent collaboration. ADR 0085 remains the language-convergence decision;
+Cuis remains the first independently authored native-import forcing path and a regression
+witness. It is not a mandate to exhaust Cuis compatibility before using the platform.
+
+The intended outcome is an application that can be installed, operated, inspected, changed and
+recovered without reconstructing its identity or state. The same application must be useful to
+ordinary programmatic clients, humans through Object Environment, and authorized agents through
+public semantic operations. The underlying capabilities must remain language- and UI-neutral
+where their semantics genuinely are. No new runtime or wire contract is adopted by this roadmap.
+
+### Evidence boundary at the start of this phase
+
+Keep evidence levels separate:
+
+- Mock and neutral/WASM differential tests establish semantic behavior, not durability.
+- Independent SQLite-backed `LagrangeBackend` runtimes establish adapter semantics, process
+  restart, graph relocation and simulated compute-near-object behavior, not a physical
+  Lagrange cluster's routing, replication, availability or recovery.
+- Real public-package transaction/kernel and shared-server integration witnesses must state
+  their exact dependency, configuration and observed acceptance boundary. Two Images
+  runtimes attached to one server do not establish independently routed multi-node execution.
+- A source checkout, a published package, a multi-process single-host cluster and a physical
+  multi-host cluster are distinct proof environments. Do not promote results between them.
+- Managed Project installation/upgrade inside an Image is not activation, rollout or
+  rollback of a Lagrange service. Graph history is not replay of arbitrary external effects,
+  and compiler resumption is not durable recovery of a suspended activation.
+
+The detailed earlier milestones below preserve their actual witnesses and remain regression
+requirements. Their checked items are not a production-readiness declaration. The first
+unresolved real shared-server Life witness is tracked by `lagrange-images-0pxf.4` (see
+[ADR 0092](decisions/0092-object-residency-placement-and-remote-resolution-owners.md) and
+[runbook](runbook.md)); reconcile held PRs
+[#316](https://github.com/psvensson/lagrange-images/pull/316),
+[#321](https://github.com/psvensson/lagrange-images/pull/321) and
+[#324](https://github.com/psvensson/lagrange-images/pull/324)
+against current main and applicable upstream evidence, rather than blindly rebasing,
+merging or duplicating them.
+
+### First forcing application — a live, distributed decision workload
+
+Use one deliberately small, headless application to drive the next vertical: a versioned
+decision workload over many domain records, with executable rules, independently checkable
+answers, a historical case corpus, candidate rule revisions and an explicit publication step.
+Start with deterministic eligibility or allocation rules, including a real cross-record
+constraint and observable mutation; a synthetic dataset is acceptable for engineering
+qualification, not for proving customer demand. Retain Life as the unchanged-import witness
+rather than modifying it into this new application.
+
+Represent rules, application state, test cases, evidence and notes using existing Project and
+image graph semantics. Keep large tabular datasets in Lagrange's natural storage model when
+that is more appropriate; an Image may refer to them through explicit, authorized interfaces.
+Do not materialize every database row as an image object or introduce a decision-specific
+record kind. Freeze the corpus, input/answer oracle, workload, comparison baseline and
+measurement protocol before optimization. Establish a conventional Core-only baseline so that
+the value and overhead of Images can be measured separately from Core's distributed execution.
+
+A successful vertical should allow an operator to install the application, evaluate decisions
+near their data, inspect a problematic decision, propose a changed rule, test that rule on a
+bounded historical corpus, compare results, approve a revision, and observe new decisions
+without losing existing object identity or confusing old and new behavior. A restart and a
+failure during publication must leave a truthful and recoverable outcome. The same semantics
+should be usable headlessly and eventually through Object Environment and an agent client.
+
+This is an engineering forcing application, not a commitment to a commercial decision product
+or a claim that Images must underlie every Lagrange application. Validate the use case against
+real users, existing products and actual change/evaluation costs before broadening it into a
+product. If a smaller or more credible real workload exposes the same pressures, change the
+forcing application explicitly with evidence rather than building speculative facilities.
+
+### Priority 1 — real Lagrange integration and distributed proof (~35% of effort)
+
+**First unblock the existing vertical.** Use the exact recovered Life release and original
+oracle, the public backend contract and the existing diagnostic ladder. Pin a current,
+applicable Core revision; use the bounded public write round-trip and phase instrumentation
+before attempting the full shared-server witness. Preserve existing semantic assertions,
+time budgets and topology facts. Classify upstream failures at their owner and record a
+source-bound reproducer/dependency; Images must not become a second Core qualification system.
+
+Then prove actual Core-backed restart/recovery and independently routed, multi-host invocation
+using Lagrange's public distributed invocation and host capabilities. The Images locator,
+placement-intent and remote-resolution owners remain responsible for logical graph semantics,
+not physical partition placement, replication, transport, service admission or scheduling.
+Reuse the Core-owned Call Cell / supported native OCI and WASM interfaces; no Images RPC
+network, duplicate cluster locator, or second retry policy.
+
+**Acceptance pressure:** demonstrate the same frozen result and stable ObjectRefs through
+local execution, real shared-server sessions, then actual multi-host execution and restart.
+Exercise interrupted work, lost acknowledgments and duplicate invocation with owner-defined
+idempotency/failure semantics; do not infer exactly-once effects from retries. Include denial
+and revocation checks. For the decision workload, compare local versus placed/batched
+execution at increasing data size/concurrency and available host counts; measure useful
+throughput, p50/p99, CPU, bytes transferred, storage/history amplification and recovery.
+Record physical versus modeled host topology, version identities and oracle results.
+Require bounded semantic work near the data, not a network RPC per object message.
+If the placement overhead does not improve the chosen workload, keep work local and report
+the negative result rather than hiding it. Scale only on measured pressure.
+
+### Priority 2 — deployable Images applications (~20%)
+
+Connect an immutable, verified Project release to an explicitly admitted Lagrange application
+Binding with a compatible, reusable Images execution engine. The existing managed Project
+installation/upgrade owner handles graph materialization, release identity and target
+mapping. Lagrange owns engine/service provisioning, Binding admission, invocation, lifecycle
+and deployment transitions. A new cross-repository interaction must have a single named owner
+and a reviewed public contract before implementation; see [Lagrange integration](lagrange-integration.md).
+
+**Acceptance pressure:** a headless client invokes a named, typed operation from a selected
+release via Core's supported public application path, without embedding a full VM per
+application. Install/retry, incompatible engine version, unauthorized invocation, partial
+deployment and process replacement have explicit outcomes. Prove a second application can
+reuse the engine while preserving authorization and state isolation; do not infer tenancy
+from application namespace labels. Start with one operation and one supported deployment
+mode, then address versioned activation/rollback under Priority 4. A Project ref or release
+must never confer authority.
+
+### Priority 3 — semantic programming for humans and agents (~20%)
+
+Build outward from existing authorized read, version-aware replacement, execution inspection,
+Project/test and graph/history APIs. The first consumer should complete a bounded change to
+the forcing application's rule through semantic operations, without needing private imports,
+raw database access, a shell, or blanket authority. Provide bounded discovery (including
+actual method dependencies and explicitly qualified dynamic-send uncertainty), typed and
+paginated descriptions, revision-pinned reads, explicit conflict results and useful execution
+diagnostics. Distinguish declared, inferred and observed relationships.
+
+Images owns the canonical semantic operations and their authorization at the existing owner
+boundaries. Object Environment owns human presentations, commands and collaboration UX.
+[Lagrange AI](https://github.com/psvensson/lagrange-ai) is a peer service, not an Images
+runtime: it owns model-facing/agent integration, and its MCP adapter may consume the same
+public operations as other clients. Do not duplicate MCP protocol/session management in
+Images, build a general agent host here, or tie an agent's identity to a database partition.
+
+**Acceptance pressure:** a restricted agent or deterministic test client discovers a rule and
+its relevant context, examines a failing case and execution trace, reads an expected revision,
+forks or isolates a candidate, proposes a method change, runs bounded tests, compares the
+results with the oracle, and produces durable evidence for a reviewer. No direct production
+mutation by default: publication is a separate authorized operation. Denied objects, guessed
+refs, stale writes, concurrent conflicting edits, cancelled work and malicious instructions
+in stored data must not expand authority or bypass approval. Reuse normal conflict/branch
+semantics; do not add agent-specific copies. Start read-only, then enable only the smallest
+candidate mutation needed. Evaluate the semantic path against a file/API-based baseline
+on correctness, task completion, information retrieved, cost and operator effort; expand
+only if it is useful.
+
+### Priority 4 — safe live application evolution (~15%)
+
+Advance the existing immutable method revisions, Shape migration, managed Project upgrade and
+graph/frontier semantics into one coherent running-application transition. Define a scoped
+revision/activation contract so that in-flight and new calls cannot accidentally mix
+incompatible method, dependency and data-layout versions. Keep stable object identity and
+explicit migration preconditions. Separate evaluation on historical data, candidate
+publication, activation, schema migration and recovery; none imply the others.
+
+**Acceptance pressure:** evaluate two rule versions over the same pinned corpus, attribute
+answers to the exact rule/artifact, input frontier or explicit input material, relevant
+configuration and external-effect policy, and publish the approved candidate while concurrent
+calls continue under a documented compatibility contract. Prove stale and divergent changes
+are refused, a failed or interrupted migration is recoverable, and restart resolves the
+committed version rather than guessing. Specify whether old behavior can still run, how
+in-flight invocations finish, and what rollback can actually restore. Never promise reversal
+of committed external effects, arbitrary time travel, or lossless downgrade of incompatible
+data. If safe online activation is not yet possible, use a measured, explicit quiescent
+transition instead of concealing the limitation.
+
+### Priority 5 — application-driven language and platform refinement (~10%)
+
+Maintain the Cuis native import path and its real oracle, the native Common Lisp and Rust/
+foreign-component paths, and neutral/WASM agreement. Add language/library/ABI features,
+compiler improvements, indexed queries, batching or cache changes only when the forcing
+application, existing compatibility witness or a demonstrated consumer exposes the missing
+semantic or measured bottleneck. Prefer reusing existing mature external toolchains and
+proven owners. Do not treat general Smalltalk or Common Lisp completeness as a milestone
+for application delivery.
+
+### Collaboration and self-use — expand only from the working vertical
+
+Once the single-candidate workflow is sound, extend it to multiple humans and agents
+working on isolated named frontiers with explicit conflicting revisions, review evidence,
+authorized merges and recovery from stale observations. Try using Images Projects for
+a small real development activity (executable examples, architectural notes, tests and
+review evidence) to generate recurring consumer pressure. Git remains a projection/interop
+path; existing Beads, GitHub review, CI and release authorities are not displaced by an
+experimental self-use workflow. Do not rewrite the Images runtime in itself or build a
+general IDE as part of this phase.
+
+### Sequencing and stop conditions
+
+The percentages above are indicative allocation of effort, not deadlines or quotas.
+Real integration is the critical path. A small decision oracle, a deployment contract
+investigation and a read-only semantic client may proceed independently against pinned
+existing seams while real integration is repaired; their SQLite/local evidence stays local.
+Do not proceed to remote service claims before Core qualification, or to live production
+mutation before version-aware admission, authority and failure behavior are established.
+The first complete vertical is more important than a broad feature inventory.
+
+Before each slice, identify the actual consumer and falsifiable acceptance, name the existing
+subsystem and interaction owners, and create/reconcile the relevant Beads with dependencies.
+Beads is the authoritative work graph; this roadmap is not a parallel task queue. Preserve
+exact-head CI, required real integration, resource/thermal gates and original failure
+receipts. No new authority model, deployment controller, arbitrary language runtime, or
+speculative universal distributed-object abstraction is authorized by this strategy.
+Resume parked horizontal work only when a named consumer, failing witness or measured
+bottleneck changes its premise.
+
+## Primary convergence directive — language compatibility (retained)
 
 ADR 0085 makes **progressive native import of an existing application** the main language-convergence path.
 
-The platform has enough horizontal proof. Do not spend roadmap time accumulating additional foreign-runtime, package-depth or language-spike demonstrations unless they advance this vertical path or expose a concrete generic owner needed by it.
+The platform has enough horizontal proof. Do not spend roadmap time accumulating additional foreign-runtime, package-depth or language-spike demonstrations unless they advance the retained native-import witness, a prioritized application vertical above, or expose a concrete generic owner required by one of them.
 
 Cuis is the first forcing ecosystem:
 
@@ -58,7 +266,7 @@ The substrate already proves:
 
 ## 1. Symmetric Smalltalk substrate
 
-Keep language work here when it is language semantics or execution substrate rather than editor/REPL UX. From ADR 0085 onward, broaden the language primarily under pressure from imported Cuis application code.
+Keep language work here when it is language semantics or execution substrate rather than editor/REPL UX. Under ADR 0085, preserve the native-import path; broaden the language under pressure from imported Cuis code or the prioritized application vertical above.
 
 Next pressures:
 
@@ -375,9 +583,9 @@ M6.3-M6.6 across two independent SQLite-backed `LagrangeBackend` nodes in
 `test/cuis-life-m6-distributed-acceptance.test.js` (while `lagrange-images-0pxf.4` tracks the real
 `lagrange-server` shared-server phase budget):
 
-- [x] run the same M5 application with application objects placed across Lagrange nodes (`test/cuis-life-m6-distributed-acceptance.test.js`: `cells` relocated to node A while `model`, classes and WASM methods remain on node B; survives full two-node SQLite restart and relocates back to node B without identity loss);
+- [x] run the same M5 application with application objects placed across independent SQLite-backed Images adapter nodes (`test/cuis-life-m6-distributed-acceptance.test.js`: `cells` relocated to node A while `model`, classes and WASM methods remain on node B; survives full two-node SQLite restart and relocates back to node B without identity loss);
 - [x] keep placement/routing entirely out of the Cuis importer and application semantics (the exact same installed Life image runs all-local and split across nodes without rebuild or reimport);
-- [x] prove generic Lagrange owners decide object location and execution placement (`ObjectLocator`, `PlacementPolicy`, and `RemoteRecordResolver`);
+- [x] prove generic Images owners decide logical object location and execution placement in the adapter witness (`ObjectLocator`, `PlacementPolicy`, and `RemoteRecordResolver`);
 - [x] measure useful compute-near-object/distributed behavior without rewriting the application as a hand-authored distributed program (`PlacementPolicy.selectExecutionNode` and `PlacementPolicy.dispatchSend` route `LifeModel>>nextState` to the node where the blinker data closure resides, eliminating cross-node per-object reads and writes while producing identical `FROZEN_STATES` transitions in `test/cuis-life-m6-distributed-acceptance.test.js`).
 
 ### Support work, not parallel goals
@@ -444,7 +652,7 @@ transport, membership, replication or consensus:
 - [x] distributed routing for native Blocks and explicitly retained foreign/component boundaries (`selectBlockExecutionNode`, `dispatchApply`, and `relocateBlockClosure` in `src/graph/placement.js`, proven in `test/distributed-callable-placement.test.js`);
 - [x] explicit failure/retry/idempotency semantics (`idempotencyKey` operation deduplication, `PlacementIdempotencyConflictError`, durable relocation replay convergence, and `retry` with locator invalidation in `src/graph/placement.js`, proven in `test/distributed-recovery-idempotency-wasm.test.js`);
 - [x] durable deployment/reconciliation contract for intentionally foreign runtime definitions (`FOREIGN_RUNTIME_PLACEMENT_RECEIPT_V1` and `reconcileForeignRuntimePlacement` in `src/graph/placement.js`, proven in `test/distributed-recovery-idempotency-wasm.test.js`);
-- [x] measured `ctx.call()` / compute-near-object wins using the imported application as a realistic workload (`WORKLOAD_BENCHMARK_REPORT_V1`, `MUTABLE_DOMAIN_CLOSURE_V1`, `discoverMutableDomainClosure`, and `measureComputeNearObjectWorkload` in `src/graph/workload-benchmark.js`, proven on the M5 Life workload in `test/m5-project-closure-workload-benchmark.test.js`).
+- [x] adapter-level compute-near-object measurements using the imported application (not a measured real Core `ctx.call()` win) (`WORKLOAD_BENCHMARK_REPORT_V1`, `MUTABLE_DOMAIN_CLOSURE_V1`, `discoverMutableDomainClosure`, and `measureComputeNearObjectWorkload` in `src/graph/workload-benchmark.js`, proven on the M5 Life workload in `test/m5-project-closure-workload-benchmark.test.js`).
 
 **Cross-project convergence boundary (design direction, not implemented):**
 M6 must consume Lagrange's existing distributed invocation and host-capability
@@ -468,14 +676,14 @@ Authority remains transient execution context. Project structure must not imply 
 
 The native-import path depends on the image graph becoming the authoritative application store:
 
-- [x] real Lagrange process-restart durability proof (multi-process OS restart proof across separate child processes over an on-disk SQLite-backed `LagrangeBackend`, recovering polyglot Smalltalk/Common Lisp classes, Shape-migrated objects, named branches, historical frontier reconstruction, history-safe GC tombstones, and managed Project installations without recompilation, proven in `test/lagrange-process-restart-durability.test.js`);
-- [x] multi-node failure/recovery durability tests (`PLACEMENT_RECOVERY_REPORT_V1` and `reconcileInterruptedRelocations` in `src/graph/placement.js`, healing interrupted relocations and split-brain state across peer backends, proven in `test/distributed-recovery-idempotency-wasm.test.js`);
+- [x] SQLite-backed adapter process-restart durability proof (multi-process OS restart proof across separate child processes over an on-disk SQLite-backed `LagrangeBackend`, recovering polyglot Smalltalk/Common Lisp classes, Shape-migrated objects, named branches, historical frontier reconstruction, history-safe GC tombstones, and managed Project installations without recompilation, proven in `test/lagrange-process-restart-durability.test.js`);
+- [x] independent peer-backend failure/recovery semantic tests (`PLACEMENT_RECOVERY_REPORT_V1` and `reconcileInterruptedRelocations` in `src/graph/placement.js`, healing interrupted relocations and split-brain state across peer backends, proven in `test/distributed-recovery-idempotency-wasm.test.js`);
 - [x] logical snapshot/revision frontiers beyond the first `GraphImageService.frontier()` seam (`createBranch`, `getBranch`, `listBranches`, `advanceBranch`, `deleteBranch`, `forkImageFromFrontier`, `forkImageFromBranch`, `diffBranches`, and `mergeBranches` in `src/graph/branches.js`, proven in `test/branches-working-frontier.test.js`);
 - [x] revision-aware reads (`reconstructImageRecordsAtFrontier` and `diffProjectAtFrontiers` in `src/graph/diff.js` and `src/project/diff.js`, proven in `test/image-project-diff.test.js`);
 - [x] indexed graph reachability and derivation lookup (`buildImageGraphIndex`, `computeReachableImageClosure`, `findOutgoingReferences`, `findIncomingReferences`, `findDerivedArtifacts`, `findArtifactSources`, `findArtifactDependents`, and `findArtifactsByLogicalPath` in `src/graph/reachability.js`, proven in `test/graph-reachability-gc.test.js`);
 - [x] garbage-collection rules respecting history and pinned refs (`discoverDefaultImageRoots`, `planImageGarbageCollection`, `collectUnreachableImageRecords`, and `ImageService.sweepRecords` in `src/graph/reachability.js` and `src/image/graph-image-service.js`, proven in `test/graph-reachability-gc.test.js`);
 - [x] object migration between immutable Shapes when real imported class evolution requires it (`src/object/migration.js`, `evolveSmalltalkClassShape` in `src/language/smalltalk-class-builder.js`, and Common Lisp `defstruct` / CLOS `defclass` shape evolution in `src/language/common-lisp.js`, proven in `test/shape-object-migration.test.js`);
-- [x] measure partitioning/index choices on large application images (`PARTITION_BENCHMARK_REPORT_V1` and `evaluateImagePartitioningAndIndexing` in `src/graph/workload-benchmark.js`, proven on the full native M5 Life application image in `test/m5-project-closure-workload-benchmark.test.js`).
+- [x] initial application-image partitioning/index workload measurement (`PARTITION_BENCHMARK_REPORT_V1` and `evaluateImagePartitioningAndIndexing` in `src/graph/workload-benchmark.js`, proven on the full native M5 Life application image in `test/m5-project-closure-workload-benchmark.test.js`).
 
 Already established: generic graph bundle export/import (ADR 0074), portable Project release materialization (ADR 0075) and durable managed Project installation/recovery (ADR 0076).
 
