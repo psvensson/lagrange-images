@@ -136,7 +136,10 @@ jobs:
           mkdir -p node_modules
           ln -s ../.integration/lagrange node_modules/lagrange-server
       - name: Prove schema and atomic transactions against real Lagrange
-        run: node --test test/lagrange-backend-real.test.js
+        # This fixture starts one embedded node on one actual runner host.
+        # Core 0.4.4 requires explicit seed formation and physical host identity.
+        # Keep the existing replication configuration and assertions unchanged.
+        run: NODE_HOST_ID="$(hostname)" FORMATION_DECLARED_HOST_COUNT=1 node --test test/lagrange-backend-real.test.js
         env:
           LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
 
