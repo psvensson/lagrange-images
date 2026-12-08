@@ -1,5 +1,6 @@
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {bytesToHex, utf8Encode} from '../support/portable-bytes.js';
+import {TupleSet} from '../support/tuple-map.js';
 import {canonicalizeValue, isObjectRef} from '../value/index.js';
 
 const PROJECT_DESCRIPTOR_V1 = 'lagrange-project/v1';
@@ -205,9 +206,9 @@ function normalizeReleaseDependencies(values, projectId) {
     normalizeReleaseDependency(dependency, `Project release dependencies[${index}]`));
   dependencies.sort((a, b) =>
     compareText(a.projectId, b.projectId) || compareText(a.releaseId, b.releaseId));
-  const seen = new Set();
+  const seen = new TupleSet(2);
   for (const dependency of dependencies) {
-    const key = `${dependency.projectId}\u0000${dependency.releaseId}`;
+    const key = [dependency.projectId, dependency.releaseId];
     if (seen.has(key)) throw new TypeError(`duplicate Project release dependency: ${dependency.projectId}/${dependency.releaseId}`);
     seen.add(key);
     if (dependency.projectId === projectId) {
