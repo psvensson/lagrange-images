@@ -59,7 +59,8 @@ import {
   methodDictionarySlots,
   readBehavior,
 } from './smalltalk-kernel.js';
-import {WASM_FUNCTION_V1} from '../code/wasm-artifacts.js';
+import {WASM_FUNCTION_V1, WASM_FUNCTION_V2} from '../code/wasm-artifacts.js';
+import {functionModuleRef} from '../wasm/function-contract.js';
 import {WASM_MODULE_V2, readModuleDescriptor, soleModuleEntry} from '../wasm/module-contract.js';
 import {assembleWasmV1FunctionArtifact} from '../wasm/tree-installer-v1.js';
 import {ensureClassStateCompanion} from './smalltalk-class-state.js';
@@ -2118,12 +2119,48 @@ async function methodSource({images, imageId, blockRef, block = null} = {}) {
     throw new TypeError(`methodSource blockRef must be an unpinned object ref in ${imageId}`);
   }
   const resolvedBlock = block ?? await images.getBlock(imageId, blockRef.objectId);
-  if (!resolvedBlock || resolvedBlock.metadata?.smalltalk !== 'method') return null;
-  const artifact = await images.getCodeArtifact(imageId, `${blockRef.objectId}:source`);
-  if (!artifact || artifact.representation !== SYMMETRIC_SMALLTALK_SOURCE_V0 || artifact.content?.kind !== 'text') {
+  if (resolvedBlock?.kind !== 'block' || resolvedBlock.id !== blockRef.objectId
+    || resolvedBlock.imageId !== imageId) return null;
+
+  // ADR 0096: native source retention already writes a direct semantic -> source
+  // edge. The executable points at that semantic program in its own derivation
+  // contract. Read those explicit edges, not a guessed ID or annotation: portable
+  // bundles remint record IDs and omit metadata. The caller owns authorization
+  // for the resolved method position; this owner never searches other Images or
+  // traverses arbitrary provenance, dependencies, modules or nested prototypes.
+  const readLocalArtifact = async (ref) => {
+    if (!isObjectRef(ref) || ref.imageId !== imageId) return null;
+    const artifact = await images.getCodeArtifact(imageId, ref.objectId);
+    return artifact?.kind === 'code-artifact' && artifact.id === ref.objectId
+      && artifact.imageId === imageId && artifact.languageId === SYMMETRIC_SMALLTALK_ID ? artifact : null;
+  };
+  const code = await readLocalArtifact(resolvedBlock.code);
+  if (!code) return null;
+  const from = code.derivedFrom ?? [];
+  if ([NEUTRAL_EXPRESSION_V0, NEUTRAL_EXPRESSION_V1, NEUTRAL_EXPRESSION_V2].includes(code.representation)) {
+    // compileArtifact has exactly one semantic input.
+    if (from.length !== 1) return null;
+  } else if ([WASM_FUNCTION_V1, WASM_FUNCTION_V2].includes(code.representation)) {
+    // The function-contract owner defines [semantic, module, ...prototypes].
+    // Verify the module edge through its existing accessor, without reading its
+    // implementation or the other derivations.
+    let moduleRef;
+    try {
+      moduleRef = functionModuleRef(code);
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      return null;
+    }
+    if (moduleRef.imageId !== imageId || !isObjectRef(from[1]) || !sameRef(moduleRef, from[1])) return null;
+  } else {
     return null;
   }
-  return artifact.content.value;
+  const semantic = await readLocalArtifact(from[0]);
+  if (!semantic || ![LAGRANGE_CODE_V0, LAGRANGE_CODE_V1, LAGRANGE_CODE_V2].includes(semantic.representation)
+    || semantic.derivedFrom?.length !== 1) return null;
+  const source = await readLocalArtifact(semantic.derivedFrom[0]);
+  if (source?.representation !== SYMMETRIC_SMALLTALK_SOURCE_V0 || source.content?.kind !== 'text') return null;
+  return source.content.value;
 }
 
 export {
