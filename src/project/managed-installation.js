@@ -6,6 +6,7 @@ import {
   prepareGraphBundleImport,
 } from '../graph/bundle.js';
 import {objectRef, textValue} from '../value/index.js';
+import {TupleMap} from '../support/tuple-map.js';
 import {validateProjectReleaseMaterialForRelease} from './graph-release-materialization.js';
 import {
   PROJECT_INSTALLATION_HEAD_SHAPE_ID,
@@ -90,6 +91,7 @@ async function discoverReusableSubgraphBindings({
   crypto,
 } = {}) {
   const preboundLocalRefs = {};
+  const localIdByTarget = new TupleMap(2);
   const reusedMemberKeys = [];
   const reusedInstallationMap = new Map();
   if (!Array.isArray(candidateMembers) || candidateMembers.length === 0) {
@@ -138,7 +140,20 @@ async function discoverReusableSubgraphBindings({
         : candidateExportsByIdentity.get(desiredSub.contentIdentity) ?? null;
 
     if (matchingExport) {
-      reusedMemberKeys.push(member.key);
+      // A matching closure supplies one whole graph correspondence, not an
+      // independent set of reusable values. Its mapping is bijective within
+      // the canonical sub-bundle; overlapping accepted closures must agree
+      // in both directions. Never keep part of a conflicting candidate: that
+      // would retain edges inconsistent with the imported release.
+      const bindings = Object.entries(desiredSub.subLocalToBundleLocal)
+        .map(([subLocalId, bundleLocalId]) => [bundleLocalId, matchingExport.localToSourceRef[subLocalId]]);
+      const compatible = bindings.every(([localId, ref]) => {
+        const previous = preboundLocalRefs[localId];
+        const previousLocalId = localIdByTarget.get([ref.imageId, ref.objectId]);
+        return (!previous || (previous.imageId === ref.imageId && previous.objectId === ref.objectId))
+          && (previousLocalId === undefined || previousLocalId === localId);
+      });
+      if (!compatible) continue;
       if (matchingExport.sourceProjectId && matchingExport.sourceReleaseId) {
         const instKey = `${matchingExport.sourceProjectId}:${matchingExport.sourceReleaseId}`;
         reusedInstallationMap.set(instKey, {
@@ -146,14 +161,19 @@ async function discoverReusableSubgraphBindings({
           releaseId: matchingExport.sourceReleaseId,
         });
       }
-      for (const [subLocalId, bundleLocalId] of Object.entries(desiredSub.subLocalToBundleLocal)) {
-        if (!Object.hasOwn(preboundLocalRefs, bundleLocalId)) {
-          preboundLocalRefs[bundleLocalId] = matchingExport.localToSourceRef[subLocalId];
-        }
+      for (const [localId, ref] of bindings) {
+        preboundLocalRefs[localId] = ref;
+        localIdByTarget.set([ref.imageId, ref.objectId], localId);
       }
     }
   }
 
+  // A member reached through another accepted root is reused even when it
+  // had no independent matching candidate. Report the final correspondence,
+  // not the intermediate matching decisions.
+  for (const member of desiredRelease.members) {
+    if (Object.hasOwn(preboundLocalRefs, desiredBundle.roots[member.key])) reusedMemberKeys.push(member.key);
+  }
   const reusedInstallations = [...reusedInstallationMap.values()].sort((a, b) =>
     a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0,
   );
