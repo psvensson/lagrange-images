@@ -1,11 +1,11 @@
 import {OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
-import {VersionConflictError} from '../backend/backend-contract.js';
+import {VersionConflictError, assertAppendRevision} from '../backend/backend-contract.js';
 import {
   exportGraphBundleWithSourceMap,
   extractSubBundleFromBundle,
   prepareGraphBundleImport,
 } from '../graph/bundle.js';
-import {objectRef, textValue} from '../value/index.js';
+import {canonicalizeValue, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {TupleMap} from '../support/tuple-map.js';
 import {validateProjectReleaseMaterialForRelease} from './graph-release-materialization.js';
 import {
@@ -180,7 +180,106 @@ async function discoverReusableSubgraphBindings({
   return {preboundLocalRefs, reusedMemberKeys, reusedInstallations};
 }
 
-async function installManagedProjectRelease({
+// A transient approval from the trusted host, NOT a catalog wire format,
+// publisher credential, or interpretation of Project member roles.
+function normalizeLocalInfrastructureApproval(approval, targetImageId) {
+  const plain = (value) => value && typeof value === 'object' && !Array.isArray(value)
+    && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+  const fields = ['projectId', 'releaseId', 'targetImageId', 'expectedFrontier', 'requiredRootKeys', 'infrastructureRoots'];
+  if (!plain(approval) || Object.keys(approval).length !== fields.length
+    || fields.some((key) => !Object.hasOwn(approval, key))) {
+    throw new ManagedProjectInstallationError('guarded install requires an explicit local infrastructure approval');
+  }
+  if (approval.targetImageId !== targetImageId) {
+    throw new ManagedProjectInstallationError('approval target Image does not match');
+  }
+  const projectId = requiredText(approval.projectId, 'approved projectId');
+  const releaseId = requiredText(approval.releaseId, 'approved releaseId');
+  const expectedFrontier = assertAppendRevision(approval.expectedFrontier);
+  if (!Array.isArray(approval.requiredRootKeys) || approval.requiredRootKeys.length === 0
+    || Array.from(approval.requiredRootKeys).some((key) => typeof key !== 'string' || key.length === 0)
+    || new Set(approval.requiredRootKeys).size !== approval.requiredRootKeys.length) {
+    throw new ManagedProjectInstallationError('approval requires distinct existing release root keys');
+  }
+  const requiredRootKeys = [...approval.requiredRootKeys].sort();
+  if (!plain(approval.infrastructureRoots)) {
+    throw new ManagedProjectInstallationError('approval infrastructureRoots must be a plain map');
+  }
+  const actualKeys = Object.keys(approval.infrastructureRoots).sort();
+  if (actualKeys.length !== requiredRootKeys.length || actualKeys.some((key, index) => key !== requiredRootKeys[index])) {
+    throw new ManagedProjectInstallationError('approved infrastructure root keys and resolved targets must match exactly');
+  }
+  const infrastructureRoots = Object.fromEntries(requiredRootKeys.map((key) => {
+    const ref = canonicalizeValue(approval.infrastructureRoots[key]);
+    if (!isObjectRef(ref) || ref.imageId !== targetImageId) {
+      throw new ManagedProjectInstallationError('approved infrastructure roots must be unpinned local refs');
+    }
+    return [key, objectRef(ref.imageId, ref.objectId)];
+  }));
+  return deepFreeze({projectId, releaseId, targetImageId, expectedFrontier, requiredRootKeys, infrastructureRoots});
+}
+
+async function deriveApprovedInfrastructureBindings({images, targetImageId, bundle, approval, crypto}) {
+  const required = await extractSubBundleFromBundle({bundle, rootKeys: approval.requiredRootKeys, crypto});
+  const available = await exportGraphBundleWithSourceMap({
+    images,
+    roots: approval.infrastructureRoots,
+    referencePolicy: {classify: (ref) => ref.imageId === targetImageId ? 'internal' : 'external'},
+    crypto,
+  });
+  const availableKeys = Object.keys(available.bundle.roots).sort();
+  if (availableKeys.length !== approval.requiredRootKeys.length
+    || availableKeys.some((key, index) => key !== approval.requiredRootKeys[index])
+    || Object.keys(available.bundle.externals).length !== 0
+    || required.contentIdentity !== available.contentIdentity) {
+    throw new ManagedProjectInstallationError('incompatible infrastructure: complete approved closure differs');
+  }
+  const correspondence = new Map();
+  const targetIds = new Set();
+  for (const [subId, bundleId] of Object.entries(required.subLocalToBundleLocal)) {
+    const ref = available.localToSourceRef[subId];
+    if (!isObjectRef(ref) || ref.imageId !== targetImageId
+      || correspondence.has(bundleId) || targetIds.has(ref.objectId)) {
+      throw new ManagedProjectInstallationError('incompatible infrastructure: nonlocal or non-injective correspondence');
+    }
+    correspondence.set(bundleId, ref);
+    targetIds.add(ref.objectId);
+  }
+  if (correspondence.size !== Object.keys(required.bundle.records).length
+    || targetIds.size !== Object.keys(available.localToSourceRef).length) {
+    throw new ManagedProjectInstallationError('incompatible infrastructure: incomplete correspondence');
+  }
+  const requiredKeys = new Set(approval.requiredRootKeys);
+  const applicationKeys = Object.keys(bundle.roots).filter((key) => !requiredKeys.has(key));
+  if (applicationKeys.length === 0 || applicationKeys.some((key) => correspondence.has(bundle.roots[key]))) {
+    throw new ManagedProjectInstallationError('approved infrastructure must not absorb application member roots');
+  }
+  return {
+    preboundLocalRefs: Object.fromEntries(correspondence),
+    reusedMemberKeys: [...approval.requiredRootKeys],
+    reusedInstallations: [],
+  };
+}
+
+async function installManagedProjectRelease(options = {}) {
+  return await installManagedProjectReleaseInternal(options);
+}
+
+// Trusted local first-install seam. Approval must be supplied by a host that
+// resolved the selected roles under its own policy after observing frontier.
+// No authority is conferred and no automatic refresh, acquire or activation.
+// Installation Shapes must already exist before the approved observation.
+async function installManagedProjectReleaseAtFrontier({images, targetImageId, release, material, approval, crypto} = {}) {
+  requireImages(images);
+  requiredText(targetImageId, 'targetImageId');
+  if (typeof images.frontier !== 'function' || typeof images.createRecordsAtFrontier !== 'function') {
+    throw new ManagedProjectInstallationError('guarded install requires the explicit frontier publication capability');
+  }
+  const approved = normalizeLocalInfrastructureApproval(approval, targetImageId);
+  return await installManagedProjectReleaseInternal({images, targetImageId, release, material, crypto}, approved);
+}
+
+async function installManagedProjectReleaseInternal({
   images,
   targetImageId,
   release,
@@ -188,7 +287,7 @@ async function installManagedProjectRelease({
   reuseExistingInstallations = false,
   provenance = null,
   crypto,
-} = {}) {
+} = {}, approved = null) {
   requireImages(images);
   requiredText(targetImageId, 'targetImageId');
 
@@ -202,6 +301,21 @@ async function installManagedProjectRelease({
     crypto,
   });
 
+  if (approved) {
+    if (approved.projectId !== normalizedRelease.projectId || approved.releaseId !== normalizedRelease.releaseId) {
+      throw new ManagedProjectInstallationError('approval does not match the exact selected Project release');
+    }
+    // This first controlled lane binds a closed local infrastructure closure,
+    // not release dependencies. Refuse declarations until their own exact
+    // dependency admission contract is implemented; never ignore them.
+    if (normalizedRelease.dependencies.length !== 0) {
+      throw new ManagedProjectInstallationError('guarded first install does not yet admit declared release dependencies');
+    }
+    if (await images.frontier(targetImageId) !== approved.expectedFrontier) {
+      throw new ManagedProjectInstallationError('approved target frontier is stale before installation');
+    }
+  }
+
   // The deterministic head is the sole installation witness. Existing state
   // short-circuits before Shape bootstrap, id minting or publication.
   const existing = await readManagedProjectInstallation({
@@ -209,16 +323,28 @@ async function installManagedProjectRelease({
     targetImageId,
     projectId: normalizedRelease.projectId,
   });
-  if (existing) return decideExisting(existing, normalizedRelease);
+  if (existing) {
+    if (approved) {
+      throw new ManagedProjectInstallationError('guarded first install requires an absent installation; read existing state for recovery');
+    }
+    return decideExisting(existing, normalizedRelease);
+  }
 
   // Shapes are harmless schema, never installation state. Their owner handles
-  // concurrent bootstrap and fixed-definition divergence.
-  await ensureInstallationShapes({images, targetImageId});
+  // concurrent bootstrap and fixed-definition divergence. In the approved
+  // lane, bootstrap is a separate trusted operation BEFORE observation.
+  if (!approved) await ensureInstallationShapes({images, targetImageId});
 
   let preboundLocalRefs = {};
   let reusedMemberKeys = [];
   let reusedInstallations = [];
-  if (reuseExistingInstallations && typeof images.listObjects === 'function') {
+  if (approved) {
+    const discovered = await deriveApprovedInfrastructureBindings({
+      images, targetImageId, bundle: validatedMaterial.bundle, approval: approved, crypto,
+    });
+    preboundLocalRefs = discovered.preboundLocalRefs;
+    reusedMemberKeys = discovered.reusedMemberKeys;
+  } else if (reuseExistingInstallations && typeof images.listObjects === 'function') {
     const otherInstallations = await listManagedProjectInstallations({images, targetImageId});
     const candidateMembers = otherInstallations.flatMap((inst) =>
       inst.members.map((m) => ({
@@ -255,7 +381,7 @@ async function installManagedProjectRelease({
   });
   const totalBundleRecords = Object.keys(validatedMaterial.bundle.records).length;
   const installationProvenance =
-    provenance !== null || reuseExistingInstallations
+    provenance !== null || reuseExistingInstallations || approved !== null
       ? deepFreeze({
           format: PROJECT_INSTALLATION_PROVENANCE_V1,
           operation: 'install',
@@ -290,8 +416,14 @@ async function installManagedProjectRelease({
   // conflict on that exact head key is an install race; every other collision or
   // failure propagates unchanged and the batch owner guarantees zero partials.
   try {
-    await images.createRecords(targetImageId, [...plan.recordInputs, ...installationRecords]);
+    const records = [...plan.recordInputs, ...installationRecords];
+    if (approved) {
+      await images.createRecordsAtFrontier(targetImageId, records, approved.expectedFrontier);
+    } else {
+      await images.createRecords(targetImageId, records);
+    }
   } catch (error) {
+    if (approved) throw error; // No automatic reapproval/adopt-winner in this lane.
     const headId = installationHeadObjectId(normalizedRelease.projectId);
     if (!(error instanceof VersionConflictError) || error.key !== headId) throw error;
     const winner = await readManagedProjectInstallation({
@@ -607,5 +739,6 @@ export {
   PROJECT_INSTALLATION_PROVENANCE_V1,
   authorizedUpgradeManagedProjectRelease,
   installManagedProjectRelease,
+  installManagedProjectReleaseAtFrontier,
   upgradeManagedProjectRelease,
 };
