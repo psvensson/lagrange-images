@@ -1,0 +1,106 @@
+# One-time, source-bound task-graph reconciliation. Do not merge this diagnostic branch.
+name: Record published Library and claim input hardening
+on:
+  push:
+    branches: [agent/beads-library-published-hardening-20261208]
+permissions:
+  contents: write
+concurrency:
+  group: beads-library-published-hardening-20261208
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.repository == 'psvensson/lagrange-images' && github.ref == 'refs/heads/agent/beads-library-published-hardening-20261208'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      BEADS_ACTOR: 'images-editable-portability'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read authoritative remote and verify fixed preconditions
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git remote get-url origin)" = "https://github.com/psvensson/lagrange-images"
+          node -e 'if (require("./package.json").devDependencies["@beads/bd"] !== "1.2.2") process.exit(1)'
+          node -e 'const m=require("./.beads/metadata.json"); if(m.dolt_mode!=="embedded" || m.project_id!=="3874351b-29f1-4999-a2d9-4d4bdb4b6777") process.exit(1)'
+          grep -Fx 'sync.remote: "git+https://github.com/psvensson/lagrange-images"' .beads/config.yaml >/dev/null
+          ref="$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)"
+          test "$ref" = "f8ba392a02edd6b3a9c9e8b572112eedc7dac3b0" || { echo "BEADS_SYNC stale-remote-ref"; exit 1; }
+          archive="$RUNNER_TEMP/beads-1.2.2.tar.gz"
+          mkdir "$RUNNER_TEMP/beads-bin"
+          curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry 2 -fsSL \
+            https://github.com/gastownhall/beads/releases/download/v1.2.2/beads_1.2.2_linux_amd64.tar.gz -o "$archive"
+          echo "8140098a51d3b81d5548d1c5e6db1a2d9930e5d141efe2a4bff7d079c4d321e8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP/beads-bin" bd
+          chmod +x "$RUNNER_TEMP/beads-bin/bd"
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          "$bd" version
+          if ! timeout 180 "$bd" bootstrap --non-interactive >"$RUNNER_TEMP/bootstrap.log" 2>&1; then
+            echo "BEADS_SYNC bootstrap-failed"; exit 1
+          fi
+          timeout 30 "$bd" prime >"$RUNNER_TEMP/prime.log" 2>&1
+          timeout 30 "$bd" ready --json >"$RUNNER_TEMP/ready.json" 2>"$RUNNER_TEMP/ready.err"
+          for id in lagrange-images-iqzv lagrange-images-v9sl lagrange-images-1zp2; do
+            timeout 30 "$bd" show "$id" --json >"$RUNNER_TEMP/$id.before.json" 2>"$RUNNER_TEMP/show.err"
+          done
+          node -e 'const fs=require("fs");for(const [id,status] of [["lagrange-images-iqzv","in_progress"],["lagrange-images-v9sl","open"],["lagrange-images-1zp2","in_progress"]]){const v=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/"+id+".before.json"));const x=Array.isArray(v)?v[0]:v;if(!x||x.id!==id||x.status!==status||x.priority!==1)process.exit(1)}'
+          test "$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)" = "$ref"
+          echo "BEADS_SYNC preconditions-satisfied"
+      - name: Reconcile verified work and claim narrow hardening
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          timeout 45 "$bd" update lagrange-images-iqzv --append-notes "Published #380 at d7496a488489cd6873aac1c59ae81b47989d1f7b; exact head 20c4daf19074af5b5ea311f78bdf77e3c8aed92b, run 48111193227, node job 147636377855. All six CI jobs passed; 1988 ordinary passes/43 skips/zero failures, three local Library proofs green. ADR 0102 accepted, discovery-only trusted host, no managed install or remote/authentication claim." --json >"$RUNNER_TEMP/update.json" 2>"$RUNNER_TEMP/update.err"
+          timeout 45 "$bd" close lagrange-images-iqzv --reason "Published local discovery slice #380, all six exact-head checks green." --json >"$RUNNER_TEMP/close.json" 2>"$RUNNER_TEMP/close.err"
+          timeout 45 "$bd" update lagrange-images-1zp2 --append-notes "Release-only Life #379 exact prior head 2a39f61db4f7c1b4a05a225b1b7da837abd6377c run 48111560836 all six passed; 1987 ordinary passes, 43 skips; native Life S1 -> S2 -> S1, 1946/2127 records reused, normal methodSource now passed. No source map sidecar or target recompilation. Reconciled onto published Library main d7496a48 by non-force merge d3bbc28ee31981834b712d15ae08957d8a79354f; tested runtime/test/ADR blobs unchanged; final head CI required. Managed admission and target-version protection remain outstanding." --json >"$RUNNER_TEMP/update.json" 2>"$RUNNER_TEMP/update.err"
+          timeout 45 "$bd" update lagrange-images-v9sl --claim --append-notes "First narrow owner falsifier at d7496a48: Project model accepts opaque non-empty dependency projectId/releaseId text; dedup joins with NUL. Distinct tuples [a,b+NUL+c] and [a+NUL+b,c] have identical old key. Preserve existing opaque declaration semantics, canonical sort and hash of valid v1 manifests. Add test against actual public manifest creation and normalization, retaining genuine duplicate/self-dependency refusal. Use existing TupleSet(2) at Project model owner only after executable RED. Graph owner special-key round-trip investigation remains separate; no untrusted parser/admission claim." --json >"$RUNNER_TEMP/update.json" 2>"$RUNNER_TEMP/update.err"
+          echo "BEADS_SYNC local-reconciliation-verified"
+      - name: Publish only through the existing Dolt remote without force
+        shell: bash
+        env:
+          DOLT_REMOTE_USER: x-access-token
+          DOLT_REMOTE_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)" = "f8ba392a02edd6b3a9c9e8b572112eedc7dac3b0" || { echo "BEADS_SYNC concurrent-update-refused"; exit 1; }
+          # Ephemeral auth for Git transport only, never persisted to the repository.
+          basic="$(printf '%s' "x-access-token:$DOLT_REMOTE_PASSWORD" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/psvensson/lagrange-images.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          if ! timeout 120 "$RUNNER_TEMP/beads-bin/bd" dolt push --remote origin >"$RUNNER_TEMP/push.log" 2>&1; then
+            echo "BEADS_SYNC push-failed-or-uncertain"; exit 1
+          fi
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 DOLT_REMOTE_PASSWORD DOLT_REMOTE_USER basic
+          ref="$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)"
+          test "$ref" != "f8ba392a02edd6b3a9c9e8b572112eedc7dac3b0"
+          echo "BEADS_SYNC remote-advanced $ref"
+      - name: Independently read back from a fresh clone
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          git clone --quiet --depth 1 --branch main https://github.com/psvensson/lagrange-images "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          timeout 180 "$bd" bootstrap --non-interactive >"$RUNNER_TEMP/verify-bootstrap.log" 2>&1
+          for issue in lagrange-images-iqzv lagrange-images-v9sl lagrange-images-1zp2; do
+            timeout 30 "$bd" show "$issue" --json >"$RUNNER_TEMP/verified.json" 2>"$RUNNER_TEMP/verified.err"
+            node -e 'const v=require(process.argv[1]);const x=Array.isArray(v)?v[0]:v;const id=process.argv[2];if(!x||x.id!==id||x.priority!==1||x.status!==(id==="lagrange-images-iqzv"?"closed":"in_progress"))process.exit(1);console.log("BEADS_VERIFIED "+JSON.stringify({id:x.id,status:x.status,priority:x.priority}));' "$RUNNER_TEMP/verified.json" "$issue"
+          done
+      - name: Discard temporary work-graph contents
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/verify"
+          rm -f "$RUNNER_TEMP/"{bootstrap.log,prime.log,ready.json,ready.err,show.err,update.json,update.err,close.json,close.err,push.log,verify-bootstrap.log,verified.json,verified.err}
+          for id in lagrange-images-iqzv lagrange-images-v9sl lagrange-images-1zp2; do rm -f "$RUNNER_TEMP/$id.before.json"; done
