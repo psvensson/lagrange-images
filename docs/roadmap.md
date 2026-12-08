@@ -212,7 +212,7 @@ speculative universal distributed-object abstraction is authorized by this strat
 Resume parked horizontal work only when a named consumer, failing witness or measured
 bottleneck changes its premise.
 
-## Primary convergence directive — language compatibility (retained)
+## Primary convergence directive
 
 ADR 0085 makes **progressive native import of an existing application** the main language-convergence path.
 
