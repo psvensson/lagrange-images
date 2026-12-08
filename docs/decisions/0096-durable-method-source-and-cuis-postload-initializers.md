@@ -1,7 +1,7 @@
 # ADR 0096: Durable native method source, category/provenance association, and Cuis post-load initializers
 
 Status: implemented
-Proven by: test/smalltalk-authorized-browse.test.js, test/smalltalk-builder-recovery.test.js, test/cuis-native-import.test.js, test/smalltalk-msgpack-authentic.test.js
+Proven by: test/smalltalk-authorized-browse.test.js, test/smalltalk-builder-recovery.test.js, test/cuis-native-import.test.js, test/smalltalk-msgpack-authentic.test.js, test/native-method-source-portability.test.js
 
 ## Context
 
@@ -27,3 +27,21 @@ Proven by: test/smalltalk-authorized-browse.test.js, test/smalltalk-builder-reco
 - Callers that opt into `retainSource: true` (or supply `source` to `defineMethods` / `reconcileMethods`) get durable, restart-safe `symmetric-smalltalk/source-v0` method source visible through `authorizedDescribeSmalltalkMethod` and `authorizedReadSmalltalkMethodForUpdate` without turning `smalltalk-browse.js` into a `CodeArtifact` decoder.
 - Existing callers and E1/E3 proofs that do not request `retainSource: true` continue to write zero extra artifacts and observe `source: null`.
 - Cuis packages with `ClassName initialize!` post-load initializers can execute their class-side initializers deterministically as part of native import while arbitrary load-time DoIt expressions remain refused.
+
+## Amendment — retained source after portable graph installation
+
+PR #373 (run 48069167531, job 147487087571) established that both native lanes
+retain the exact source artifact in a closed Project bundle, but the original
+`methodSource` lookup returns null after installation because v1 remints IDs and
+omits metadata. Keep the existing writer, revision identity and graph contract.
+The class builder's source reader now follows only the local native executable's
+direct semantic input (the neutral compiler's single input, or the WASM
+function-contract owner's semantic/module/prototype layout) and that semantic
+artifact's single direct retained-source edge. It requires the known native
+language/representations and matching local record identities. A missing,
+unsupported or ambiguous association returns null; no cross-Image, transitive
+provenance, metadata or derived-ID lookup. The authorized browse seam still
+checks class and logical-method authority before resolution and delegates to this
+owner. No grant, retention default, replacement policy or generic format changes.
+This amendment addresses source association only, not reminted native kernel,
+Behavior/MethodDictionary, guarded replacement or complete Life portability.
