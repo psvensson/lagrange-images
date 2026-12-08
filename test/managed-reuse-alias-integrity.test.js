@@ -111,8 +111,10 @@ for (const mode of ['install', 'upgrade']) {
         // Reuse is explicitly opted in: a reused node may still be shared with
         // the prior installation. The untouched development source never is.
         const child = await read(images, b.slots.child);
-        await images.putObject(targetImageId, {...child, slots: {n: integerValue(19)}},
-          {expectedVersion: child._version});
+        await images.putObject(targetImageId, {
+          id: child.id, shape: child.shape, behavior: child.behavior, metadata: child.metadata,
+          slots: {n: integerValue(19)},
+        }, {expectedVersion: child._version});
         assert.deepEqual((await read(images, a.slots.child)).slots.n, integerValue(shared ? 19 : 7));
         const source = await images.getObject('new-source', shared ? 'child-a' : 'child-b');
         assert.deepEqual(source.slots.n, integerValue(7));
