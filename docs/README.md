@@ -22,6 +22,7 @@ If you are here to change something rather than to understand it, start with:
 
 ## Focused concepts
 
+- [Library of immutable Project releases](decisions/0102-library-of-immutable-project-releases.md) — discovery and inspection separated from publisher trust, managed admission and activation
 - [Value/reference/object model](value-model.md) — tagged Values, refs, shapes and generic objects
 - [Security boundary](security.md) — identity vs authority and capability direction
 - [Lagrange integration](lagrange-integration.md) — backend/distributed integration boundary
