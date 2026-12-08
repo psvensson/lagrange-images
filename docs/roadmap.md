@@ -6,6 +6,8 @@ The ordering is by architectural pressure, not language popularity. Completed im
 
 ## Next strategic phase — useful distributed application worlds
 
+[ADR 0100](decisions/0100-application-driven-distributed-image-worlds.md) records the strategic direction and its relationship to the existing language and distribution decisions.
+
 The next phase changes the **overall** priority from widening the substrate to proving useful
 applications that combine durable objects, executable behavior, distributed computation, live
 evolution and human/agent collaboration. ADR 0085 remains the language-convergence decision;
