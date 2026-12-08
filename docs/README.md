@@ -9,7 +9,7 @@ The top-level README is the quick overview. These docs describe the current mode
 3. [Object-environment boundary](object-environment-boundary.md) — what the higher-level human environment owns
 4. [Language platform](language-platform.md) — how Smalltalk, Rust, Java, Lisp and foreign code fit
 5. [Progressive native import](native-import.md) — how existing applications converge onto native Lagrange classes, methods, objects and storage
-6. [Roadmap](roadmap.md) — remaining image/project/language substrate work, ordered around the native-import path
+6. [Roadmap](roadmap.md) — application-driven priorities, real Core integration and retained native-import regression witnesses
 
 If you are here to change something rather than to understand it, start with:
 
@@ -88,4 +88,4 @@ Rust remains the mature external-compiler -> WASM path. ADR 0084 has already pro
 
 ## ADRs
 
-Use [decisions/README.md](decisions/README.md) instead of reading the ADR directory in numeric order. ADRs are append-only design history; the current README/architecture/language/import docs describe the resulting model. ADR 0085 is the current convergence decision.
+Use [decisions/README.md](decisions/README.md) instead of reading the ADR directory in numeric order. ADRs are append-only design history; the current README/architecture/language/import docs describe the resulting model. ADR 0085 remains the language-convergence decision; [ADR 0100](decisions/0100-application-driven-distributed-image-worlds.md) governs the current application-driven strategic phase.
