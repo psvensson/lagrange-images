@@ -312,15 +312,33 @@ class LagrangeBackend {
   async transaction(work) {
     assertWork(work);
     const database = this.assertStarted();
-    return await database.transaction(async (sqlTransaction) => {
-      let active = true;
-      const transaction = transactionView(sqlTransaction, () => active);
-      try {
-        return await work(transaction);
-      } finally {
-        active = false;
+    let callbackConflict;
+    try {
+      return await database.transaction(async (sqlTransaction) => {
+        let active = true;
+        const transaction = transactionView(sqlTransaction, () => active);
+        try {
+          return await work(transaction);
+        } catch (error) {
+          if (error instanceof StreamRevisionConflictError) callbackConflict = error;
+          throw error;
+        } finally {
+          active = false;
+        }
+      });
+    } catch (error) {
+      // Core's public ApplicationDatabase transaction wraps a rejected
+      // callback after rollback. Only recover OUR exact conflict instance from
+      // the known successful-rollback envelope, never a lookalike or a
+      // rollback failure / uncertain commit outcome.
+      if (callbackConflict && error?.name === 'ApplicationDatabaseError'
+        && error.code === 'QUERY_FAILED' && error.operation === 'query'
+        && error.deferred === false && error.rollbackError === null
+        && error.cause === callbackConflict) {
+        throw callbackConflict;
       }
-    });
+      throw error;
+    }
   }
 }
 

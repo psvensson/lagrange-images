@@ -77,3 +77,13 @@ lane. See `test/guarded-publication.test.js` and the shared
 `fixtures/guarded-publication-scenario.js` composed into the unchanged real
 transaction fixture. The latter must pass within its existing budgets;
 no distributed admission claim follows from adapter tests.
+
+The real Core proof at PR #382 head `661a9d90`, run `48121493964`, reached
+conditional publication, observed expected revision 3 vs actual 4, and returned
+the exact stream conflict as the cause of the public
+`ApplicationDatabaseError` (`QUERY_FAILED`, `operation: query`,
+`deferred: false`, `rollbackError: null`). The strict direct-error assertion
+failed before checking persisted state. The SQL adapter preserves only its
+exact callback conflict instance from that known completed-rollback envelope;
+it does not reclassify rollback failures, unknown outcomes, or unrelated
+errors. Keep the original refusal/zero-partial-state witness unchanged.
