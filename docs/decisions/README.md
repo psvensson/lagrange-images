@@ -25,6 +25,7 @@ move in. Never move it the other way to make a claim easier to write.
 
 ## Current strategic direction
 
+- [0102 — Library of immutable Project releases](0102-library-of-immutable-project-releases.md): local discovery and inspection first; exact identities, explicit trust, dependency/authority admission, shared-generation safety and independent recovery. Remote secure-update and self-use follow actual proof.
 - [0101 — Life first, with early installable self-development](0101-life-first-installable-self-development.md): refine ADR 0100 sequencing; finish unchanged Life, begin a native development tool immediately, prove real service installation and one isolated self-edit. Preserve existing authorities and defer decision workload expansion.
 - [0100 — application-driven distributed image worlds](0100-application-driven-distributed-image-worlds.md): prioritize real Lagrange integration, deployable applications, authorized semantic programming and safe live evolution under one decision workload. Retains ADRs 0085, 0092 and 0099; does not promote adapter evidence or adopt new APIs.
 

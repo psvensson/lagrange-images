@@ -10,3 +10,4 @@ export * from './merge.js';
 export * from './branches.js';
 export * from './file-projection.js';
 export * from './conventions.js';
+export * from './local-library.js';
