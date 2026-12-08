@@ -1,4 +1,4 @@
-import {VersionConflictError} from './backend-contract.js';
+import {VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
 import {utf8DecodeLossy} from '../support/portable-bytes.js';
 import {
   LAGRANGE_IMAGE_SCHEMA,
@@ -114,20 +114,31 @@ async function scanRecords(database, collection, {prefix = ''} = {}) {
     .sort(({key: left}, {key: right}) => left.localeCompare(right));
 }
 
-async function appendEvent(database, stream, event) {
+async function appendEvent(database, stream, event, expectedRevision = undefined) {
   const route = streamRoute(stream);
   const result = await database.query(
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
     [route.id],
   );
   const current = rows(result)[0] ?? null;
-  const revision = current ? Number(current.revision) + 1 : 1;
+  const actualRevision = current ? Number(current.revision) : 0;
+  if (expectedRevision !== undefined && actualRevision !== expectedRevision) {
+    throw new StreamRevisionConflictError({stream, expectedRevision, actualRevision});
+  }
+  const revision = actualRevision + 1;
   if (current) {
     const update = await database.query(
       `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = ? WHERE id = ? AND revision = ?`,
-      [revision, route.id, Number(current.revision)],
+      [revision, route.id, actualRevision],
     );
-    if (!changed(update)) throw new Error(`stream revision conflict: ${stream}`);
+    if (!changed(update)) {
+      if (expectedRevision !== undefined) {
+        // The conditional update lost after the read; do not invent a current
+        // revision or retry the approved observation.
+        throw new StreamRevisionConflictError({stream, expectedRevision, actualRevision: null});
+      }
+      throw new Error(`stream revision conflict: ${stream}`);
+    }
   } else {
     await database.query(
       `INSERT INTO ${LAGRANGE_IMAGE_TABLES.streamHeads} (id, revision) VALUES (?, ?)`,
@@ -186,6 +197,9 @@ function transactionView(database, isActive) {
     },
     async append(stream, event) {
       return await appendEvent(activeDatabase(), stream, event);
+    },
+    async appendAtRevision(stream, expectedRevision, event) {
+      return await appendEvent(activeDatabase(), stream, event, assertAppendRevision(expectedRevision));
     },
     async readStream(stream, options = {}) {
       return await readEvents(activeDatabase(), stream, options);
@@ -298,15 +312,33 @@ class LagrangeBackend {
   async transaction(work) {
     assertWork(work);
     const database = this.assertStarted();
-    return await database.transaction(async (sqlTransaction) => {
-      let active = true;
-      const transaction = transactionView(sqlTransaction, () => active);
-      try {
-        return await work(transaction);
-      } finally {
-        active = false;
+    let callbackConflict;
+    try {
+      return await database.transaction(async (sqlTransaction) => {
+        let active = true;
+        const transaction = transactionView(sqlTransaction, () => active);
+        try {
+          return await work(transaction);
+        } catch (error) {
+          if (error instanceof StreamRevisionConflictError) callbackConflict = error;
+          throw error;
+        } finally {
+          active = false;
+        }
+      });
+    } catch (error) {
+      // Core's public ApplicationDatabase transaction wraps a rejected
+      // callback after rollback. Only recover OUR exact conflict instance from
+      // the known successful-rollback envelope, never a lookalike or a
+      // rollback failure / uncertain commit outcome.
+      if (callbackConflict && error?.name === 'ApplicationDatabaseError'
+        && error.code === 'QUERY_FAILED' && error.operation === 'query'
+        && error.deferred === false && error.rollbackError === null
+        && error.cause === callbackConflict) {
+        throw callbackConflict;
       }
-    });
+      throw error;
+    }
   }
 }
 

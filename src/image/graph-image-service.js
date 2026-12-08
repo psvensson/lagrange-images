@@ -1,7 +1,8 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
-import {assertBackend, assertBackendTransaction} from '../backend/backend-contract.js';
+import {BackendContractError, assertAppendRevision, assertBackend, assertBackendTransaction} from '../backend/backend-contract.js';
 import {ObjectLocator, RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from '../graph/locator.js';
 import {RemoteRecordResolver} from '../graph/remote-resolution.js';
+import {referencesOfRecord} from '../graph/references.js';
 import {assertObjectMatchesShape, createObjectRecord, createShapeRecord, normalizeMetadata} from '../object/index.js';
 import {
   assertLexicalEnvironmentLayoutCompatible,
@@ -135,14 +136,23 @@ function putEventForRecord(saved, at) {
 // service is consumed through lane wrappers that cannot reach private receivers.
 // expectedVersion is insert-only 0 unless a caller deliberately overrides (the ADR
 // 0067 batch's CAS-retry contract).
-async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0} = {}) {
+async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier} = {}) {
   return await backend.transaction(async (candidate) => {
     const transaction = assertBackendTransaction(candidate);
+    const guarded = expectedFrontier !== undefined;
+    if (guarded && typeof transaction.appendAtRevision !== 'function') {
+      throw new BackendContractError('guarded creation requires backend conditional append capability');
+    }
     const results = [];
     for (const record of candidates) {
       assertNoTransientIdentity(records(imageId), record.id, record, {keyIsObjectId: true});
       const stored = await transaction.put(records(imageId), record.id, record, {expectedVersion});
-      await transaction.append(history(imageId), putEventForRecord(stored, at));
+      const event = putEventForRecord(stored, at);
+      if (guarded) {
+        await transaction.appendAtRevision(history(imageId), expectedFrontier + results.length, event);
+      } else {
+        await transaction.append(history(imageId), event);
+      }
       results.push(stored);
     }
     return results;
@@ -260,6 +270,89 @@ async function validateCandidateRecord(candidate, {resolve, resolveKind, existin
     default:
       throw new TypeError(`unknown record kind: ${candidate.kind}`);
   }
+}
+
+// A guarded batch concerns one locally owned graph/history on a fixed host
+// topology. It cannot certify remote resolution, indirect cross-Image closure,
+// topology changes, or out-of-band storage mutation. Those are not the first
+// native Library installation lane.
+function requireLocalGuardedCreation(service) {
+  if (!(service.locator instanceof ObjectLocator)
+    || service.locator.backend !== service.backend
+    || service.locator.hasPeers()) {
+    throw new TypeError('guarded creation requires a local Image with no peer topology');
+  }
+}
+
+// Both entrypoints use exactly the same structural, edge, history and atomic
+// publication owners. Only the optional internal history condition differs.
+async function createRecordBatch(service, imageId, inputs, expectedFrontier = undefined) {
+  if (!Array.isArray(inputs) || inputs.length === 0) {
+    throw new TypeError('createRecords inputs must be a non-empty array');
+  }
+  const guarded = expectedFrontier !== undefined;
+  if (guarded) {
+    if (!Number.isSafeInteger(expectedFrontier + inputs.length)) {
+      throw new RangeError('guarded frontier and batch length exceed safe revision range');
+    }
+    requireLocalGuardedCreation(service);
+  }
+  await service.getImage(imageId);
+  const at = service.now();
+
+  // Phase 1 — structural preparation, no durable effect. Build every canonical
+  // candidate via the existing record-model owner; enforce non-empty, known kinds,
+  // unique candidate ids, target-image membership, no _version, no transient, and
+  // insert-only semantics.
+  const candidates = [];
+  const byId = new Map();
+  for (const [index, input] of inputs.entries()) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TypeError(`createRecords input ${index} must be a record spec object`);
+    }
+    const kind = input.kind;
+    if (!Object.hasOwn(RECORD_INPUT_FIELDS, kind)) {
+      throw new TypeError(`createRecords input ${index} has unknown record kind: ${kind}`);
+    }
+    if (Object.hasOwn(input, '_version')) {
+      throw new TypeError(`createRecords input ${index} must not supply _version (insert-only)`);
+    }
+    const record = prepareCandidateRecord(kind, imageId, input, {at, mintId: randomUUID});
+    if (byId.has(record.id)) {
+      throw new TypeError(`createRecords duplicate candidate id: ${imageId}/${record.id}`);
+    }
+    if (record.imageId !== imageId) {
+      throw new TypeError(`createRecords candidate ${record.id} belongs to image ${record.imageId}, not ${imageId}`);
+    }
+    if (guarded && referencesOfRecord(record).some((ref) => ref.imageId !== imageId)) {
+      throw new TypeError('guarded creation refuses direct cross-Image graph edges');
+    }
+    byId.set(record.id, record);
+    candidates.push(record);
+  }
+
+  // Phase 2 — batch-local overlay resolver. Exactly one purpose: resolve(ref) is
+  // the prepared batch candidate if ref names one, otherwise the existing durable
+  // record via GraphImageService. Transaction/preparation-local only — not a new
+  // graph namespace or durable identity system.
+  const resolveOverlay = async (ref) => {
+    if (ref.imageId === imageId && byId.has(ref.objectId)) return byId.get(ref.objectId);
+    return await service.getRecord(ref.imageId, ref.objectId);
+  };
+  const resolveKind = async (ref) => (await resolveOverlay(ref))?.kind ?? null;
+
+  // Phase 3 — relational validation via the overlay, reusing EXACTLY the
+  // single-record semantic owners. Any failure -> ZERO records, ZERO history.
+  for (const candidate of candidates) {
+    const existing = await service.getRecord(imageId, candidate.id);
+    await validateCandidateRecord(candidate, {resolve: resolveOverlay, resolveKind, existing});
+  }
+
+  // Phase 4 — ONE backend transaction. Each candidate put insert-only
+  // (expectedVersion: 0) + the EXACT per-kind history event the single-record path
+  // would emit. Any put/append/backend failure aborts the whole transaction.
+  if (guarded) requireLocalGuardedCreation(service);
+  return await commitCandidateRecords(service.backend, imageId, candidates, {at, expectedVersion: 0, expectedFrontier});
 }
 
 class ImageService {
@@ -489,61 +582,14 @@ class ImageService {
   // pretending the referenced record pre-existed. Validation reuses EXACTLY the
   // single-record semantic owners; no broadened or narrowed graph semantics.
   async createRecords(imageId, inputs) {
-    if (!Array.isArray(inputs) || inputs.length === 0) {
-      throw new TypeError('createRecords inputs must be a non-empty array');
-    }
-    await this.getImage(imageId);
-    const at = this.now();
+    return await createRecordBatch(this, imageId, inputs);
+  }
 
-    // Phase 1 — structural preparation, no durable effect. Build every canonical
-    // candidate via the existing record-model owner; enforce non-empty, known kinds,
-    // unique candidate ids, target-image membership, no _version, no transient, and
-    // insert-only semantics.
-    const candidates = [];
-    const byId = new Map();
-    for (const [index, input] of inputs.entries()) {
-      if (!input || typeof input !== 'object' || Array.isArray(input)) {
-        throw new TypeError(`createRecords input ${index} must be a record spec object`);
-      }
-      const kind = input.kind;
-      if (!Object.hasOwn(RECORD_INPUT_FIELDS, kind)) {
-        throw new TypeError(`createRecords input ${index} has unknown record kind: ${kind}`);
-      }
-      if (Object.hasOwn(input, '_version')) {
-        throw new TypeError(`createRecords input ${index} must not supply _version (insert-only)`);
-      }
-      const record = prepareCandidateRecord(kind, imageId, input, {at, mintId: randomUUID});
-      if (byId.has(record.id)) {
-        throw new TypeError(`createRecords duplicate candidate id: ${imageId}/${record.id}`);
-      }
-      if (record.imageId !== imageId) {
-        throw new TypeError(`createRecords candidate ${record.id} belongs to image ${record.imageId}, not ${imageId}`);
-      }
-      byId.set(record.id, record);
-      candidates.push(record);
-    }
-
-    // Phase 2 — batch-local overlay resolver. Exactly one purpose: resolve(ref) is
-    // the prepared batch candidate if ref names one, otherwise the existing durable
-    // record via GraphImageService. Transaction/preparation-local only — not a new
-    // graph namespace or durable identity system.
-    const resolveOverlay = async (ref) => {
-      if (ref.imageId === imageId && byId.has(ref.objectId)) return byId.get(ref.objectId);
-      return await this.getRecord(ref.imageId, ref.objectId);
-    };
-    const resolveKind = async (ref) => (await resolveOverlay(ref))?.kind ?? null;
-
-    // Phase 3 — relational validation via the overlay, reusing EXACTLY the
-    // single-record semantic owners. Any failure -> ZERO records, ZERO history.
-    for (const candidate of candidates) {
-      const existing = await this.getRecord(imageId, candidate.id);
-      await validateCandidateRecord(candidate, {resolve: resolveOverlay, resolveKind, existing});
-    }
-
-    // Phase 4 — ONE backend transaction. Each candidate put insert-only
-    // (expectedVersion: 0) + the EXACT per-kind history event the single-record path
-    // would emit. Any put/append/backend failure aborts the whole transaction.
-    return await commitCandidateRecords(this.backend, imageId, candidates, {at, expectedVersion: 0});
+  // Explicit capability: no optional safety field that a legacy two-argument
+  // facade could drop. A caller must bind the full local compatibility read to
+  // this observation and separately hold the appropriate authority.
+  async createRecordsAtFrontier(imageId, inputs, expectedFrontier) {
+    return await createRecordBatch(this, imageId, inputs, assertAppendRevision(expectedFrontier));
   }
 
   async getObject(imageId, objectId) {

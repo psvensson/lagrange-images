@@ -216,3 +216,39 @@ Project frontier   = within one image, a total order (sufficient for diff A..B a
                      across images, a {imageId -> revision} map with only a partial order — cross-
                      image merge base is a separate §8 Project-sequencing decision.
 ```
+
+
+## Amendment — guarded local creation at an observed frontier
+
+For the native Library admission prerequisite (ADR 0102, bead
+`lagrange-images-j3u1`), use the existing Image history as a conservative
+publication condition. `ImageService.createRecordsAtFrontier(imageId, inputs,
+expectedFrontier)` is a trusted host operation, not a public authorization
+lane. It reuses the ordinary heterogeneous insert-only batch preparation and
+one transaction owner. Each candidate emits exactly its existing event through
+the transaction's `appendAtRevision` at the expected previous revision
+(ADR 0032); mismatch or storage conflict aborts all candidates and events.
+No new history event, automatic reapproval, fallback to ordinary append, or
+duplicate batch implementation. Missing/invalid expectation or missing backend
+capability refuses.
+
+The explicit method name prevents an older two-argument createRecords facade
+from accidentally treating a safety option as an ignored extra argument.
+The first scope is a locally owned Image on a fixed topology without peers,
+and a release whose reused closure is completely local. Direct cross-Image
+semantic edges in the batch are refused; the operation does NOT establish
+transitive locality of already-existing records. The managed admission owner
+must observe the frontier before reading the compatible local closure and
+bind that exact observation to the eventual publication. It must also decide
+dependency satisfaction, semantic role requirements and authority. Any
+intervening ordinary graph/history mutation conservatively refuses; unrelated
+writes are not distinguished. Snapshot retention, raw backend writes, remote
+resolution/relocation, topology mutation, external effects and ongoing
+compatibility after publication are outside the claim.
+
+The focused witness deliberately advances the target at transaction entry,
+after candidate validation. Refusal leaves only the competing write, no fresh
+graph/history; an explicitly new observation admits the batch with exactly N
+ordinary events. Test `test/guarded-publication.test.js`; real backend scope is
+the existing transaction fixture, not a multi-host proof. The Library has no
+install command until its separate admitted native Life witness is qualified.

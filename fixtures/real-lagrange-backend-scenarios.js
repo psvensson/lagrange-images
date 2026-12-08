@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {ImageService} from '../src/image/graph-image-service.js';
+import {proveGuardedPublication} from './guarded-publication-scenario.js';
 import {findSmalltalkKernel, installSmalltalkKernel} from '../src/language/smalltalk-kernel.js';
 import {defineClass, ensureNamedClass} from '../src/language/smalltalk-class-builder.js';
 
@@ -75,6 +76,7 @@ export async function proveTransaction(backend) {
     });
   });
   await assertTransactionResult(backend);
+  await proveGuardedPublication(backend);
 }
 
 export async function assertTransactionResult(backend) {
