@@ -1,0 +1,103 @@
+# One-time, source-bound task-graph reconciliation. Do not merge this diagnostic branch.
+name: Record native portability receipts and dependency diagnosis
+on:
+  push:
+    branches: [agent/beads-portability-receipts-20261208]
+permissions:
+  contents: write
+concurrency:
+  group: beads-portability-receipts-20261208
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.repository == 'psvensson/lagrange-images' && github.ref == 'refs/heads/agent/beads-portability-receipts-20261208'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      BEADS_ACTOR: 'images-editable-portability'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read authoritative remote and verify fixed preconditions
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git remote get-url origin)" = "https://github.com/psvensson/lagrange-images"
+          node -e 'if (require("./package.json").devDependencies["@beads/bd"] !== "1.2.2") process.exit(1)'
+          node -e 'const m=require("./.beads/metadata.json"); if(m.dolt_mode!=="embedded" || m.project_id!=="3874351b-29f1-4999-a2d9-4d4bdb4b6777") process.exit(1)'
+          grep -Fx 'sync.remote: "git+https://github.com/psvensson/lagrange-images"' .beads/config.yaml >/dev/null
+          ref="$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)"
+          test "$ref" = "0560286a2087e6e21c3cf0f866778c2e18c9f495" || { echo "BEADS_SYNC stale-remote-ref"; exit 1; }
+          archive="$RUNNER_TEMP/beads-1.2.2.tar.gz"
+          mkdir "$RUNNER_TEMP/beads-bin"
+          curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry 2 -fsSL \
+            https://github.com/gastownhall/beads/releases/download/v1.2.2/beads_1.2.2_linux_amd64.tar.gz -o "$archive"
+          echo "8140098a51d3b81d5548d1c5e6db1a2d9930e5d141efe2a4bff7d079c4d321e8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP/beads-bin" bd
+          chmod +x "$RUNNER_TEMP/beads-bin/bd"
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          "$bd" version
+          if ! timeout 180 "$bd" bootstrap --non-interactive >"$RUNNER_TEMP/bootstrap.log" 2>&1; then
+            echo "BEADS_SYNC bootstrap-failed"; exit 1
+          fi
+          for id in lagrange-images-fl7v lagrange-images-1zp2 lagrange-images-f5kd; do
+            timeout 30 "$bd" show "$id" --json >"$RUNNER_TEMP/$id.before.json" 2>"$RUNNER_TEMP/show.err"
+          done
+          node -e 'const fs=require("fs");for(const row of [{"id":"lagrange-images-fl7v","status":"in_progress","tag":"PORTABLE_SOURCE_RECEIPT_20261208"},{"id":"lagrange-images-1zp2","status":"open","tag":"INFRASTRUCTURE_CENSUS_20261208"},{"id":"lagrange-images-f5kd","status":"in_progress","tag":"CORE_CONSUMER_PIN_CANDIDATE_20261208"}] ){const v=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/"+row.id+".before.json"));const x=Array.isArray(v)?v[0]:v;if(!x||x.id!==row.id||x.status!==row.status||x.priority!==1||JSON.stringify(x).includes(row.tag))process.exit(1)}'
+          test "$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)" = "$ref"
+          echo "BEADS_SYNC preconditions-satisfied"
+      - name: Append source-bound evidence without changing task status
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          timeout 45 "$bd" update lagrange-images-fl7v --append-notes 'PORTABLE_SOURCE_RECEIPT_20261208: PR #374 exact head fa1770875ddd06fd5aca5361086ceb762e9591fe, Actions 48074923526. Ordinary job 147507255522 passed new native-method-source-portability test and 1980 tests (43 skips, 0 failures). Recovery/Cuis/Common Lisp/Cargo green. Method source follows executable/direct semantic/single local source edge; both neutral and WASM, nested Blocks, metadata-free reminted install, absent/decoy/ambiguous/cross-image/malformed source controls. ADR 0096 amended in candidate. All source changes read back. HOLD: real Lagrange gate failed at the same old-pin transaction boundary as #373. No closure/merge; resolve candidate #375 separately, then reconcile this exact slice on main and run required final-head CI. Original #373 seven-failure receipt preserved.' --json >"$RUNNER_TEMP/update.json" 2>"$RUNNER_TEMP/update.err"
+          timeout 45 "$bd" update lagrange-images-1zp2 --append-notes 'INFRASTRUCTURE_CENSUS_20261208: Read-only source census at c4e3f262: graph bundle prepareGraphBundleImport preboundLocalRefs checks target existence/locality, not semantic compatibility. Managed installation discoverReusableSubgraphBindings searches existing managed installation members by equal sub-bundle contentIdentity, first-wins per localId; it does not bind canonical bootstrapped language infrastructure or establish global consistency of overlapping bindings (two equal root closures can share one source child yet refer to distinct target children; falsify before reusing). V1 materializer requires externals empty. Manifest v1 dependencies are exact projectId/releaseId pairs, not enforced semantic binding requirements. ADR 0075 anticipates a separate portable semantic-requirement contract. Kernel and globals use target-owned fixed root/Shape/primitive IDs and metadata; class state uses language-derived identities. Existing WASM v0 compiler explicitly refuses reference literals; neutral semantic literal permits tagged refs inside text and requires its own portability guard, not generic parsing of source JSON. Start with standard-image bootstrap in target, a source-independent owner-certified role mapping, compatibility and complete alias/edge checks before using existing graph preparation. No arbitrary prebinding, copying source IDs, structural-name equivalence, or mutation of shared target infrastructure. Compare alternatives in a narrow ADR after proving the actual Life-required closure; capture literal/reference/capture cases separately. No new graph format adopted yet.' --json >"$RUNNER_TEMP/update.json" 2>"$RUNNER_TEMP/update.err"
+          timeout 45 "$bd" update lagrange-images-f5kd --append-notes 'CORE_CONSUMER_PIN_CANDIDATE_20261208: Repeated actual Images old-pin failures: #373 run 48069167531 job 147487087750 and #374 run 48074923526 job 147507255473, transaction phase before kernel/Life, SELECT revision FROM lagrange_images_stream_heads WHERE id = ?, Partition service not found, rollback TRANSACTION_STATE_PERSIST_FAILED, fresh replica release controlOutcome query_transaction_drain_pending. New separate draft #375 exact head b501176fd4b4e88f0e33784552ad3cde6ddd5ec8 changes only Core checkout pin a43ce6... -> c9dc4e0e5730e97223e0ad763589bd007a3eb284 (0.4.4 source). Core exact-head hosted gate and admission-contract green; ancestor owner proofs for A2 transaction bookkeeping/drain removal, provisioning founding-answer, lost-joiner bounded pause. Relevant changes, not established causal fix. Preserve #321 and held Life evidence. All consumer assertions/RF/budgets unchanged. No GCP, physical lab, or closure claimed.' --json >"$RUNNER_TEMP/update.json" 2>"$RUNNER_TEMP/update.err"
+          echo "BEADS_SYNC local-reconciliation-verified"
+      - name: Publish only through the existing Dolt remote without force
+        shell: bash
+        env:
+          DOLT_REMOTE_USER: x-access-token
+          DOLT_REMOTE_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)" = "0560286a2087e6e21c3cf0f866778c2e18c9f495" || { echo "BEADS_SYNC concurrent-update-refused"; exit 1; }
+          # Ephemeral auth for Git transport only, never persisted to the repository.
+          basic="$(printf '%s' "x-access-token:$DOLT_REMOTE_PASSWORD" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/psvensson/lagrange-images.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          if ! timeout 120 "$RUNNER_TEMP/beads-bin/bd" dolt push --remote origin >"$RUNNER_TEMP/push.log" 2>&1; then
+            echo "BEADS_SYNC push-failed-or-uncertain"; exit 1
+          fi
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 DOLT_REMOTE_PASSWORD DOLT_REMOTE_USER basic
+          ref="$(git ls-remote --exit-code origin refs/dolt/data | cut -f1)"
+          test "$ref" != "0560286a2087e6e21c3cf0f866778c2e18c9f495"
+          echo "BEADS_SYNC remote-advanced $ref"
+      - name: Independently read back from a fresh clone
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          git clone --quiet --depth 1 --branch main https://github.com/psvensson/lagrange-images "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          timeout 180 "$bd" bootstrap --non-interactive >"$RUNNER_TEMP/verify-bootstrap.log" 2>&1
+          for id in lagrange-images-fl7v lagrange-images-1zp2 lagrange-images-f5kd; do
+            timeout 30 "$bd" show "$id" --json >"$RUNNER_TEMP/$id.after.json" 2>"$RUNNER_TEMP/show.err"
+          done
+          node -e 'const fs=require("fs");for(const row of [{"id":"lagrange-images-fl7v","status":"in_progress","tag":"PORTABLE_SOURCE_RECEIPT_20261208"},{"id":"lagrange-images-1zp2","status":"open","tag":"INFRASTRUCTURE_CENSUS_20261208"},{"id":"lagrange-images-f5kd","status":"in_progress","tag":"CORE_CONSUMER_PIN_CANDIDATE_20261208"}] ){const read=s=>{const v=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/"+row.id+"."+s+".json"));return Array.isArray(v)?v[0]:v};const a=read("before"),b=read("after");if(!a||!b||b.id!==row.id||b.status!==a.status||b.priority!==a.priority||b.assignee!==a.assignee||b.title!==a.title||b.description!==a.description||!JSON.stringify(b).includes(row.tag))process.exit(1);console.log("BEADS_VERIFIED "+JSON.stringify({id:b.id,status:b.status,priority:b.priority,receipt:row.tag}));}'
+      - name: Discard temporary work-graph contents
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/verify"
+          rm -f "$RUNNER_TEMP/"{bootstrap.log,show.err,update.json,update.err,push.log,verify-bootstrap.log}
+          for id in lagrange-images-fl7v lagrange-images-1zp2 lagrange-images-f5kd; do rm -f "$RUNNER_TEMP/$id.before.json" "$RUNNER_TEMP/$id.after.json"; done
