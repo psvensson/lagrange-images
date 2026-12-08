@@ -23,6 +23,10 @@ verify that an accepted ADR is in fact implemented, upgrading its status and add
 `Proven by:` line is a welcome change — that is the direction this convention is meant to
 move in. Never move it the other way to make a claim easier to write.
 
+## Current strategic direction
+
+- [0100 — application-driven distributed image worlds](0100-application-driven-distributed-image-worlds.md): prioritize real Lagrange integration, deployable applications, authorized semantic programming and safe live evolution under one decision workload. Retains ADRs 0085, 0092 and 0099; does not promote adapter evidence or adopt new APIs.
+
 ## Foundation and durable image model
 
 - [0001 — backend boundary](0001-backend-boundary.md): keep image semantics above a small storage seam.
