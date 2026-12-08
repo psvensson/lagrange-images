@@ -48,7 +48,7 @@ test('closed bundle root selection preserves cross-root sharing, aliases and cyc
     await assert.rejects(extractSubBundleFromBundle({bundle: wire, rootKeys: ['kernel'], rootKey: 'rename'}), /cannot be combined/);
     assert.equal(await images.frontier(imageId), before, 'projection is read-only');
     // Closed selection is deliberately not a new external-binding policy.
-    await images.putObject(imageId, {id: 'pinned', shape: ref('shape'), slots: {v: pinnedRef(imageId, 'a', 1)}});
+    await images.putObject(imageId, {id: 'pinned', shape: ref('shape'), slots: {v: pinnedRef(imageId, 'a', '1')}});
     const external = await exportGraphBundleWithSourceMap({images, roots: {root: ref('pinned')}});
     assert.ok(Object.keys(external.bundle.externals).length > 0);
     await assert.rejects(extractSubBundleFromBundle({bundle: external.bundle, rootKeys: ['root']}), /closed graph bundle/);
