@@ -109,7 +109,7 @@ async function readRecoveredClosure(images, imageId, projectId) {
 // release installed as a managed installation, the closure recovered and re-verified, provider
 // absence asserted BEFORE any native import, the standard image in the WASM lane, and the scoped
 // native import of the sealed Life scope. Answers the imported LifeModel class.
-async function installRecoveredLife({runtime, imageId, fixture}) {
+async function installRecoveredLife({runtime, imageId, fixture, retainSource = false}) {
   const images = runtime.images;
   channel('lagrange-images.m6-stage/1').publish({stage: 'life.create-image'});
   await images.createImage({id: imageId});
@@ -129,17 +129,18 @@ async function installRecoveredLife({runtime, imageId, fixture}) {
   assertProviderAbsence(runtime, 'before native import');
 
   channel('lagrange-images.m6-stage/1').publish({stage: 'life.install-standard-image'});
-  await installSymmetricSmalltalkStandardImage({images, compilation: runtime.compilation, imageId, lane: 'wasm'});
+  const standard = await installSymmetricSmalltalkStandardImage({images, compilation: runtime.compilation, imageId, lane: 'wasm'});
   channel('lagrange-images.m6-stage/1').publish({stage: 'life.install-standard-image', state: 'passed'});
   channel('lagrange-images.m6-stage/1').publish({stage: 'life.import-native-package'});
   const imported = await importCuisNativePackage({
     images, compilation: runtime.compilation, imageId,
     manifest: recovered.manifest,
     scope: {classes: [...LIFE_SCOPE], methods: [...LIFE_METHOD_SCOPE]},
+    ...(retainSource ? {retainSource: true} : {}),
   });
   channel('lagrange-images.m6-stage/1').publish({stage: 'life.import-native-package', state: 'passed'});
   const lifeModelClass = imported.classes.find(({identity}) => identity === 'cuis-class/Life/LifeModel').classRef;
-  return {releaseId: installed.releaseId, recovered, imported, lifeModelClass};
+  return {releaseId: installed.releaseId, recovered, imported, lifeModelClass, standard};
 }
 
 async function resolveImportedClass(images, imageId, name) {
@@ -183,18 +184,22 @@ async function buildBlinkerModel(send, lifeModelClass, nativeGlobals) {
   assert.equal(rows, 4, 'the model adopted the frozen grid');
   assert.equal(cols, 5, 'the model adopted the frozen grid');
 
-  const stateString = async () => {
-    const cells = await send(model, 'cells');
-    let parts = '';
-    for (let r = 1; r <= 4; r += 1) {
-      for (let c = 1; c <= 5; c += 1) {
-        const v = await send(cells, 'at:', [await pointAt(r, c)]);
-        parts += v.value === '1' ? '1' : '0';
-      }
-    }
-    return `|${parts.slice(0, 5)}|${parts.slice(5, 10)}|${parts.slice(10, 15)}|${parts.slice(15, 20)}|`;
-  };
+  const stateString = () => readBlinkerState(send, model, pointAt);
   return {model, pointAt, stateString};
+}
+
+// Read an already-existing model using the same frozen accessor oracle. The
+// native release diagnostic can use this without constructing another model.
+async function readBlinkerState(send, model, pointAt) {
+  const cells = await send(model, 'cells');
+  let parts = '';
+  for (let r = 1; r <= 4; r += 1) {
+    for (let c = 1; c <= 5; c += 1) {
+      const v = await send(cells, 'at:', [await pointAt(r, c)]);
+      parts += v.value === '1' ? '1' : '0';
+    }
+  }
+  return `|${parts.slice(0, 5)}|${parts.slice(5, 10)}|${parts.slice(10, 15)}|${parts.slice(15, 20)}|`;
 }
 
 // The Blinker witness as REAL protocol: build the frozen fixture, run the model twice, read every
@@ -221,6 +226,7 @@ export {
   gitBlobIdentity,
   installRecoveredLife,
   nativeGlobalsFor,
+  readBlinkerState,
   readRecoveredClosure,
   resolveImportedClass,
   runBlinkerWitness,
