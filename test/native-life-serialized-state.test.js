@@ -20,6 +20,7 @@ import {
   installSymmetricSmalltalkStandardImage,
   integerValue,
   methodBlockRef,
+  methodSource,
   prepareGraphBundleImport,
   readBehavior,
   readProjectDescriptor,
@@ -165,6 +166,8 @@ test('diagnostic: resume serialized native Life from release material alone', {t
     const semantic = await images.getCodeArtifact(TARGET, code.derivedFrom[0].objectId);
     const retained = await images.getCodeArtifact(TARGET, semantic.derivedFrom[0].objectId);
     assert.equal(retained.content.value, authored.expectedSource, 'retained source bytes survive the native release');
+    assert.equal(await methodSource({images, imageId: TARGET, blockRef: nextState}), authored.expectedSource,
+      'normal native method-source owner can inspect the installed method');
 
     // The same frozen reader, same native methods and the actual imported S1
     // model. No calls to Cuis or buildBlinkerModel in the target runtime.
