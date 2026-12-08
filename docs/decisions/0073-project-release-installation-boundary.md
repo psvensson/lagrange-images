@@ -382,3 +382,14 @@ upgrade is effect-free install/retain/replace/detach; detach != delete.
 Project/release/installation/Git projection confer no authority.
 Git/file is projection, never canonical Image/Project storage.
 ```
+
+## Amendment — opaque dependency pair identity
+
+The dependency declaration model compares `(projectId, releaseId)` as an exact
+pair of opaque non-empty strings, using the existing `TupleSet(2)` owner, not a
+delimiter-joined key. A join can falsely reject two distinct declarations when
+an identifier contains the delimiter. Genuine duplicate pairs and direct
+self-dependency remain refused; canonical sorting, v1 manifest bytes and
+release identity for previously valid manifests are unchanged. This does not
+establish dependency satisfiability or authorize installation. The public
+constructor/normalizer witness lives in `test/project-release-model.test.js`.
