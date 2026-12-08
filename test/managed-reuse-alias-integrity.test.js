@@ -122,3 +122,45 @@ for (const mode of ['install', 'upgrade']) {
     });
   }
 }
+
+test('managed reuse provenance counts a selected root already covered by another accepted closure', async () => {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images} = runtime;
+    const imageId = 'studio';
+    await images.createImage({id: imageId});
+    const ref = (id) => objectRef(imageId, id);
+    await images.putShape(imageId, {id: 'leaf-shape', slots: [{id: 'n', name: 'n'}]});
+    await images.putShape(imageId, {id: 'parent-shape', slots: [{id: 'child', name: 'child'}]});
+    await images.putObject(imageId, {id: 'leaf', shape: ref('leaf-shape'), slots: {n: integerValue(7)}});
+    await images.putObject(imageId, {id: 'parent', shape: ref('parent-shape'), slots: {child: ref('leaf')}});
+    const releaseFor = async (projectId, members) => {
+      await createProject({images, imageId, projectId, name: projectId});
+      for (const [key, id] of members) {
+        await addProjectMember({images, imageId, projectId, key, role: 'data', target: ref(id)});
+      }
+      const project = await readProjectDescriptor({images, imageId, projectId});
+      return captureCurrentGraphProjectRelease({images, projectImageId: imageId, projectId,
+        profile: createDeploymentProfile({project, profileId: 'full', members: members.map(([key]) => key)})});
+    };
+    const first = await releaseFor('first', [['a', 'parent']]);
+    const second = await releaseFor('second', [['a', 'parent'], ['b', 'leaf']]);
+    const targetImageId = 'installed';
+    await images.createImage({id: targetImageId});
+    const old = await installManagedProjectRelease({images, targetImageId, release: first.release, material: first.material});
+    const oldRoot = rootsOf(old).a;
+    const oldLeaf = (await read(images, oldRoot)).slots.child;
+    const installed = await installManagedProjectRelease({
+      images, targetImageId, release: second.release, material: second.material, reuseExistingInstallations: true,
+    });
+    const roots = rootsOf(installed);
+    assert.deepEqual(roots, {a: oldRoot, b: oldLeaf});
+    const state = await readManagedProjectInstallationState({images, targetImageId, projectId: 'second'});
+    assert.deepEqual(state.provenance.reusedMemberKeys, ['a', 'b']);
+    assert.deepEqual(state.provenance.importedMemberKeys, []);
+    assert.equal(state.provenance.createdRecordCount, 0);
+    assert.equal((await exportGraphBundleWithSourceMap({images, roots})).contentIdentity, second.material.contentIdentity);
+  } finally {
+    await runtime.close();
+  }
+});
