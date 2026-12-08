@@ -38,6 +38,25 @@ class VersionConflictError extends Error {
   }
 }
 
+// Conditional append is an explicit optional transaction capability. An
+// older adapter cannot silently ignore an options field on ordinary append.
+class StreamRevisionConflictError extends Error {
+  constructor({stream, expectedRevision, actualRevision}) {
+    super(`stream revision conflict for ${stream}: expected ${expectedRevision}, actual ${actualRevision}`);
+    this.name = 'StreamRevisionConflictError';
+    this.stream = stream;
+    this.expectedRevision = expectedRevision;
+    this.actualRevision = actualRevision;
+  }
+}
+
+function assertAppendRevision(revision) {
+  if (!Number.isSafeInteger(revision) || revision < 0 || revision >= Number.MAX_SAFE_INTEGER) {
+    throw new RangeError('expected stream revision must be a non-negative safe integer with room to append');
+  }
+  return revision;
+}
+
 function assertMethods(value, methods, label) {
   if (!value || typeof value !== 'object') {
     throw new BackendContractError(`${label} must be an object`);
@@ -69,6 +88,8 @@ export {
   REQUIRED_BACKEND_METHODS,
   REQUIRED_TRANSACTION_METHODS,
   VersionConflictError,
+  StreamRevisionConflictError,
+  assertAppendRevision,
   assertBackend,
   assertBackendTransaction,
 };

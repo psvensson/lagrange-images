@@ -47,3 +47,33 @@ A parameterized backend conformance suite verifies ordinary versioned operations
 - The Lagrange adapter has a precise transaction requirement without importing Lagrange internals.
 - Toolchain multi-output persistence is unchanged; it remains a separate contract if a real toolchain requires whole-result transactional installation.
 - Restart, crash and multi-node durability still require a real Lagrange backend proof.
+
+
+## Amendment — explicit conditional stream append for guarded publication
+
+A local native application can only be admitted against a compatible target
+observation if the history revision is a precondition on publication itself.
+Reading the revision, even inside a transaction, and then performing an ordinary
+append that silently chooses a newer revision is insufficient.
+
+The transaction seam gains the explicitly optional
+`appendAtRevision(stream, expectedRevision, event)` capability. It appends the
+same event as ordinary `append`, only at the given previous stream revision
+(including zero for absence). The expected revision must be a non-negative safe
+integer with room for its successor. Mock uses its existing draft/write gate;
+the SQL adapter uses the existing stream-head conditional update and insert
+path, not another storage or locking mechanism. A mismatch raises
+`StreamRevisionConflictError`; storage conflicts/rollback failures propagate
+rather than inventing a current revision. Never automatically retry with a
+newer expectation. Earlier record writes/events in that transaction must
+abort with the failed append. Legacy append behavior and the required base
+adapter contract remain unchanged; callers requiring the capability refuse an
+adapter that lacks it before writing.
+
+The graph owner consumes this capability only for an explicitly guarded
+image-local creation batch (ADR 0071 amendment). Mock and SQLite-backed
+adapter proofs are distinct from the existing real public Lagrange transaction
+lane. See `test/guarded-publication.test.js` and the shared
+`fixtures/guarded-publication-scenario.js` composed into the unchanged real
+transaction fixture. The latter must pass within its existing budgets;
+no distributed admission claim follows from adapter tests.

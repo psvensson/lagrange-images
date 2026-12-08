@@ -1,4 +1,4 @@
-import {VersionConflictError} from './backend-contract.js';
+import {VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
 
 // Stored state is JSON text, exactly as the durable Lagrange adapter keeps it (`encodePayload` /
 // `storedRecord` in lagrange-backend.js): a record is `{version, text}` and an event is
@@ -78,9 +78,13 @@ function scanFrom(state, collection, {prefix = ''} = {}) {
     .map(([key, entry]) => ({key, value: decodeRecord(entry)}));
 }
 
-function appendTo(state, stream, event) {
+function appendTo(state, stream, event, expectedRevision = undefined) {
   const text = encodeRecord(event, 'revision');
   let events = state.streams.get(stream);
+  const actualRevision = events?.length ?? 0;
+  if (expectedRevision !== undefined && actualRevision !== expectedRevision) {
+    throw new StreamRevisionConflictError({stream, expectedRevision, actualRevision});
+  }
   if (!events) {
     events = [];
     state.streams.set(stream, events);
@@ -125,6 +129,10 @@ function transactionView(state, isActive) {
     async append(stream, event) {
       active();
       return appendTo(state, stream, event);
+    },
+    async appendAtRevision(stream, expectedRevision, event) {
+      active();
+      return appendTo(state, stream, event, assertAppendRevision(expectedRevision));
     },
     async readStream(stream, options = {}) {
       active();
