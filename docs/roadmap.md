@@ -6,7 +6,7 @@ The ordering is by architectural pressure, not language popularity. Completed im
 
 ## Next strategic phase — useful distributed application worlds
 
-[ADR 0100](decisions/0100-application-driven-distributed-image-worlds.md) records the strategic direction and its relationship to the existing language and distribution decisions.
+[ADR 0100](decisions/0100-application-driven-distributed-image-worlds.md) records the application-driven direction. [ADR 0101](decisions/0101-life-first-installable-self-development.md) refines its sequencing: Life first, with early installable self-development as the next forcing consumer.
 
 The next phase changes the **overall** priority from widening the substrate to proving useful
 applications that combine durable objects, executable behavior, distributed computation, live
@@ -48,36 +48,23 @@ unresolved real shared-server Life witness is tracked by `lagrange-images-0pxf.4
 against current main and applicable upstream evidence, rather than blindly rebasing,
 merging or duplicating them.
 
-### First forcing application — a live, distributed decision workload
+### First forcing application — unchanged Life, then the environment itself
 
-Use one deliberately small, headless application to drive the next vertical: a versioned
-decision workload over many domain records, with executable rules, independently checkable
-answers, a historical case corpus, candidate rule revisions and an explicit publication step.
-Start with deterministic eligibility or allocation rules, including a real cross-record
-constraint and observable mutation; a synthetic dataset is acceptable for engineering
-qualification, not for proving customer demand. Retain Life as the unchanged-import witness
-rather than modifying it into this new application.
+Retain the existing Life native-import/recovered-release oracle. Close its real
+shared-server acceptance first; do not make a new business application a
+prerequisite. Extend it to a genuinely installed, callable application using a
+reusable Images engine through the supported public Core deployment boundary.
 
-Represent rules, application state, test cases, evidence and notes using existing Project and
-image graph semantics. Keep large tabular datasets in Lagrange's natural storage model when
-that is more appropriate; an Image may refer to them through explicit, authorized interfaces.
-Do not materialize every database row as an image object or introduce a decision-specific
-record kind. Freeze the corpus, input/answer oracle, workload, comparison baseline and
-measurement protocol before optimization. Establish a conventional Core-only baseline so that
-the value and overhead of Images can be measured separately from Core's distributed execution.
+Begin a small self-development Project immediately in parallel with that repair:
+use the existing Object Environment and public Images APIs to inspect Life and
+run its tests, then use an installable tool to inspect and change its own native
+behavior in an isolated candidate. Prove capture, installation, recovery and a
+version-aware self-edit before broadening it. The initial local bootstrap is
+explicitly distinct from managed Core service acceptance.
 
-A successful vertical should allow an operator to install the application, evaluate decisions
-near their data, inspect a problematic decision, propose a changed rule, test that rule on a
-bounded historical corpus, compare results, approve a revision, and observe new decisions
-without losing existing object identity or confusing old and new behavior. A restart and a
-failure during publication must leave a truthful and recoverable outcome. The same semantics
-should be usable headlessly and eventually through Object Environment and an agent client.
-
-This is an engineering forcing application, not a commitment to a commercial decision product
-or a claim that Images must underlie every Lagrange application. Validate the use case against
-real users, existing products and actual change/evaluation costs before broadening it into a
-product. If a smaller or more credible real workload exposes the same pressures, change the
-forcing application explicitly with evidence rather than building speculative facilities.
+The separate decision-workload experiments are retained, but are no longer the
+first application vertical or a dependency of Life/self-use. Revisit them after
+the first useful self-development loop, or on concrete shared semantic pressure.
 
 ### Priority 1 — real Lagrange integration and distributed proof (~35% of effort)
 
@@ -92,14 +79,15 @@ Then prove actual Core-backed restart/recovery and independently routed, multi-h
 using Lagrange's public distributed invocation and host capabilities. The Images locator,
 placement-intent and remote-resolution owners remain responsible for logical graph semantics,
 not physical partition placement, replication, transport, service admission or scheduling.
-Reuse the Core-owned Call Cell / supported native OCI and WASM interfaces; no Images RPC
+Reuse the Core-owned Call Cell and supported WASI Component interfaces; native OCI
+activation remains a future provider until qualified at its owner. No Images RPC
 network, duplicate cluster locator, or second retry policy.
 
 **Acceptance pressure:** demonstrate the same frozen result and stable ObjectRefs through
 local execution, real shared-server sessions, then actual multi-host execution and restart.
 Exercise interrupted work, lost acknowledgments and duplicate invocation with owner-defined
 idempotency/failure semantics; do not infer exactly-once effects from retries. Include denial
-and revocation checks. For the decision workload, compare local versus placed/batched
+and revocation checks. For Life and subsequent measured workloads, compare local versus placed/batched
 execution at increasing data size/concurrency and available host counts; measure useful
 throughput, p50/p99, CPU, bytes transferred, storage/history amplification and recovery.
 Record physical versus modeled host topology, version identities and oracle results.
@@ -107,13 +95,17 @@ Require bounded semantic work near the data, not a network RPC per object messag
 If the placement overhead does not improve the chosen workload, keep work local and report
 the negative result rather than hiding it. Scale only on measured pressure.
 
-### Priority 2 — deployable Images applications (~20%)
+### Priority 2 — deployable Life and development tools (~20%)
 
 Connect an immutable, verified Project release to an explicitly admitted Lagrange application
 Binding with a compatible, reusable Images execution engine. The existing managed Project
 installation/upgrade owner handles graph materialization, release identity and target
 mapping. Lagrange owns engine/service provisioning, Binding admission, invocation, lifecycle
-and deployment transitions. A new cross-repository interaction must have a single named owner
+and deployment transitions. The first managed engine witness is one read-only operation over
+Life. Prove the existing portable runtime and required public capabilities in a supported
+managed WASI host; do not assume Node independence establishes Component compatibility or
+that managed OCI activation exists. Use distinct immutable Binding candidates under the
+current create-only contract; no implied service replacement or online upgrade. A new cross-repository interaction must have a single named owner
 and a reviewed public contract before implementation; see [Lagrange integration](lagrange-integration.md).
 
 **Acceptance pressure:** a headless client invokes a named, typed operation from a selected
@@ -125,12 +117,14 @@ from application namespace labels. Start with one operation and one supported de
 mode, then address versioned activation/rollback under Priority 4. A Project ref or release
 must never confer authority.
 
-### Priority 3 — semantic programming for humans and agents (~20%)
+### Priority 3 — self-development and semantic programming for humans and agents (~20%)
 
 Build outward from existing authorized read, version-aware replacement, execution inspection,
-Project/test and graph/history APIs. The first consumer should complete a bounded change to
-the forcing application's rule through semantic operations, without needing private imports,
-raw database access, a shell, or blanket authority. Provide bounded discovery (including
+Project/test and graph/history APIs. The first consumer is the environment's own installable development tool. It should
+inspect Life and run its tests, then complete a bounded change to its own behavior
+through semantic operations, without needing private imports, raw database access,
+a shell, or blanket authority. Keep a working bootstrap/recovery client and use
+an isolated candidate so a failed self-edit cannot disable the environment. Provide bounded discovery (including
 actual method dependencies and explicitly qualified dynamic-send uncertainty), typed and
 paginated descriptions, revision-pinned reads, explicit conflict results and useful execution
 diagnostics. Distinguish declared, inferred and observed relationships.
@@ -184,23 +178,31 @@ semantic or measured bottleneck. Prefer reusing existing mature external toolcha
 proven owners. Do not treat general Smalltalk or Common Lisp completeness as a milestone
 for application delivery.
 
-### Collaboration and self-use — expand only from the working vertical
+### Early self-use and later collaboration
+
+Begin using ordinary Images Projects now for a real development activity (Life
+inspection, executable tests and review evidence), rather than postponing self-use
+until the platform is finished. Capture/install the tool as an immutable Project,
+then invoke its named operation through the actual supported Core service path.
+Use the tool to change one of its own native methods in an isolated candidate,
+verify it, select/install the successor explicitly and reopen it. The initial
+bootstrap can remain external; the application's behavior and state should live
+in the image. No arbitrary eval or deployment privileges. Retain a working tool
+and recovery client outside the candidate being edited.
 
 Once the single-candidate workflow is sound, extend it to multiple humans and agents
 working on isolated named frontiers with explicit conflicting revisions, review evidence,
-authorized merges and recovery from stale observations. Try using Images Projects for
-a small real development activity (executable examples, architectural notes, tests and
-review evidence) to generate recurring consumer pressure. Git remains a projection/interop
-path; existing Beads, GitHub review, CI and release authorities are not displaced by an
-experimental self-use workflow. Do not rewrite the Images runtime in itself or build a
-general IDE as part of this phase.
+authorized merges and recovery from stale observations. Git remains a projection/interop
+path; existing Beads, GitHub review, CI and release authorities are not displaced by
+self-use. Do not rewrite the Images runtime in itself or build a general IDE.
 
 ### Sequencing and stop conditions
 
 The percentages above are indicative allocation of effort, not deadlines or quotas.
-Real integration is the critical path. A small decision oracle, a deployment contract
-investigation and a read-only semantic client may proceed independently against pinned
-existing seams while real integration is repaired; their SQLite/local evidence stays local.
+Real Life integration is the critical path. A minimal installable-tool Project,
+read-only semantic client and managed-host compatibility investigation may proceed
+independently against pinned existing seams while Life is repaired; their SQLite/local
+evidence stays local. The decision workload is not on the critical path.
 Do not proceed to remote service claims before Core qualification, or to live production
 mutation before version-aware admission, authority and failure behavior are established.
 The first complete vertical is more important than a broad feature inventory.
@@ -213,6 +215,37 @@ receipts. No new authority model, deployment controller, arbitrary language runt
 speculative universal distributed-object abstraction is authorized by this strategy.
 Resume parked horizontal work only when a named consumer, failing witness or measured
 bottleneck changes its premise.
+
+### Deferred forcing workload — a live, distributed decision workload
+
+After the first self-development loop, consider a deliberately small, headless application to drive a later vertical: a versioned
+decision workload over many domain records, with executable rules, independently checkable
+answers, a historical case corpus, candidate rule revisions and an explicit publication step.
+Start with deterministic eligibility or allocation rules, including a real cross-record
+constraint and observable mutation; a synthetic dataset is acceptable for engineering
+qualification, not for proving customer demand. Retain Life as the unchanged-import witness
+rather than modifying it into this new application.
+
+Represent rules, application state, test cases, evidence and notes using existing Project and
+image graph semantics. Keep large tabular datasets in Lagrange's natural storage model when
+that is more appropriate; an Image may refer to them through explicit, authorized interfaces.
+Do not materialize every database row as an image object or introduce a decision-specific
+record kind. Freeze the corpus, input/answer oracle, workload, comparison baseline and
+measurement protocol before optimization. Establish a conventional Core-only baseline so that
+the value and overhead of Images can be measured separately from Core's distributed execution.
+
+A successful vertical should allow an operator to install the application, evaluate decisions
+near their data, inspect a problematic decision, propose a changed rule, test that rule on a
+bounded historical corpus, compare results, approve a revision, and observe new decisions
+without losing existing object identity or confusing old and new behavior. A restart and a
+failure during publication must leave a truthful and recoverable outcome. The same semantics
+should be usable headlessly and eventually through Object Environment and an agent client.
+
+This is an engineering forcing application, not a commitment to a commercial decision product
+or a claim that Images must underlie every Lagrange application. Validate the use case against
+real users, existing products and actual change/evaluation costs before broadening it into a
+product. If a smaller or more credible real workload exposes the same pressures, change the
+forcing application explicitly with evidence rather than building speculative facilities.
 
 ## Primary convergence directive
 
