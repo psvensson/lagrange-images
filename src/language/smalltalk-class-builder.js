@@ -313,7 +313,38 @@ function normalizeMethodProvenance({selector, category = null, provenance = null
   }, `method ${selector} provenance`);
 }
 
-function methodRevisionId(classObjectId, selector, program, captures, lane, source = null, provenance = null) {
+// Candidate declaration source: the selector is semantic, not descriptive Block
+// metadata. Preserve the existing raw-source format and revision IDs unless a
+// trusted author explicitly requests the typed definition.
+const NATIVE_METHOD_SOURCE_V1 = 'symmetric-smalltalk/method-source/v1';
+
+function retainedMethodSourceFields(selector, source, retainMethodDefinition) {
+  return retainMethodDefinition
+    ? {representation: NATIVE_METHOD_SOURCE_V1, content: textValue(JSON.stringify({selector, source}))}
+    : {representation: SYMMETRIC_SMALLTALK_SOURCE_V0, content: textValue(source)};
+}
+
+function decodeRetainedMethodSource(artifact) {
+  if (artifact?.content?.kind !== 'text' || typeof artifact.content.value !== 'string') return null;
+  if (artifact.representation === SYMMETRIC_SMALLTALK_SOURCE_V0) {
+    return {selector: null, source: artifact.content.value};
+  }
+  if (artifact.representation !== NATIVE_METHOD_SOURCE_V1) return null;
+  let declaration;
+  try {
+    declaration = JSON.parse(artifact.content.value);
+  } catch {
+    return null;
+  }
+  if (!declaration || typeof declaration !== 'object' || Array.isArray(declaration)
+    || Object.keys(declaration).length !== 2
+    || typeof declaration.selector !== 'string' || declaration.selector.length === 0
+    || typeof declaration.source !== 'string' || declaration.source.length === 0
+    || JSON.stringify({selector: declaration.selector, source: declaration.source}) !== artifact.content.value) return null;
+  return {selector: declaration.selector, source: declaration.source};
+}
+
+function methodRevisionId(classObjectId, selector, program, captures, lane, source = null, provenance = null, retainMethodDefinition = false) {
   const material = canonicalJson({
     captures,
     lane,
@@ -321,6 +352,7 @@ function methodRevisionId(classObjectId, selector, program, captures, lane, sour
     semanticContent: JSON.stringify(program),
     ...(source === null || source === undefined ? {} : {source}),
     ...(provenance === null || provenance === undefined ? {} : {provenance}),
+    ...(retainMethodDefinition ? {sourceRepresentation: NATIVE_METHOD_SOURCE_V1} : {}),
   });
   return `${methodId(classObjectId, selector)}/revision/${base64urlEncode(utf8Encode(material))}`;
 }
@@ -522,10 +554,10 @@ async function ensureWasmFunction({images, compilation, imageId, id, semanticRef
 // still agree. Merely finding equal source or an arbitrary Block with equal-looking content is not
 // convergence.
 async function isSameInstalledMethod({
-  images, imageId, classRef, selector, program, captures, lane, source = null, provenance = null, installed,
+  images, imageId, classRef, selector, program, captures, lane, source = null, provenance = null, retainMethodDefinition = false, installed,
 }) {
   const baseId = methodId(classRef.objectId, selector);
-  const revisionId = methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance);
+  const revisionId = methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance, retainMethodDefinition);
   if (!isObjectRef(installed) || installed.imageId !== imageId
     || (installed.objectId !== baseId && installed.objectId !== revisionId)) return false;
   const id = installed.objectId;
@@ -536,8 +568,9 @@ async function isSameInstalledMethod({
   if (source === null || source === undefined) {
     if (existingSource) return false;
   } else {
-    if (!existingSource || existingSource.representation !== SYMMETRIC_SMALLTALK_SOURCE_V0) return false;
-    if (existingSource.content?.value !== source) return false;
+    const desiredSource = retainedMethodSourceFields(selector, source, retainMethodDefinition);
+    if (!existingSource || existingSource.representation !== desiredSource.representation) return false;
+    if (existingSource.content?.value !== desiredSource.content.value) return false;
   }
   const semantic = await images.getCodeArtifact(imageId, `${id}:semantic`);
   if (!semantic || semantic.representation !== methodRepresentation(program)) return false;
@@ -799,7 +832,7 @@ async function classifyLostMethodDictionaryCas({
   const {dictionaryRef: currentRef, existing: current, merged} =
     await readMethodDictionaryForUpdate({images, imageId, classRef});
 
-  for (const {selector, program} of methods) {
+  for (const {selector, program, retainMethodDefinition = false} of methods) {
     const installed = merged.get(selector);
     if (!installed) {
       throw new SmalltalkKernelConflictError('method dictionary', currentRef.imageId, currentRef.objectId);
@@ -813,6 +846,7 @@ async function classifyLostMethodDictionaryCas({
       captures: capturesBySelector.get(selector),
       source: sourcesBySelector.get(selector),
       provenance: provenancesBySelector.get(selector),
+      retainMethodDefinition,
       lane,
       installed,
     })) {
@@ -1003,7 +1037,7 @@ async function installMethods({
   const capturesBySelector = new Map();
   const sourcesBySelector = new Map();
   const provenancesBySelector = new Map();
-  for (const {selector, program, captures = [], source = null, category = null, provenance = null} of methods) {
+  for (const {selector, program, captures = [], source = null, category = null, provenance = null, retainMethodDefinition = false} of methods) {
     requiredText(selector, 'selector');
     if (incoming.has(selector)) {
       throw new TypeError(`${operation} declares ${selector} twice in one call`);
@@ -1012,6 +1046,10 @@ async function installMethods({
     const normalizedSource = source === null || source === undefined
       ? null
       : requiredText(source, `method ${selector} source`);
+    if (typeof retainMethodDefinition !== 'boolean') throw new TypeError('retainMethodDefinition must be a boolean');
+    if (retainMethodDefinition && normalizedSource === null) {
+      throw new TypeError(`method ${selector} retainMethodDefinition requires source`);
+    }
     const normalizedProvenance = normalizeMethodProvenance({selector, category, provenance});
     sourcesBySelector.set(selector, normalizedSource);
     provenancesBySelector.set(selector, normalizedProvenance);
@@ -1034,6 +1072,7 @@ async function installMethods({
         captures: capturesBySelector.get(selector),
         source: normalizedSource,
         provenance: normalizedProvenance,
+        retainMethodDefinition,
         lane, installed: merged.get(selector),
       })) {
         alreadyInstalled.add(selector);
@@ -1064,21 +1103,22 @@ async function installMethods({
   if (alreadyInstalled.size === methods.length) return existing;
 
   const installedRefs = new Map();
-  for (const {selector, program} of methods) {
+  for (const {selector, program, retainMethodDefinition = false} of methods) {
     if (alreadyInstalled.has(selector)) continue;
     const captures = capturesBySelector.get(selector);
     const source = sourcesBySelector.get(selector);
     const provenance = provenancesBySelector.get(selector);
-    const id = merged.has(selector)
-      ? methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance)
+    // A typed declaration gets a new immutable revision identity even for a
+    // first definition. It cannot change the contents of a legacy base ID.
+    const id = merged.has(selector) || retainMethodDefinition
+      ? methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance, retainMethodDefinition)
       : methodId(classRef.objectId, selector);
     const sourceArtifact = source === null
       ? null
       : await ensureCodeArtifact(images, imageId, {
         id: `${id}:source`,
         languageId: SYMMETRIC_SMALLTALK_ID,
-        representation: SYMMETRIC_SMALLTALK_SOURCE_V0,
-        content: textValue(source),
+        ...retainedMethodSourceFields(selector, source, retainMethodDefinition),
         metadata: {smalltalk: 'method-source', selector},
       });
     const semantic = await ensureCodeArtifact(images, imageId, {
@@ -2113,7 +2153,7 @@ async function methodProvenance({images, imageId, blockRef, block = null} = {}) 
   return normalizeProvenance(prov, 'method provenance');
 }
 
-async function methodSource({images, imageId, blockRef, block = null} = {}) {
+async function methodSource({images, imageId, blockRef, block = null, selector = null} = {}) {
   requiredText(imageId, 'imageId');
   if (!isObjectRef(blockRef) || blockRef.imageId !== imageId) {
     throw new TypeError(`methodSource blockRef must be an unpinned object ref in ${imageId}`);
@@ -2159,8 +2199,12 @@ async function methodSource({images, imageId, blockRef, block = null} = {}) {
   if (!semantic || ![LAGRANGE_CODE_V0, LAGRANGE_CODE_V1, LAGRANGE_CODE_V2].includes(semantic.representation)
     || semantic.derivedFrom?.length !== 1) return null;
   const source = await readLocalArtifact(semantic.derivedFrom[0]);
-  if (source?.representation !== SYMMETRIC_SMALLTALK_SOURCE_V0 || source.content?.kind !== 'text') return null;
-  return source.content.value;
+  const declaration = decodeRetainedMethodSource(source);
+  if (declaration === null) return null;
+  // A v1 declaration for another selector is not this position's source.
+  // v0 contains no selector declaration and remains readable as before.
+  if (selector !== null && declaration.selector !== null && declaration.selector !== selector) return null;
+  return declaration.source;
 }
 
 export {
