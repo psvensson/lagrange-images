@@ -68,8 +68,9 @@ The mock implements rollback and transaction-local visibility with isolated in-m
 The PR-only integration lane links a pinned source checkout of the public Lagrange
 package and forms three Core processes on its one runner
 (`fixtures/real-lagrange-core-peer.js`). A seed and a joiner peer are observed ready
-through Core's own formation facts; the application process then joins last and starts
-one embedded backend through the unchanged adapter. Its transaction and kernel
+through Core's own two-node formation facts; the application process then joins last
+and starts one embedded backend through the unchanged adapter, whose first DDL runs at
+once. Its transaction and kernel
 scenarios run sequentially against that warm session. This is source-checkout
 integration on one physical host, not a three-host, installed-package or
 distributed-recovery proof. The transaction scenario proves one atomic

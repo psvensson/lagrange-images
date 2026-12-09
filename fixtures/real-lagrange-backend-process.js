@@ -1,4 +1,5 @@
 import {channel} from 'node:diagnostics_channel';
+import {performance} from 'node:perf_hooks';
 import {createBackend} from '../src/backend/index.js';
 import {composeCoreFormation} from './real-lagrange-core-peer.js';
 import {assertKernelResult, assertTransactionResult, proveKernel, proveTransaction} from './real-lagrange-backend-scenarios.js';
@@ -26,12 +27,18 @@ let formation = null;
 async function startBackend() {
   formation = await composeCoreFormation({dataDir, applicationNodeId: '550e8400-e29b-41d4-a716-446655440036'});
   mark('topology', formation.topology);
+  // The application node's Core start, join and first schema DDL, measured as one public
+  // LagrangeBackend.start call: the outcome is recorded, never waited for or retried here.
+  const joinStartedAt = performance.now();
   try {
     const backend = await createBackend({mode: 'lagrange', configuration: formation.applicationConfiguration});
     await backend.start();
+    formation.topology.applicationJoin = {outcome: 'admitted', elapsedMs: performance.now() - joinStartedAt};
+    mark('application-join', formation.topology.applicationJoin);
     return backend;
   } catch (error) {
-    mark('application-join-failed', {error: String(error?.message).slice(0, 1000),
+    mark('application-join-failed', {elapsedMs: performance.now() - joinStartedAt,
+      error: {name: error?.name, code: error?.code, message: String(error?.message).slice(0, 1000)},
       afterFailure: await formation.observeAfterFailure()});
     await stopAll(error, () => formation.stop());
   }

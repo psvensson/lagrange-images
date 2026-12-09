@@ -364,13 +364,19 @@ runner, each with the runner's truthful host identity (`os.hostname()`; the seed
 declares one formation host). `fixtures/real-lagrange-core-peer.js` starts a seed
 peer and then a joiner peer, each its own OS process and data directory, with the
 lane's unchanged replication settings (replica count 3). Inside the setup phase it
-then waits on the Core-owned facts that Core's own three-process formation proof
-waits on. First, a `PUBLISHED` `control_plane_publications` row names both peers.
-Second, `replica_operations` holds a terminal-success operation and none in flight
-for 5 seconds. Both are read through the seed's public application session every
-100 ms. The application process joins last, as the third node. Its startup and
-first DDL run through the unchanged `createBackend`/`LagrangeBackend.start` path,
-and the transaction and kernel scenarios then run against that one backend. Their
+then waits on two Core-owned facts of the formed two-peer cluster. First, `nodes`
+has an `active` row for both peers, the formation fact Core's embedded-cluster
+harness waits on. Second, a `PUBLISHED` `control_plane_publications` row names both
+peers, the publication fact of Core's own three-process proof. Both are read through
+the seed's public application session every 100 ms. Core's proof also waits for
+quiet `replica_operations`, but only after its harness has served an application
+`CREATE TABLE`. On one host Core creates no replica operation before a table exists,
+so that fact cannot hold for two peers and is not required of them. No three-node
+fact is observed before the application process joins last, as the third node. Its
+startup and first DDL run at once, without a wait or retry, through the unchanged
+`createBackend`/`LagrangeBackend.start` path, and the report records that join's
+outcome and duration. The transaction and kernel scenarios then run against that
+one backend. Their
 data identities are distinct; the kernel scenario rechecks the transaction's
 records and history. The readiness wait has no deadline of its own: the existing
 setup watchdog bounds it, and a fact still unmet when it fires is written as
@@ -378,8 +384,9 @@ setup watchdog bounds it, and a fact still unmet when it fires is written as
 application-write retry or preinstalled image. Successful output includes an
 `images-real-lagrange/v1` report with separate setup, transaction, kernel and cleanup
 durations, plus a `topology` object: process count, one physical host, host identity
-mode, Core revision, node roles and the observed readiness facts with their
-durations. These distinguish cold infrastructure setup, which now includes forming the
+mode, Core revision, node roles, the peer facts observed before the application node
+joined with their durations, and the application join's outcome and duration. These
+distinguish cold infrastructure setup, which now includes forming the
 Core peers, from warm image work. Proof scope: source-checkout integration, three
 processes on one physical host. It is not a three-physical-host, installed-package or
 distributed-recovery proof.

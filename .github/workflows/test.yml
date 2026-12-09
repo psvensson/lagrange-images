@@ -117,7 +117,7 @@ jobs:
       # Integration proof pin: Lagrange main 9a27240 (lagrange-server 0.4.4). The lane forms three
       # Core processes on this one runner with its truthful host identity
       # (fixtures/real-lagrange-core-peer.js): a seed and a joiner peer, observed ready through
-      # Core's own formation facts, then the application process joining last through the
+      # Core's own two-node formation facts, then the application process joining last through the
       # unchanged public `createEmbeddedLagrange` -> `start` -> `openApplicationDatabase` ->
       # `query`/`transaction` path. Proof scope: source-checkout integration, three processes on
       # one physical host; not three physical hosts, not an installed package, not distributed

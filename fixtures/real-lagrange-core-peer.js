@@ -1,8 +1,17 @@
 // The real lane's Core composition owner (bead lagrange-images-f5kd): three OS processes on ONE
 // physical host, each holding one embedded runtime entered only through the public package entry
 // the adapter uses. Imported, this module forms the seed and joiner peers, waits on the Core-owned
-// facts Core's own three-process proof waits on, and hands the caller the configuration with which
-// the application process joins last through the unchanged adapter. Run directly, it IS one peer.
+// facts of a formed two-node cluster, and hands the caller the configuration with which the
+// application process joins last through the unchanged adapter. Run directly, it IS one peer.
+//
+// Only peer facts are observed before the application node joins: no three-node fact exists then,
+// and the application node's first DDL runs at once, without a wait or retry, inside the unchanged
+// LagrangeBackend.start. Core's own three-process proof also reads replica_operations quiescence,
+// but only after its harness has served an application CREATE TABLE (embedded-cluster-harness.js:
+// 584-597,619-620 at 9a272404). On one host Core's placement creates no replica operation before a
+// table exists (src/rebalancer/replica-placement-owner-deficits.js:515-518,569-574,601-605); table
+// provisioning creates the first ones (src/query/sql-query-engine-provisioning-admission-methods.js:
+// 671-676). So that fact is unmeetable for two peers and is deliberately not required of them.
 //
 // Proof scope: source-checkout integration, three processes on one physical host with its truthful
 // host identity. Not three physical hosts, not an installed package, not distributed recovery.
@@ -19,12 +28,10 @@ import {tryImportLagrange} from '../src/backend/index.js';
 const PEER_PATH = fileURLToPath(import.meta.url);
 const OUTPUT_TAIL_CHARS = 32 * 1024;
 const READINESS_APPLICATION_ID = 'lagrange-images-core-readiness';
-// Core's harness re-reads every 100 ms (test/integration/helpers/embedded-cluster-harness.js:70,338
-// at 9a272404) and its proof requires replica operations quiet for TIMEOUTS.QUIET_WINDOW
-// (test/distributed/harness/constants.js:53,69). Neither is a deadline: the wait has none of its
-// own and is bounded only by the suite's existing setup phase watchdog.
+// Core's harness re-reads a visibility fact every 100 ms (test/integration/helpers/
+// embedded-cluster-harness.js:70,338 at 9a272404). That is a cadence, not a deadline: the wait has
+// none of its own and is bounded only by the suite's existing setup phase watchdog.
 const POLL_MS = 100;
-const QUIET_WINDOW_MS = 5_000;
 // The one truthful topology: every process runs on this machine. Core requires a declared host
 // identity at boot (src/entrypoint-runtime-options.js:157-159, src/topology/node-host-identity.js);
 // the seed declares one formation host (src/config/configuration-manager.js:175-201).
@@ -34,14 +41,17 @@ const PEER_NODE_IDS = Object.freeze({
   seed: '550e8400-e29b-41d4-a716-446655440037',
   joiner: '550e8400-e29b-41d4-a716-446655440038',
 });
+// In order: the harness's formation fact after each joiner (embedded-cluster-harness.js:89,568-578,
+// 610-614), then the publication fact of Core's proof (fresh-formation-without-admin-polling
+// .integration.test.js:41-45,92-94), both for the two peers only.
 export const CORE_READINESS_FACTS = Object.freeze({
+  active: 'nodes has a row with status active for every peer node id',
   published: 'control_plane_publications has a PUBLISHED row whose published_active_node_ids ' +
     'contains every peer node id',
-  quiet: `replica_operations has a terminal-success operation and none in flight, held for ${QUIET_WINDOW_MS} ms`,
 });
 const FACT_SQL = Object.freeze({
+  active: 'SELECT node_id, status FROM nodes',
   published: 'SELECT * FROM control_plane_publications',
-  quiet: 'SELECT * FROM replica_operations',
 });
 const livePeers = new Set();
 let pendingReadiness = null;
@@ -68,8 +78,9 @@ function installExitHook() {
   exitHookInstalled = true;
   process.on('exit', () => {
     if (pendingReadiness) {
-      writeRecord({type: 'IMAGES_REAL_LAGRANGE_CORE_READINESS_UNMET', ...pendingReadiness,
-        elapsedMs: performance.now() - pendingReadiness.startedAt});
+      const {startedAt, ...unmet} = pendingReadiness;
+      writeRecord({type: 'IMAGES_REAL_LAGRANGE_CORE_READINESS_UNMET', ...unmet,
+        elapsedMs: performance.now() - startedAt});
     }
     for (const peer of livePeers) {
       writeRecord({type: 'IMAGES_REAL_LAGRANGE_CORE_PEER_KILLED', role: peer.role, pid: peer.pid, output: peer.output});
@@ -184,16 +195,16 @@ async function stopPeers(peers) {
 
 // One Core-owned fact, re-read through the seed's public session until it holds. Core's proof
 // reads the same tables through the seed (fresh-formation-without-admin-polling.integration.test.js:92-100).
-async function waitForFact(seed, fact, nodeIds, satisfied) {
+async function waitForFact(seed, fact, nodeIds, metBefore) {
   const startedAt = performance.now();
-  pendingReadiness = {fact: CORE_READINESS_FACTS[fact], startedAt, reads: 0, last: null};
+  pendingReadiness = {fact: CORE_READINESS_FACTS[fact], metBefore, startedAt, reads: 0, last: null};
   for (;;) {
     const answer = await seed.read(fact, nodeIds);
     pendingReadiness.reads++;
     pendingReadiness.last = answer;
     if (seed.exit) throw new Error(`Core readiness fact unmet: ${CORE_READINESS_FACTS[fact]}; ` +
       `${peerFailure(seed, 'exited while it was observed').message}`);
-    if (satisfied(answer)) {
+    if (answer.holds === true) {
       const observed = {fact: CORE_READINESS_FACTS[fact], reads: pendingReadiness.reads,
         elapsedMs: performance.now() - startedAt, observation: answer.observation};
       pendingReadiness = null;
@@ -205,14 +216,12 @@ async function waitForFact(seed, fact, nodeIds, satisfied) {
 
 async function waitForPeerFormation(seed, nodeIds) {
   const startedAt = performance.now();
-  const published = await waitForFact(seed, 'published', nodeIds, (answer) => answer.holds === true);
-  let quietSince = null;
-  const quiet = await waitForFact(seed, 'quiet', nodeIds, (answer) => {
-    quietSince = answer.holds === true ? quietSince ?? performance.now() : null;
-    return quietSince !== null && performance.now() - quietSince >= QUIET_WINDOW_MS;
-  });
-  return {observedThrough: 'seed public session', facts: [published, quiet],
-    elapsedMs: performance.now() - startedAt};
+  const facts = [];
+  for (const fact of ['active', 'published']) {
+    facts.push(await waitForFact(seed, fact, nodeIds, facts.map((met) => met.fact)));
+  }
+  return {observedThrough: 'seed public session', scope: 'seed and joiner peers, before the application node joined',
+    facts, elapsedMs: performance.now() - startedAt};
 }
 
 // The checked-out Core source this process loads, when the package is a git checkout (CI's is).
@@ -274,18 +283,17 @@ export async function composeCoreFormation({dataDir, applicationNodeId}) {
   return {
     applicationConfiguration,
     topology,
-    // Evidence after a rejected application join, never a gate: one read through the seed.
-    observeAfterFailure: async () => (await peers[0].read('published', [...topology.nodes.map(({nodeId}) => nodeId)])),
+    // Evidence after a rejected application join, never a gate: one read of each fact through the
+    // seed, now asked of all three nodes.
+    observeAfterFailure: async () => {
+      const nodeIds = topology.nodes.map(({nodeId}) => nodeId);
+      return {active: await peers[0].read('active', nodeIds), published: await peers[0].read('published', nodeIds)};
+    },
     stop: () => stopPeers(peers),
   };
 }
 
 // ---- Raw-row re-expression of Core's readiness predicates (private Core modules, 9a272404) ----
-
-function firstString(...values) {
-  for (const value of values) if (typeof value === 'string' && value.length > 0) return value;
-  return '';
-}
 
 function readText(value) {
   return value === null || value === undefined ? '' : String(value);
@@ -315,63 +323,12 @@ function answerPublished(rows, nodeIds) {
     .map(({nodeIds: published}) => published).slice(-3)}};
 }
 
-// isReplicaOperationTerminalSuccess and isReplicaOperationInFlight over normalizeReplicaOperationRecord
-// (src/rebalancer/replica-operation-liveness.js:292-437,439-455,517-536) with the phase rules and
-// terminal steps of src/rebalancer/replica-operation-progress.js:168-234,268-314,434-439,624-673.
-// Core's proof passes no service rows, so its observed-completion fallback
-// (src/rebalancer/replica-operation-observed-completion.js:89-171,239-247) never completes a record.
-const BUILD_STEPS = ['PENDING', 'SENDING', 'CREATING', 'SYNCING'];
-const BUILD_STATUSES = ['pending', 'creating', 'syncing'];
-const PHASE_RULES = Object.freeze({
-  ADD: [['settled', ['ACTIVE'], ['active']], ['accepted', BUILD_STEPS, BUILD_STATUSES]],
-  REMOVE: [['superseded', ['SUPERSEDED'], ['superseded']], ['settled', ['REMOVED'], ['removed']],
-    ['source_retiring', ['PENDING', 'SENDING', 'STOPPING'], ['pending', 'removing']]],
-  REPLACE: [['settled', ['REMOVED'], ['removed']], ['source_retiring', ['STOPPING'], ['removing']],
-    ['target_ready', ['ACTIVE'], ['active']], ['accepted', BUILD_STEPS, BUILD_STATUSES]],
-  GROWTH_PROMOTE: [['settled', ['ACTIVE'], ['active']], ['accepted', BUILD_STEPS, BUILD_STATUSES]],
-});
-const TERMINAL_STEPS = Object.freeze({
-  ADD: ['ACTIVE', 'FAILED'], REMOVE: ['REMOVED', 'SUPERSEDED', 'FAILED'],
-  REPLACE: ['REMOVED', 'FAILED'], GROWTH_PROMOTE: ['ACTIVE', 'FAILED'],
-});
-
-function operationRecord(row) {
-  const record = {
-    type: firstString(row.type, row.operation_type, row.operationType).toUpperCase(),
-    status: firstString(row.status).toLowerCase(),
-    workflowStep: firstString(row.workflow_step, row.workflowStep).toUpperCase(),
-    hasCompletedAt: Number.isFinite(row.completed_at ?? row.completedAt),
-  };
-  record.phase = record.workflowStep === 'FAILED' || record.status === 'failed' ? 'failed' :
-    PHASE_RULES[record.type]?.find(([, steps, statuses]) =>
-      steps.includes(record.workflowStep) || statuses.includes(record.status))?.[0] ?? 'unknown';
-  return record;
-}
-
-function isTerminalSuccess(record) {
-  if (!record.type || !record.status) return false;
-  if (record.phase === 'failed' || record.status === 'failed' || record.workflowStep === 'FAILED') return false;
-  if (record.phase === 'settled') return true;
-  if (record.workflowStep && TERMINAL_STEPS[record.type]?.includes(record.workflowStep)) return true;
-  if (!record.hasCompletedAt) return false;
-  if (record.type === 'ADD' || record.type === 'MOVE_ASSIGNMENT') return record.status === 'active';
-  return record.status === 'removed';
-}
-
-function isInFlight(record) {
-  if (['removed', 'failed'].includes(record.status) || ['failed', 'settled'].includes(record.phase)) return false;
-  if (record.status === 'active' && record.type !== 'MOVE_ASSIGNMENT' &&
-      !(record.type === 'REPLACE' && ['ACTIVE', 'STOPPING'].includes(record.workflowStep))) return false;
-  return !isTerminalSuccess(record);
-}
-
-function answerQuiet(rows) {
-  const records = rows.map(operationRecord);
-  const inFlight = records.filter(isInFlight);
-  return {holds: records.some(isTerminalSuccess) && inFlight.length === 0,
-    observation: {rows: rows.length, terminalSuccess: records.filter(isTerminalSuccess).length,
-      inFlight: inFlight.length, inFlightSample: inFlight.slice(0, 5)
-        .map(({type, status, workflowStep}) => ({type, status, workflowStep}))}};
+// The harness's own reading of the nodes rows: status exactly 'active' (embedded-cluster-harness.js:
+// 75,573-576).
+function answerActive(rows, nodeIds) {
+  const statuses = rows.map((row) => ({nodeId: readText(row.node_id), status: readText(row.status)}));
+  return {holds: nodeIds.every((id) => statuses.some(({nodeId, status}) => nodeId === id && status === 'active')),
+    observation: {rows: rows.length, nodes: statuses.slice(0, 8)}};
 }
 
 // ---- The peer process ----
@@ -400,7 +357,7 @@ function runPeer(configuration) {
       try {
         database ??= runtime.openApplicationDatabase({applicationId: READINESS_APPLICATION_ID});
         const rows = (await database.query(FACT_SQL[fact])).rows ?? [];
-        return fact === 'published' ? answerPublished(rows, nodeIds) : answerQuiet(rows);
+        return fact === 'published' ? answerPublished(rows, nodeIds) : answerActive(rows, nodeIds);
       } catch (error) {
         return {holds: false, observation: {rejected: describeError(error)}};
       }

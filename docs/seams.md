@@ -580,7 +580,7 @@ src/runtime.js       composition root and the public export barrel
 The real Lagrange lane attaches at the same `src/backend/` seam: its application process
 enters only through `createBackend` and `LagrangeBackend.start`. The Core peers it joins
 (`fixtures/real-lagrange-core-peer.js`: a seed and a joiner on one host, observed ready through
-Core's own publication and replica-operation facts) are test composition, not a second runtime
+Core's own node-activity and publication facts) are test composition, not a second runtime
 path; see [the ownership map](ownership.md).
 
 Adding a public name means adding it to a module that `src/runtime.js` re-exports with
