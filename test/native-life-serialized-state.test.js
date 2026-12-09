@@ -10,8 +10,13 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import './ensure-node-crypto.test-helper.js';
 import {
+  OBJECT_READ_OPERATION,
+  OBJECT_WRITE_OPERATION,
+  SMALLTALK_METHOD_READ_OPERATION,
   SYMMETRIC_SMALLTALK_SOURCE_V0,
   addProjectMember,
+  authorizedReadSmalltalkMethodForUpdate,
+  authorizedReplaceSmalltalkMethod,
   captureCurrentGraphProjectRelease,
   createDeploymentProfile,
   createLocalReleaseLibrary,
@@ -30,7 +35,9 @@ import {
   methodBlockRef,
   methodSource,
   objectRef,
+  objectResource,
   prepareGraphBundleImport,
+  smalltalkMethodPositionResource,
   readManagedProjectInstallationState,
   readBehavior,
   readProjectDescriptor,
@@ -370,5 +377,94 @@ test('diagnostic: local Library selects exact native Life and guarded managed in
     } finally {
       await rm(directory, {recursive: true, force: true});
     }
+  }
+});
+
+
+// Diagnostic-only acceptance under ADR 0101 / lagrange-images-mr65.
+// Preserve the two original installation and execution witnesses above.
+// A separate candidate receives the exact same immutable release; it is not
+// a live upgrade of either previously tested installation. Only existing
+// public read-for-update and replacement owners may change the candidate.
+test('diagnostic: edit an installed native Life method through the authorized position', {timeout: 180_000}, async () => {
+  const fixture = JSON.parse(await readFile(new URL('./fixtures/life-m5-release.json', import.meta.url), 'utf8'));
+  const authored = await authorRelease(fixture);
+  const payload = JSON.parse(authored.wire);
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images, compilation} = runtime;
+    assertProviderAbsence(runtime, 'isolated editable candidate');
+    await images.createImage({id: TARGET});
+    const standard = await installSymmetricSmalltalkStandardImage({images, compilation, imageId: TARGET, lane: 'wasm'});
+    await ensureInstallationShapes({images, targetImageId: TARGET});
+    const expectedFrontier = await images.frontier(TARGET);
+    const roots = await infrastructureRoots(images, TARGET, standard);
+    const {projectId, releaseId} = payload.release;
+    const installed = await installManagedProjectReleaseAtFrontier({
+      images, targetImageId: TARGET, release: payload.release, material: payload.material,
+      approval: {projectId, releaseId, targetImageId: TARGET, expectedFrontier,
+        requiredRootKeys: [...roots.keys()], infrastructureRoots: Object.fromEntries(roots)},
+    });
+    const installedRoots = Object.fromEntries(installed.members.map(({key, target}) => [key, target]));
+    const classRef = installedRoots['app/class/LifeModel'];
+    const model = installedRoots['app/state/blinker'];
+    const selector = 'nextState';
+    const position = {images, imageId: TARGET, classRef, selector};
+    const reader = runtime.authority.issue({principal: 'candidate-reader', grants: [
+      {operation: OBJECT_READ_OPERATION, resource: objectResource(TARGET, classRef.objectId)},
+      {operation: SMALLTALK_METHOD_READ_OPERATION, resource: smalltalkMethodPositionResource(TARGET, classRef, selector)},
+    ]});
+    const writer = runtime.authority.issue({principal: 'candidate-editor', grants: [
+      {operation: OBJECT_WRITE_OPERATION, resource: objectResource(TARGET, classRef.objectId)},
+    ]});
+    const readRequire = (demand) => runtime.authority.require(reader, demand);
+    const writeRequire = (demand) => runtime.authority.require(writer, demand);
+    const read = () => authorizedReadSmalltalkMethodForUpdate({...position, require: readRequire});
+    const observed = await read();
+    assert.equal(observed.descriptor.source, authored.expectedSource);
+    const oldRef = observed.descriptor.method;
+    const oldBlock = await images.getBlock(TARGET, oldRef.objectId);
+    assert.equal((await images.getCodeArtifact(TARGET, oldBlock.code.objectId)).representation, 'wasm-function/v2');
+
+    const send = senderFor(runtime, TARGET);
+    const globals = await nativeGlobalsFor(images, TARGET);
+    const pointAt = (x, y) => send(globals.get('Point'), 'x:y:', [integerValue(x), integerValue(y)]);
+    assert.equal(await readBlinkerState(send, model, pointAt), FROZEN_STATES[1]);
+    await send(model, selector);
+    assert.equal(await readBlinkerState(send, model, pointAt), FROZEN_STATES[2]);
+    await send(model, selector);
+    assert.equal(await readBlinkerState(send, model, pointAt), FROZEN_STATES[1]);
+    const infrastructure = await exportGraphBundleWithSourceMap({images, roots: Object.fromEntries(roots)});
+    const before = await images.frontier(TARGET);
+    // A read token and method reference confer no write authority.
+    const request = {...position, compilation, source: '[ ^ self ]', expectedVersionToken: observed.versionToken};
+    await assert.rejects(authorizedReplaceSmalltalkMethod({...request, require: readRequire}),
+      (error) => error.name === 'AuthorityError');
+    assert.equal(await images.frontier(TARGET), before);
+    assert.deepEqual(await read(), observed);
+
+    // The existing owner must preserve the admitted WASM lane even though
+    // bundle-local application IDs were reminted and descriptive metadata
+    // was not transported. Do not inject a lane or restore source IDs.
+    assert.deepEqual(await authorizedReplaceSmalltalkMethod({...request, require: writeRequire}), {replaced: true});
+    const current = await read();
+    assert.notEqual(current.versionToken, observed.versionToken);
+    assert.notDeepEqual(current.descriptor.method, oldRef);
+    const newBlock = await images.getBlock(TARGET, current.descriptor.method.objectId);
+    assert.equal((await images.getCodeArtifact(TARGET, newBlock.code.objectId)).representation, 'wasm-function/v2');
+    assert.deepEqual(await images.getBlock(TARGET, oldRef.objectId), oldBlock, 'old revision is immutable');
+    const changedFrontier = await images.frontier(TARGET);
+    await assert.rejects(authorizedReplaceSmalltalkMethod({...request, require: writeRequire}),
+      (error) => error.name === 'SmalltalkStaleMethodPositionError');
+    assert.equal(await images.frontier(TARGET), changedFrontier);
+    // Deliberate observable no-op in the candidate only. This is not a new
+    // Life implementation; the original oracle above stays unchanged.
+    assert.equal(await readBlinkerState(send, model, pointAt), FROZEN_STATES[1]);
+    await send(model, selector);
+    assert.equal(await readBlinkerState(send, model, pointAt), FROZEN_STATES[1]);
+    const afterInfrastructure = await exportGraphBundleWithSourceMap({images, roots: Object.fromEntries(roots)});
+    assert.deepEqual(afterInfrastructure.bundle, infrastructure.bundle);
+  } finally {
+    await runtime.close();
   }
 });
