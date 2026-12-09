@@ -4,6 +4,7 @@ import './ensure-node-crypto.test-helper.js';
 
 import {
   AuthorityError,
+  NEUTRAL_EXPRESSION_V0,
   OBJECT_READ_OPERATION,
   PROJECT_GRAPH_V1,
   PROJECT_MEMBER_ROLES,
@@ -14,8 +15,11 @@ import {
   addSubprojectMember,
   authorizedResolveNestedProjectGraph,
   authorizedRunProjectTests,
+  booleanValue,
+  captureCurrentGraphProjectRelease,
   classifyProjectMembers,
   commonLispFunctionBindingId,
+  createDeploymentProfile,
   createNamespace,
   createProject,
   createProjectNote,
@@ -27,6 +31,7 @@ import {
   evaluateSymmetricSmalltalkBlock,
   installCommonLispProgram,
   installCommonLispRuntime,
+  installManagedProjectRelease,
   integerValue,
   listProjectWorkItems,
   objectRef,
@@ -38,6 +43,7 @@ import {
   readProjectWorkItem,
   resolveNestedProjectGraph,
   runProjectTests,
+  textValue,
   updateProjectWorkItem,
 } from '../src/runtime.js';
 
@@ -470,6 +476,180 @@ test('In-image polyglot Project test runner executes Smalltalk and Common Lisp t
     assert.equal(passingOnlyReport.totalCount, 2);
     assert.equal(passingOnlyReport.passedCount, 2);
     assert.equal(passingOnlyReport.failedCount, 0);
+  });
+});
+
+// --- Test expectations across a managed release install (bead lagrange-images-dcsi) ---
+//
+// A release remints every record id (ADR 0074). These tests author test cases in one
+// Image, capture them as a closed graph release, install it into another Image, build a
+// working Project there from the installed members, and run the same tests in both.
+//
+// The no-expectation test is skipped because it is red. Today "no expectation" is
+// stored as a ref to a fixed-id sentinel. After install that ref names a reminted copy,
+// and the copy looks exactly like the genuine marker ref below. The runner cannot tell
+// them apart, so a fix needs an owner decision on how "no expectation" is stored.
+
+const EXPECT_AUTHOR = 'proj-test-expect-author';
+const EXPECT_TARGET = 'proj-test-expect-target';
+const EXPECT_PROJECT = 'expect-suite';
+
+// A neutral Block that answers `body`, with its own lexical environment.
+async function putAnswerBlock(images, name, body, bindings = {}) {
+  const code = await images.putCodeArtifact(EXPECT_AUTHOR, {
+    id: `${EXPECT_PROJECT}/${name}/code`,
+    representation: NEUTRAL_EXPRESSION_V0,
+    content: textValue(JSON.stringify({parameters: 0, body})),
+  });
+  const environment = await images.putLexicalEnvironment(EXPECT_AUTHOR, {
+    id: `${EXPECT_PROJECT}/${name}/env`,
+    bindings,
+  });
+  const block = await images.putBlock(EXPECT_AUTHOR, {
+    id: `${EXPECT_PROJECT}/${name}/block`,
+    code: objectRef(EXPECT_AUTHOR, code.id),
+    environment: objectRef(EXPECT_AUTHOR, environment.id),
+  });
+  return objectRef(EXPECT_AUTHOR, block.id);
+}
+
+async function runExpectationsBeforeAndAfterInstall(runtime) {
+  const {images} = runtime;
+  await images.createImage({id: EXPECT_AUTHOR, name: 'Expectation author'});
+  await images.createImage({id: EXPECT_TARGET, name: 'Expectation target'});
+  await createProject({images, imageId: EXPECT_AUTHOR, projectId: EXPECT_PROJECT, name: 'Expectations'});
+
+  // A genuine expected ref. It is built exactly like the no-expectation sentinel: an
+  // empty Shape, no behavior, no slots. Only the user's intent tells them apart.
+  await images.putShape(EXPECT_AUTHOR, {id: `${EXPECT_PROJECT}/marker-shape`, slots: []});
+  await images.putObject(EXPECT_AUTHOR, {
+    id: `${EXPECT_PROJECT}/marker`,
+    shape: objectRef(EXPECT_AUTHOR, `${EXPECT_PROJECT}/marker-shape`),
+    behavior: null,
+    slots: {},
+  });
+  const marker = objectRef(EXPECT_AUTHOR, `${EXPECT_PROJECT}/marker`);
+
+  const literal = (value) => ({op: 'literal', value});
+  const answerTrue = await putAnswerBlock(images, 'answer-true', literal(booleanValue(true)));
+  const answerFalse = await putAnswerBlock(images, 'answer-false', literal(booleanValue(false)));
+  const answer42 = await putAnswerBlock(images, 'answer-42', literal(integerValue(42n)));
+  const answerText = await putAnswerBlock(images, 'answer-text', literal(textValue('ok')));
+  const answerMarker = await putAnswerBlock(
+    images,
+    'answer-marker',
+    {op: 'binding', id: 'marker-binding'},
+    {'marker-binding': {name: 'marker', value: marker}},
+  );
+
+  const cases = [
+    {testId: 'none-true', target: answerTrue},
+    {testId: 'none-false', target: answerFalse},
+    {testId: 'int', target: answer42, expected: integerValue(42n)},
+    {testId: 'int-mismatch', target: answer42, expected: integerValue(41n)},
+    {testId: 'text', target: answerText, expected: textValue('ok')},
+    {testId: 'bool', target: answerTrue, expected: booleanValue(true)},
+    {testId: 'bool-mismatch', target: answerTrue, expected: booleanValue(false)},
+    {testId: 'ref', target: answerMarker, expected: marker},
+    {testId: 'ref-mismatch', target: answerTrue, expected: marker},
+  ];
+  for (const {testId, target, expected} of cases) {
+    // eslint-disable-next-line no-await-in-loop
+    await createProjectTestCase({
+      images,
+      imageId: EXPECT_AUTHOR,
+      projectId: EXPECT_PROJECT,
+      testId,
+      target,
+      languageId: 'lagrange-neutral',
+      ...(expected === undefined ? {} : {expected}),
+    });
+  }
+
+  const authored = await readProjectDescriptor({images, imageId: EXPECT_AUTHOR, projectId: EXPECT_PROJECT});
+  const profile = createDeploymentProfile({
+    project: authored,
+    profileId: 'all-tests',
+    members: authored.members.map((member) => member.key),
+  });
+  const captured = await captureCurrentGraphProjectRelease({
+    images,
+    projectImageId: EXPECT_AUTHOR,
+    projectId: EXPECT_PROJECT,
+    profile,
+  });
+  const installation = await installManagedProjectRelease({
+    images,
+    targetImageId: EXPECT_TARGET,
+    release: captured.release,
+    material: captured.material,
+  });
+
+  await createProject({images, imageId: EXPECT_TARGET, projectId: EXPECT_PROJECT, name: 'Installed expectations'});
+  const roleByKey = new Map(captured.release.members.map((member) => [member.key, member.role]));
+  for (const member of installation.members) {
+    // eslint-disable-next-line no-await-in-loop
+    await addProjectMember({
+      images,
+      imageId: EXPECT_TARGET,
+      projectId: EXPECT_PROJECT,
+      key: member.key,
+      role: roleByKey.get(member.key),
+      target: member.target,
+    });
+  }
+
+  const byKey = (report) => Object.fromEntries(report.results.map((result) => [result.key, result]));
+  return {
+    marker,
+    author: byKey(await runProjectTests({runtime, imageId: EXPECT_AUTHOR, projectId: EXPECT_PROJECT})),
+    installed: byKey(await runProjectTests({runtime, imageId: EXPECT_TARGET, projectId: EXPECT_PROJECT})),
+  };
+}
+
+test('Project test expectations: explicit Values and a genuine expected ref decide the same way after a managed release install', async () => {
+  await withRuntime(async (runtime) => {
+    const {marker, author, installed} = await runExpectationsBeforeAndAfterInstall(runtime);
+    const decided = {
+      'test/int': 'passed',
+      'test/int-mismatch': 'failed',
+      'test/text': 'passed',
+      'test/bool': 'passed',
+      'test/bool-mismatch': 'failed',
+      'test/ref': 'passed',
+      'test/ref-mismatch': 'failed',
+    };
+    for (const [key, status] of Object.entries(decided)) {
+      for (const [where, results] of [['author', author], ['installed', installed]]) {
+        assert.equal(results[key].status, status, `${where} ${key}: ${results[key].error}`);
+        assert.notEqual(results[key].expected, null, `${where} ${key} keeps its expectation`);
+      }
+    }
+
+    // The genuine ref is compared as a ref. After install the expectation and the
+    // Block's answer both name the same reminted marker.
+    assert.deepEqual(author['test/ref'].expected, marker);
+    assert.equal(installed['test/ref'].expected.imageId, EXPECT_TARGET);
+    assert.notEqual(installed['test/ref'].expected.objectId, marker.objectId);
+    assert.deepEqual(installed['test/ref'].actual, installed['test/ref'].expected);
+    // Same shape as the sentinel, still an expectation: a truthy answer that is not
+    // the marker fails, before and after install.
+    assert.match(installed['test/ref-mismatch'].error, /^expected /);
+  });
+});
+
+test('Project test without an expectation keeps the no-expectation rule after a managed release install', {
+  skip: 'lagrange-images-dcsi: red until the owner decides how "no expectation" is stored',
+}, async () => {
+  await withRuntime(async (runtime) => {
+    const {author, installed} = await runExpectationsBeforeAndAfterInstall(runtime);
+    for (const [where, results] of [['author', author], ['installed', installed]]) {
+      assert.equal(results['test/none-true'].status, 'passed', `${where} none-true: ${results['test/none-true'].error}`);
+      assert.equal(results['test/none-true'].expected, null, `${where} none-true has no expectation`);
+      assert.equal(results['test/none-false'].status, 'failed', `${where} none-false`);
+      assert.equal(results['test/none-false'].expected, null, `${where} none-false has no expectation`);
+      assert.match(results['test/none-false'].error, /falsy outcome/, `${where} none-false`);
+    }
   });
 });
 
