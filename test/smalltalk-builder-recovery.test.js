@@ -58,6 +58,8 @@ const capturing = (imageId) => ({
   captures: [{...NIL_CAPTURE, value: objectRef(imageId, 'smalltalk/nil')}],
 });
 
+const TYPED_PLUS_SOURCE = '+ aNumber\n\t^ self + aNumber';
+
 function servicesFor(images) {
   return new CompilationService({images, compilers: createDefaultCodeCompilerRegistry()});
 }
@@ -130,6 +132,27 @@ const RECOVERY_CASES = [
         await methodSource({images: runtime.images, imageId, blockRef}),
         '+ aNumber\n\t^ self + aNumber',
       );
+      return await callPlus(runtime, imageId, id);
+    },
+    expected: integerValue(7),
+  },
+  // The typed declaration (ADR 0096 amendment) takes a path the cases above do not: its FIRST
+  // definition is published at a revision identity with a `method-source/v1` declaration artifact.
+  // A sweep proves only the path its fixture takes, so that path is enumerated too.
+  {
+    label: 'typed-declaration',
+    methods: () => [{...PLUS, source: TYPED_PLUS_SOURCE, retainMethodDefinition: true}],
+    call: async (runtime, imageId, id) => {
+      const kernel = await findSmalltalkKernel({images: runtime.images, imageId});
+      const blockRef = await methodBlockRef({
+        images: runtime.images, imageId, classRef: kernel.integerClass, selector: '+',
+      });
+      assert.equal(
+        await methodSource({images: runtime.images, imageId, blockRef, selector: '+'}),
+        TYPED_PLUS_SOURCE,
+      );
+      const block = await runtime.images.getBlock(imageId, blockRef.objectId);
+      assert.equal(block.metadata.methodDefinition, 'symmetric-smalltalk/method-source/v1');
       return await callPlus(runtime, imageId, id);
     },
     expected: integerValue(7),
@@ -277,6 +300,50 @@ test('an identical definition after a committed dictionary swap is idempotent', 
     await runtime.close();
   }
 });
+
+// A first definition's legacy identity is class + selector, whatever its content. A typed first
+// definition therefore takes a REVISION identity instead: create-once artifacts mean an abandoned
+// definition occupies its ids permanently, so if the two formats shared the base id an interrupted
+// typed definition would turn a later legacy definition of the same source into a conflict (and the
+// reverse), rather than leaving it a clean first definition.
+for (const lane of ['neutral', 'wasm']) {
+  for (const [abandoned, completed] of [['typed', 'legacy'], ['legacy', 'typed']]) {
+    test(`an abandoned ${abandoned} first definition does not occupy the ${completed} one's identity (${lane})`, async () => {
+      const runtime = await createRuntime({backend: {mode: 'mock'}});
+      try {
+        const kernel = await freshImage(runtime, 'app');
+        const definition = {
+          legacy: {...PLUS, source: TYPED_PLUS_SOURCE},
+          typed: {...PLUS, source: TYPED_PLUS_SOURCE, retainMethodDefinition: true},
+        };
+        const total = await writeCountFor(lane, () => [definition[abandoned]]);
+        // Every immutable artifact is written; only the final dictionary swap is lost.
+        const {images} = faultingImages(runtime.images, {failAt: total});
+        await assert.rejects(defineMethods({
+          images, compilation: servicesFor(images), imageId: 'app',
+          classRef: kernel.integerClass, methods: [definition[abandoned]], lane,
+        }), /injected failure/);
+        assert.equal(await methodBlockRef({
+          images: runtime.images, imageId: 'app', classRef: kernel.integerClass, selector: '+',
+        }), null, 'the abandoned definition never became current');
+
+        await defineMethods({
+          images: runtime.images, compilation: runtime.compilation, imageId: 'app',
+          classRef: kernel.integerClass, methods: [definition[completed]], lane,
+        });
+        const blockRef = await methodBlockRef({
+          images: runtime.images, imageId: 'app', classRef: kernel.integerClass, selector: '+',
+        });
+        const block = await runtime.images.getBlock('app', blockRef.objectId);
+        assert.equal(block.metadata.methodDefinition, completed === 'typed' ? 'symmetric-smalltalk/method-source/v1' : undefined);
+        assert.equal(await methodSource({images: runtime.images, imageId: 'app', blockRef, selector: '+'}), TYPED_PLUS_SOURCE);
+        assert.deepEqual(await callPlus(runtime, 'app', `after-abandoned-${abandoned}-${lane}`), integerValue(7));
+      } finally {
+        await runtime.close();
+      }
+    });
+  }
+}
 
 // Only a *different* program or lane for an existing selector is replacement, which stays refused.
 test('a different program for an existing selector is refused as replacement', async () => {
