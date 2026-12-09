@@ -35,8 +35,8 @@ import {createNodeSourceReader} from '../src/portable-artifact/node-source-reade
 // What this file proves:
 //   * class browsing answers ordinary native facts (identity/name, side, superclass, class side,
 //     declared layout, the class's OWN selectors) and nothing about storage;
-//   * method browsing answers the native method facts an inspector needs, and reports source and
-//     Cuis provenance as ABSENT because Images owns no durable association for either today;
+//   * method browsing answers the native method facts an inspector needs. Source and provenance are
+//     `null` when not retained, and retained values come back through the seam (ADR 0096);
 //   * two independent authority checks — class read, then the exact logical method position — with
 //     no transitive authority through a superclass, class-side, selector or method ref;
 //   * authorization strictly precedes existence disclosure, so a denied caller cannot use the seam
@@ -212,7 +212,7 @@ test('an authorized class browse answers ordinary native facts and no storage la
     });
     // Canonical order, NOT the order the methods were defined in.
     assert.deepEqual(description.selectors, ['childFirst', 'childSecond']);
-    assert.equal(description.provenance, null, 'Images owns no durable provenance association today');
+    assert.equal(description.provenance, null, 'this class was declared without provenance');
 
     assert.ok(Object.isFrozen(description));
     assert.ok(Object.isFrozen(description.selectors));
