@@ -334,6 +334,60 @@ test('the reporter emits top-level results, every failure with its own message, 
   assert.deepEqual(Object.keys(LANES), ['fast', 'recovery']);
 });
 
+test('the reporter classifies a test as node counts it: a failing todo or skip is no failure, and only a real failure fails the run', async () => {
+  // The events are shaped exactly as node 22.23.2 emits them (probed on a lab worker): a `todo` or
+  // `skip` directive rides on test:fail as well as test:pass, as `true` or the reason string (even
+  // an empty one), and a todo test or suite hands `todo: true` to every test under it. node counts
+  // such a test as skipped or todo, never as failed, and exits 0 (lib/internal/test_runner/utils.js
+  // countCompletedTest). A lab run that called them failures printed `# fail 0 ... todo 1` beside a
+  // FAIL line and EXIT=1.
+  const file = '/w/test/t.test.js';
+  const thrown = () => ({duration_ms: 1, type: 'test', error: Object.assign(new Error('test failed'), {cause: new Error('boom'), failureType: 'testCodeFailure'})});
+  const ok = (type = 'test') => ({duration_ms: 2, type});
+  const directives = await collect([
+    {type: 'test:fail', data: {name: 'todo:true fails', nesting: 0, file, todo: true, details: thrown()}},
+    {type: 'test:fail', data: {name: 'todo:reason fails', nesting: 0, file, todo: 'not yet', details: thrown()}},
+    {type: 'test:fail', data: {name: 'todo:empty-reason fails', nesting: 0, file, todo: '', details: thrown()}},
+    {type: 'test:fail', data: {name: 'todo child fails', nesting: 1, file, todo: true, details: thrown()}},
+    {type: 'test:pass', data: {name: 'plain parent', nesting: 0, file, details: ok()}},
+    {type: 'test:fail', data: {name: 'child of a todo suite fails', nesting: 1, file, todo: true, details: thrown()}},
+    {type: 'test:pass', data: {name: 'todo suite', nesting: 0, file, todo: 'later', details: ok('suite')}},
+    {type: 'test:fail', data: {name: 't.skip() then fails', nesting: 0, file, skip: 'later', details: thrown()}},
+    {type: 'test:pass', data: {name: 'todo passes', nesting: 0, file, todo: true, details: ok()}},
+    ...[['tests', 8], ['suites', 1], ['pass', 1], ['fail', 0], ['cancelled', 0], ['skipped', 1], ['todo', 6]]
+      .map(([key, value]) => ({type: 'test:diagnostic', data: {nesting: 0, message: `${key} ${value}`}})),
+  ]);
+  const result = (name, status, ms) => ({t: 'result', lane: 'fast', file, name, nesting: 0, status, ms});
+  assert.deepEqual(directives.filter(({t}) => t === 'result'), [
+    result('todo:true fails', 'todo', 1),
+    result('todo:reason fails', 'todo', 1),
+    result('todo:empty-reason fails', 'todo', 1),
+    result('plain parent', 'pass', 2),
+    result('todo suite', 'todo', 2),
+    result('t.skip() then fails', 'skip', 1),
+    result('todo passes', 'todo', 2),
+  ], 'a nested failing todo is not a failure, so like any nested non-failure it is not reported');
+
+  const real = await collect([
+    {type: 'test:fail', data: {name: 'plain child fails', nesting: 1, file, details: thrown()}},
+    {type: 'test:fail', data: {name: 'plain parent', nesting: 0, file, details: {...thrown(), error: Object.assign(new Error('1 subtest failed'), {failureType: 'subtestsFailed'})}}},
+    {type: 'test:diagnostic', data: {nesting: 0, message: 'fail 2'}},
+  ]);
+  assert.deepEqual(real.filter(({t}) => t === 'result').map(({name, nesting, status}) => [name, nesting, status]),
+    [['plain child fails', 1, 'fail'], ['plain parent', 0, 'fail']]);
+
+  // The run's FAIL lines are the verdict's failures and its EXIT= is the verdict's `ok`.
+  const verdict = (facts, code) => aggregate([{name: 'w', dispatched: dispatched([1, 'fast', 'test/t.test.js']),
+    facts: [{t: 'ready'}, ...facts, {t: 'done', id: 1, lane: 'fast', file: 'test/t.test.js', code, ms: 80}]}]);
+  const todoRun = verdict(directives, 0);
+  assert.deepEqual(todoRun.failures, [], 'no FAIL line for a todo or skipped test');
+  assert.equal(todoRun.ok, true, 'node exits 0 for this file, and so does the lab run');
+  assert.equal(todoRun.totals.fast.todo, 6);
+  const failedRun = verdict(real, 1);
+  assert.equal(failedRun.ok, false);
+  assert.equal(failedRun.failures.length, 2);
+});
+
 test('a learned speed beats the probe sample; the probe is only the prior for a worker with no history', () => {
   const probes = {fast: {reachable: true, cores: 12}, slow: {reachable: true, cores: 4}};
   const {workers} = selectWorkers(INVENTORY, {}, probes, {speeds: {slow: {factor: 1.8}}});
