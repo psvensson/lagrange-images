@@ -301,7 +301,7 @@ async function methodsFromSource({
       ...(retainMethodDefinition ? {retainMethodDefinition} : {}),
       ...(category !== undefined ? {category} : {}),
       ...(provenance !== undefined ? {provenance} : {}),
-      ...(expectedCurrent === undefined ? {} : {expectedCurrent}),
+      ...(expectedCurrent === undefined ? {} : {expectedCurrent, replacementSource: source}),
     });
   }
   return await install({images, compilation, imageId, classRef, lane, methods: compiled});
