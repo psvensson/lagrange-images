@@ -247,11 +247,12 @@ async function methodsFromSource({
   // namespace the batch compiles in, defaulting to the root.
   const globals = await globalDeclarations({images, imageId, namespaceId});
   const compiled = [];
-  for (const {selector, source, captures, expectedCurrent, retainSource: entryRetainSource, category, provenance} of methods) {
+  for (const {selector, source, captures, expectedCurrent, retainSource: entryRetainSource, category, provenance, retainMethodDefinition = false} of methods) {
     if (entryRetainSource !== undefined && typeof entryRetainSource !== 'boolean') {
       throw new TypeError(`method ${selector} retainSource must be a boolean`);
     }
-    const shouldRetainSource = entryRetainSource ?? retainSource;
+    if (typeof retainMethodDefinition !== 'boolean') throw new TypeError(`method ${selector} retainMethodDefinition must be a boolean`);
+    const shouldRetainSource = (entryRetainSource ?? retainSource) || retainMethodDefinition;
     const declared = normalizeCaptureDeclarations(captures ?? {});
     const supplied = new Map(declared.map(({id, value}) => [id, value]));
     const method = await compileSymmetricSmalltalkMethod({
@@ -297,6 +298,7 @@ async function methodsFromSource({
       program: method.program,
       captures: bound,
       ...(shouldRetainSource ? {source} : {}),
+      ...(retainMethodDefinition ? {retainMethodDefinition} : {}),
       ...(category !== undefined ? {category} : {}),
       ...(provenance !== undefined ? {provenance} : {}),
       ...(expectedCurrent === undefined ? {} : {expectedCurrent}),
