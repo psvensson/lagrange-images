@@ -88,7 +88,9 @@ acceptance deadlines to conceal non-completion.
 checkout. It does not contain another Life installer or server setup. The only allowed entrypoints
 are the original cold M6 fixture (literal arguments: data directory) and
 `fixtures/real-lagrange-backend-process.js` (literal arguments: data directory, `warm`).
-No arbitrary fixture mode or extra argument is accepted. Warm mode requires the reviewed
+No arbitrary fixture mode or extra argument is accepted. Both entrypoints form the same
+one-host three-process Core composition (`fixtures/real-lagrange-core-peer.js`); the runner's
+selected input fingerprints do not yet include that file. Warm mode requires the reviewed
 M6 consumer composition; the diagnostic branch does not supply that production candidate.
 Its default is a plan:
 
@@ -324,7 +326,7 @@ a green `npm test` is **not** evidence that the foreign lanes are healthy.
 | `test/cuis-life-project-release-real.test.js` | `LAGRANGE_OPENSMALLTALK_INTEGRATION=1` | opensmalltalk-cuis-integration | M5.1: the Life package closure captured as a managed, replay-safe Project release from the real toolchain |
 | `test/two-lane-callable-real.test.js` | `LAGRANGE_OPENSMALLTALK_INTEGRATION=1` | opensmalltalk-cuis-integration | one callable interface satisfied by a real Rust Component and a live Cuis image |
 | `test/mixed-language-project-real.test.js` | `LAGRANGE_OPENSMALLTALK_INTEGRATION=1` | opensmalltalk-cuis-integration | one durable Project spanning native Smalltalk, a live Cuis VM and a real Rust Component, captured/installed/recovered |
-| `test/lagrange-backend-real.test.js` | `LAGRANGE_IMAGES_REAL_LAGRANGE=1` | lagrange-backend-integration | schema and atomic transactions on real Lagrange |
+| `test/lagrange-backend-real.test.js` | `LAGRANGE_IMAGES_REAL_LAGRANGE=1` | lagrange-backend-integration | schema and atomic transactions on real Lagrange, three Core processes on one host |
 | `test/cargo-rustc-oci-real.test.js` | `LAGRANGE_CARGO_OCI_INTEGRATION=1` | cargo-rustc-oci-integration | real Cargo/rustc in a digest-pinned image, closed inputs, executable output |
 | `test/common-lisp-sbcl-real.test.js` | `LAGRANGE_SBCL_INTEGRATION=1` | common-lisp-integration | real SBCL through the unchanged generic foreign-runtime contracts (ADR 0084) |
 
@@ -357,12 +359,30 @@ The Lagrange backend proof needs a checkout of `psvensson/lagrange` linked as
 `node_modules/lagrange-server`; see the `lagrange-backend-integration` job in
 `.github/workflows/test.yml`.
 
-The real lane uses one fresh child/data directory and one backend startup for its
-transaction and kernel scenarios. Their data identities are distinct; the kernel
-scenario rechecks the transaction's records and history. There is no readiness
-sleep, retry or preinstalled image. Successful output includes an
+The real lane uses one fresh data directory and three Core processes on the one
+runner, each with the runner's truthful host identity (`os.hostname()`; the seed
+declares one formation host). `fixtures/real-lagrange-core-peer.js` starts a seed
+peer and then a joiner peer, each its own OS process and data directory, with the
+lane's unchanged replication settings (replica count 3). Inside the setup phase it
+then waits on the Core-owned facts that Core's own three-process formation proof
+waits on. First, a `PUBLISHED` `control_plane_publications` row names both peers.
+Second, `replica_operations` holds a terminal-success operation and none in flight
+for 5 seconds. Both are read through the seed's public application session every
+100 ms. The application process joins last, as the third node. Its startup and
+first DDL run through the unchanged `createBackend`/`LagrangeBackend.start` path,
+and the transaction and kernel scenarios then run against that one backend. Their
+data identities are distinct; the kernel scenario rechecks the transaction's
+records and history. The readiness wait has no deadline of its own: the existing
+setup watchdog bounds it, and a fact still unmet when it fires is written as
+`IMAGES_REAL_LAGRANGE_CORE_READINESS_UNMET`. There is no fixed sleep,
+application-write retry or preinstalled image. Successful output includes an
 `images-real-lagrange/v1` report with separate setup, transaction, kernel and cleanup
-durations. These distinguish cold infrastructure setup from warm image work.
+durations, plus a `topology` object: process count, one physical host, host identity
+mode, Core revision, node roles and the observed readiness facts with their
+durations. These distinguish cold infrastructure setup, which now includes forming the
+Core peers, from warm image work. Proof scope: source-checkout integration, three
+processes on one physical host. It is not a three-physical-host, installed-package or
+distributed-recovery proof.
 
 The 500-second child ceiling is the sum of the old 160/340-second child limits;
 the 520-second parent also allows process close and directory removal. Phase bounds
@@ -372,7 +392,8 @@ timeout and exits the owned child; the parent hard-kills a child that exhausts i
 outer bound and waits for close. A timeout is inconclusive and fails the lane.
 
 Fresh-start/first-write reproductions remain available using the exact same scenario
-functions. Give each invocation a new empty directory, and use the normal machine
+functions and the same three-process composition. Give each invocation a new empty
+directory, and use the normal machine
 CPU/thermal limits:
 
 ```sh

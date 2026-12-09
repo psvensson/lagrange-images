@@ -65,9 +65,14 @@ The mock implements rollback and transaction-local visibility with isolated in-m
 
 `test/support/backend-conformance.js` is the reusable acceptance suite. It runs against both backends for ordinary operations, atomic commit, callback rollback and version-conflict rollback. Adapter-specific tests cover key encoding, range scans, graph/history round trips and scoped-handle expiry.
 
-The PR-only integration lane installs the pinned public Lagrange package and starts
-one embedded backend per isolated worker. Its transaction and kernel scenarios run
-sequentially against that warm session. The transaction scenario proves one atomic
+The PR-only integration lane links a pinned source checkout of the public Lagrange
+package and forms three Core processes on its one runner
+(`fixtures/real-lagrange-core-peer.js`). A seed and a joiner peer are observed ready
+through Core's own formation facts; the application process then joins last and starts
+one embedded backend through the unchanged adapter. Its transaction and kernel
+scenarios run sequentially against that warm session. This is source-checkout
+integration on one physical host, not a three-host, installed-package or
+distributed-recovery proof. The transaction scenario proves one atomic
 state/history round trip; the kernel scenario installs
 the metaclass and class phases (22 records each), verify all 52 kernel records and their history, and
 prove that reinstalling writes nothing. It then creates and rediscovers a fresh named class

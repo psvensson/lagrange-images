@@ -114,14 +114,18 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      # Integration proof pin for the current Lagrange Images support branch.
-      # The adapter still uses only the public `createEmbeddedLagrange` -> `start` ->
-      # `openApplicationDatabase` -> `query`/`transaction` path. Keep this pin exact so
-      # consumer evidence always names the Lagrange tree it proved.
+      # Integration proof pin: Lagrange main 9a27240 (lagrange-server 0.4.4). The lane forms three
+      # Core processes on this one runner with its truthful host identity
+      # (fixtures/real-lagrange-core-peer.js): a seed and a joiner peer, observed ready through
+      # Core's own formation facts, then the application process joining last through the
+      # unchanged public `createEmbeddedLagrange` -> `start` -> `openApplicationDatabase` ->
+      # `query`/`transaction` path. Proof scope: source-checkout integration, three processes on
+      # one physical host; not three physical hosts, not an installed package, not distributed
+      # recovery. Keep this pin exact so consumer evidence always names the Lagrange tree it proved.
       - uses: actions/checkout@v7
         with:
           repository: psvensson/lagrange
-          ref: a43ce6a9fe3c2ffd17fcb084e596a0c709ba88c9
+          ref: 9a272404f4e28e8ec351aa35408d46fa40d2190d
           path: .integration/lagrange
       - uses: actions/setup-node@v7
         with:
