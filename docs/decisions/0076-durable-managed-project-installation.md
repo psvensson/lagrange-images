@@ -509,3 +509,48 @@ mutation between comparison and publication. Those remain separate prerequisites
 for managed native infrastructure binding. The four original counterexamples
 and the transitive-root provenance case are in
 `test/managed-reuse-alias-integrity.test.js`.
+
+
+## Amendment — trusted local infrastructure-approved first install
+
+For the narrow Library -> native Life witness (ADRs 0101/0102, bead
+`lagrange-images-1zp2`), compose the closed multi-root extractor and guarded
+local publication at the existing managed lifecycle owner. Preserve Project
+member roles as organizational text: do NOT introduce a magic role or key
+prefix that changes generic release semantics. An explicit trusted-host
+approval binds the exact projectId/releaseId, targetImageId, observed
+expectedFrontier, requiredRootKeys, and resolved local infrastructureRoots.
+It is transient local policy, not a second release manifest, authenticated
+catalog record, or grant. Host role resolution must be performed under
+that policy after observing the frontier. No arbitrary bundle-local
+prebinding map is admitted. Future public authenticated semantic
+requirements remain separate (ADR 0075).
+
+The named `installManagedProjectReleaseAtFrontier` first-install operation
+validates linked material and exact approval, refuses nonempty declared
+release dependencies (until their admission contract is proven), stale
+observations, existing installation state, missing guard capability, and
+incompatible or nonlocal infrastructure. Require a single exact canonical
+closed multi-root correspondence, including injectivity and separation of
+unselected application roots. Derive bindings through existing graph owners.
+Installation Shapes are bootstrapped explicitly before observation; this
+operation must not write them during admission. All fresh graph records
+and durable installation state publish in the same existing batch owner
+via `createRecordsAtFrontier`, with the original approval revision.
+No automatic refresh, adopt-winner, unguarded fallback, upgrade or
+activation. Recover an existing installation through its existing read owner.
+
+The diagnostic composes actual native Life selected from the local Library,
+independent SQLite-backed target, explicit host infrastructure selection,
+wrong-target, nonlocal/missing/wrong-binding, missing-guard, selection/dependency
+refusal, stale preflight refusal, and a competing
+write immediately before publication (no partial records), exact successful
+managed installation, reopen, Library readback, preserved original source
+and frozen S1 -> S2 -> S1 execution with no target recompilation. This is
+trusted local adapter evidence only; not production public admission,
+remote trust, authority, dependency solver, continuing generation pinning,
+namespace/class-state portability, safe replacement or distributed proof.
+The composition diagnostic #383 passed on exact head `580bc1c2`, run
+`48124139675`. Its guarded publication and multi-root projection prerequisites
+were independently published in #382 and #384 respectively. The narrow
+successor must pass its own exact-head integration gate before publication.
