@@ -61,7 +61,8 @@ First proposed slice: the existing native class builder can explicitly author
 a source-bearing definition with per-method `retainMethodDefinition: true`.
 It uses the same direct semantic -> retained-source edge, with the distinct
 representation `symmetric-smalltalk/method-source/v1` and canonical text JSON
-`{selector,source}` in that order. The flag implies retention on the from-source
+`{selector,source,lane}` in that order (the earlier unpublished two-field
+candidate was refined before publication). The flag implies retention on the from-source
 path and requires source on the lower-level path. It is an opt-in immutable
 revision identity, even for an initial definition; legacy base/revision
 identities and source-v0 remain unchanged. Exact authored replay compares
@@ -71,13 +72,41 @@ of the authorized browse position. No new graph record kind, release format,
 compiler, trust or authority policy. Identical source at distinct selectors
 must retain distinct declaration identities.
 
-This is an authoring/inspection candidate only, not a completed editable
-release contract or a merge authorization. Before publication the next slice
-must establish how the existing class builder preserves the declaration,
-source and lane during authorized mutation, exact replay on reminted IDs,
-and fail-closed behavior for incompatible/malformed declarations; maintain
-existing metadata-based local guards and source-v0 behavior. Old serialized
-releases cannot prove a missing selector association retroactively. A later
-Life candidate may explicitly author a successor with this declaration;
-the original frozen installation and #386 failure receipts remain unchanged.
-Bead lagrange-images-mr65; no Beads status change claimed (remote push blocked).
+The original authoring/inspection candidate at 6b0adbdd passed all six checks
+(run 48328390051; 2000 passes, 43 skips, zero failures). The next candidate
+binds the lane explicitly, and composes the existing retained-source reader
+and native replacement owner. A guarded no-named-lane replacement observes
+only the exact previous immutable binding, admits the typed declaration
+against selector and executable representation and, for WASM, the existing
+function/module contract and selected semantic member. Local contradictory
+role/selector/lane annotations still refuse; the optional typed-authoring
+annotation cannot supply a missing declaration. Legacy metadata-free source-v0
+still refuses. Source compilation forwards the new source transiently with the
+observation; only the class builder chooses to persist it for a typed
+replacement. Existing named-lane trusted authoring and legacy defaults remain
+unchanged. The public authorized replacement seam gains no policy or grant.
+
+Exact guarded replay over reminted typed revisions compares the admitted
+declaration, semantic program, lane, and capture values/layout at that observed
+position. Imported missing annotations are not used to re-create authoring
+IDs. Legacy identity-based replay remains unchanged. This establishes
+structural identity and compatibility under the trusted release-material
+assumption, not a general executable re-derivation proof or authorization of
+untrusted artifact graphs.
+
+The added owner test transports real Blocks through the graph importer in
+both lanes, binds them in trusted setup, checks malformed/wrong-selector/
+wrong-lane/v0 declarations and incorrect WASM semantic member refusal, and
+checks replay, changed source, actual execution and stale refusal. A separate
+Life witness explicitly authors a typed successor of the original nextState
+source, runs the original oracle, transfers it into independently bootstrapped
+infrastructure through the guarded managed owner, and tests existing public
+authorization, edited behavior, source retention, replay, stale-token refusal
+and unchanged shared infrastructure. The two original Life tests keep their
+legacy default. #386 retains its exact failing legacy receipt; a legacy release
+is not retroactively made editable by inference.
+
+This remains a draft pending exact-head proof and review; no shared-generation
+pinning, public dependency admission, successor publication/recovery or real
+Core Life proof is claimed. Bead lagrange-images-mr65; no Beads status change
+claimed (remote push blocked).
