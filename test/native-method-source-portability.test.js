@@ -137,7 +137,7 @@ test('the native method source owner follows the direct retained-source edge bef
 });
 
 
-// Candidate first slice for the observed native Life edit refusal (#386).
+// The typed declaration answering the observed native Life edit refusal (#386).
 // A versioned declaration must be identity-bearing without restoring metadata,
 // and the old authoring/release bytes must not be rewritten. The declaration
 // explicitly binds the lane; separate lane and Life tests exercise editing.
@@ -169,6 +169,20 @@ test('a typed native method declaration survives release in both lanes without c
       assert.deepEqual(await images.getBlock(STUDIO, oldRef.objectId), oldBlock);
       await defineMethodsFromSource({...options, methods: [second]});
       const secondRef = await methodBlockRef({...options, selector: 'otherAnswer'});
+      // A legacy REVISION (not only a legacy first definition) with byte-identical source, program,
+      // captures and lane is still a different identity from its typed declaration: the two differ
+      // in the retained artifact's representation, so they may not share a deterministic id.
+      const revised = '[ ^43 ]';
+      const upgraded = {selector: 'upgraded', source, retainSource: true};
+      await defineMethodsFromSource({...options, methods: [upgraded]});
+      await reconcileMethodsFromSource({...options, methods: [{...upgraded, source: revised}]});
+      const legacyRevision = await methodBlockRef({...options, selector: 'upgraded'});
+      const legacyRevisionBlock = await images.getBlock(STUDIO, legacyRevision.objectId);
+      await reconcileMethodsFromSource({...options, methods: [{...upgraded, source: revised, retainMethodDefinition: true}]});
+      const typedRevision = await methodBlockRef({...options, selector: 'upgraded'});
+      assert.notDeepEqual(typedRevision, legacyRevision, 'the typed declaration is a distinct revision identity');
+      assert.deepEqual(await images.getBlock(STUDIO, legacyRevision.objectId), legacyRevisionBlock);
+      assert.equal(await methodSource({images, imageId: STUDIO, blockRef: typedRevision, selector: 'upgraded'}), revised);
       const before = await images.frontier(STUDIO);
       await reconcileMethodsFromSource({...options, methods: [typed, second]});
       assert.equal(await images.frontier(STUDIO), before, 'identical typed authoring is write-free');
@@ -212,6 +226,9 @@ test('a typed native method declaration survives release in both lanes without c
           JSON.stringify({selector, source: 42, lane}),
           JSON.stringify({selector, source}),
           JSON.stringify({selector, source, lane: 'jvm'}),
+          JSON.stringify({selector: 42, source, lane}),
+          JSON.stringify({selector: '', source, lane}),
+          JSON.stringify({selector, source: '', lane}),
           '{"selector":',
         ]) {
           const reader = {getCodeArtifact: async (imageId, id) => {
@@ -219,6 +236,9 @@ test('a typed native method declaration survives release in both lanes without c
             return id === retained.id ? {...retained, content: textValue(value)} : await images.getCodeArtifact(imageId, id);
           }};
           assert.equal(await methodSource({images: reader, imageId: TARGET, blockRef, block, selector}), null);
+          // Also when the reader names no selector: a malformed declaration is not source at all,
+          // rather than source that merely fails a selector comparison.
+          assert.equal(await methodSource({images: reader, imageId: TARGET, blockRef, block}), null, value);
         }
       }
       assert.equal(await methodSource({images, imageId: TARGET, blockRef}), source);

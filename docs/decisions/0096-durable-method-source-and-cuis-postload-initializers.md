@@ -1,7 +1,7 @@
 # ADR 0096: Durable native method source, category/provenance association, and Cuis post-load initializers
 
 Status: implemented
-Proven by: test/smalltalk-authorized-browse.test.js, test/smalltalk-builder-recovery.test.js, test/cuis-native-import.test.js, test/smalltalk-msgpack-authentic.test.js, test/native-method-source-portability.test.js
+Proven by: test/smalltalk-authorized-browse.test.js, test/smalltalk-builder-recovery.test.js, test/cuis-native-import.test.js, test/smalltalk-msgpack-authentic.test.js, test/native-method-source-portability.test.js, test/smalltalk-replacement-lane.test.js, test/smalltalk-method-reconciliation.test.js, test/native-life-serialized-state.test.js
 
 ## Context
 
@@ -46,83 +46,100 @@ owner. No grant, retention default, replacement policy or generic format changes
 This amendment addresses source association only, not reminted native kernel,
 Behavior/MethodDictionary, guarded replacement or complete Life portability.
 
+## Amendment — typed native method declaration
 
-## Candidate amendment — retain a typed method declaration
+PR #386 (head `9694ebbd4daf46442d0e14e76c6555be74b659c9`, run 48322974843, node job
+148370284368) installed native Life from a closed release, read its retained source
+through the authorized seam, executed the frozen oracle, and was then refused by
+`installedMethodLane`: graph bundle v1 (ADR 0074) remints record identities and omits
+descriptive metadata, and the native role, selector and lane of a method revision lived
+only in Block metadata. Raw `symmetric-smalltalk/source-v0` text names no selector, and
+neither it nor an executable representation alone identifies a native method of a
+particular position. That witness is retained unchanged: a legacy release is not made
+editable by inference, by restoring metadata, or by treating every executable Block as a
+method.
 
-The exact #386 failure (run 48322974843, node job 148370284368) reaches authorized
-replacement of a serialized native Life method, then refuses because the Block
-metadata carrying native role/selector/lane was intentionally excluded by ADR
-0074. Existing raw retained source has no selector declaration; neither its
-text nor an executable representation alone identifies a native method of a
-particular selector. Do not repair by copying arbitrary metadata, treating
-every executable Block as a native method, or changing the meaning of v0.
+Decision, all of it owned by the native class builder
+(`src/language/smalltalk-class-builder.js`):
 
-First proposed slice: the existing native class builder can explicitly author
-a source-bearing definition with per-method `retainMethodDefinition: true`.
-It uses the same direct semantic -> retained-source edge, with the distinct
-representation `symmetric-smalltalk/method-source/v1` and canonical text JSON
-`{selector,source,lane}` in that order (the earlier unpublished two-field
-candidate was refined before publication). The flag implies retention on the from-source
-path and requires source on the lower-level path. It is an opt-in immutable
-revision identity, even for an initial definition; legacy base/revision
-identities and source-v0 remain unchanged. Exact authored replay compares
-the expected representation/content and existing complete native owner checks.
-The source owner validates the typed text and optionally the expected selector
-of the authorized browse position. No new graph record kind, release format,
-compiler, trust or authority policy. Identical source at distinct selectors
-must retain distinct declaration identities.
+1. **Representation.** `symmetric-smalltalk/method-source/v1` is a retained-source
+   artifact whose content is the text `JSON.stringify({selector, source, lane})`, in
+   exactly that field order. There is one encoding per declaration: text that this owner
+   would not have written for those three fields (an extra, duplicate or reordered field,
+   a non-text selector or source, an unknown lane, insignificant whitespace) is not a
+   declaration. It travels on the existing direct semantic -> retained-source edge. No
+   new record kind, graph or release format, compiler, trust or authority policy.
+2. **Authoring is an explicit per-method opt-in.** `retainMethodDefinition: true` on a
+   method entry of `defineMethods`/`reconcileMethods` (which then requires `source`) or
+   of `defineMethodsFromSource`/`reconcileMethodsFromSource` (where it implies
+   retention). A typed definition always takes an immutable REVISION identity, including
+   a first definition, and the representation is part of that identity's material, so
+   legacy base identities, legacy revision identities and `source-v0` bytes are
+   unchanged and an abandoned definition in one format never occupies the other's ids.
+   A locally authored typed Block also records `metadata.methodDefinition`; that
+   annotation is descriptive, cannot stand in for a declaration, and must agree with one.
+3. **Reading.** `methodSource` answers the declared source for both representations and
+   takes an optional `selector`: a typed declaration for another selector answers
+   `null`. The browsing seam passes the selector of the position it authorized.
+4. **Lane admission of an observed revision** (a guarded replacement that names no
+   lane). A legacy revision keeps its original metadata guards. A typed revision is
+   admitted from its declaration: it must decode, name the position's selector, agree
+   with the Block annotation where one is present, and agree with the executable. For
+   `neutral` the executable is the neutral representation of its direct semantic input.
+   For `wasm` it is a `wasm-function/v2` whose module is a local Symmetric Smalltalk
+   `wasm-module/v2`, and the member the function-contract owner selects must have been
+   compiled from the function's semantic artifact or from one equal to it under the
+   built-in WASM compilers' own cache-key input projection (language, representation,
+   content; `src/compilation/wasm-semantic-input.js`). ADR 0012 lets one module serve
+   content-equivalent inputs, so a record-identity rule would refuse every legitimate
+   cache hit; a missing member, a member in another image, another language or other
+   content is refused. Metadata-free `source-v0` material is refused as before.
+5. **Retention on replacement is decided per observed revision.** When the observed
+   revision is typed, the replacement is published as a typed revision carrying the
+   supplied new source and the declared lane; a legacy observed revision in the same
+   call still persists no source. The from-source owner forwards the new text
+   transiently with a guarded entry; only the class builder decides to keep it.
+6. **Exact guarded replay over reminted identities.** The authoring path recognizes an
+   identical definition by its deterministic ids, which transported material no longer
+   has. For an admitted typed observed revision, replay instead compares the declared
+   selector, source and lane, the semantic representation and program, provenance, and
+   the capture environment: none for a capture-free definition, otherwise a local,
+   parentless environment whose annotation is absent or this owner's and whose bindings
+   are equal. Captured values compare by identity, so material whose captured
+   infrastructure was copied rather than bound to the installation's own is a different
+   definition and is replaced by a new revision.
+7. **Named-lane and unguarded authoring are unchanged.** There the typed declaration
+   remains the author's per-revision choice: a replacement that names a lane, or carries
+   no observation, publishes what its entry asks for and nothing is preserved implicitly.
 
-The original authoring/inspection candidate at 6b0adbdd passed all six checks
-(run 48328390051; 2000 passes, 43 skips, zero failures). The next candidate
-binds the lane explicitly, and composes the existing retained-source reader
-and native replacement owner. A guarded no-named-lane replacement observes
-only the exact previous immutable binding, admits the typed declaration
-against selector and executable representation and, for WASM, the existing
-function/module contract and selected semantic member. Local contradictory
-role/selector/lane annotations still refuse; the optional typed-authoring
-annotation cannot supply a missing declaration. Legacy metadata-free source-v0
-still refuses. Source compilation forwards the new source transiently with the
-observation; only the class builder chooses to persist it for a typed
-replacement. Existing named-lane trusted authoring and legacy defaults remain
-unchanged. The public authorized replacement seam gains no policy or grant.
+Scope. This is a structural association over trusted release material. It is not proof
+that executable bytes derive from the declared source, not admission of an untrusted
+artifact graph or remote catalog, not shared-generation pinning, and not a migration of
+existing legacy releases. Capturing, installing and recovering an edited successor
+release is a separate witness (bead `lagrange-images-mr65`).
 
-Exact guarded replay over reminted typed revisions compares the admitted
-declaration, semantic program, lane, and capture values/layout at that observed
-position. Imported missing annotations are not used to re-create authoring
-IDs. Legacy identity-based replay remains unchanged. This establishes
-structural identity and compatibility under the trusted release-material
-assumption, not a general executable re-derivation proof or authorization of
-untrusted artifact graphs.
+Evidence. Authoring and inspection: head `6b0adbdd96f665e07c8e76ca91625d5d0dc0fb68`, run
+48328390051, six jobs green. First guarded-editing head
+`68918e8ed005a2a39f65dcdba53b4585dc5ba3fd`, run 48331058910, failed two ordinary tests,
+and both failures are kept as findings: the admission rule then required the module's
+compilation input to BE the function's semantic record, which native Life's reused
+module does not satisfy (item 4); and the replay fixture had copied the captured
+primitives, which is correctly not an exact replay (item 6). Head
+`70830025ea5ab3fa71401b5547f4e11d130cb6bf`, run 48341649069, then failed the portable
+static-closure count, because the extracted projection module is a new member of that
+reviewed closure.
 
-The added owner test transports real Blocks through the graph importer in
-both lanes, binds them in trusted setup, checks malformed/wrong-selector/
-wrong-lane/v0 declarations and incorrect WASM semantic member refusal, and
-checks replay, changed source, actual execution and stale refusal. A separate
-Life witness explicitly authors a typed successor of the original nextState
-source, runs the original oracle, transfers it into independently bootstrapped
-infrastructure through the guarded managed owner, and tests existing public
-authorization, edited behavior, source retention, replay, stale-token refusal
-and unchanged shared infrastructure. The two original Life tests keep their
-legacy default. #386 retains its exact failing legacy receipt; a legacy release
-is not retroactively made editable by inference.
-
-This remains a draft pending exact-head proof and review; no shared-generation
-pinning, public dependency admission, successor publication/recovery or real
-Core Life proof is claimed. Bead lagrange-images-mr65; no Beads status change
-claimed (remote push blocked).
-
-### Cache-reuse and capture-identity correction
-
-Exact head `68918e8ed005a2a39f65dcdba53b4585dc5ba3fd`, run 48331058910,
-passed five integration lanes but failed two ordinary tests (2000 passes,
-43 skips). Life exposed the distinction required by ADR 0012: a reused WASM
-module retains its original compilation input, while the function wrapper
-points at the current semantic artifact. The class owner validates the actual
-selected member using the same built-in WASM input projection as the compiler
-cache (language, representation and content), not an exact record-ID rule.
-It still refuses foreign, missing or different input. No cache invalidation
-or metadata-derived trust. The reminted replay fixture had also duplicated
-captured primitives. Preserve exact capture equality: prebind the existing
-capture closure for the replay proof and keep a separate copied-capture
-negative control. The original failing receipts remain immutable. Neither
-correction proves arbitrary executable-byte provenance.
+Proof. `test/smalltalk-replacement-lane.test.js` transports real method Blocks through
+the graph owner in both lanes and proves admission, each refusal, exact replay property
+by property, a real module cache hit, member selection through the function table, a
+second transport before and after an edit, and per-position retention.
+`test/native-method-source-portability.test.js` proves the representation, its identity
+and selector-bound reading through a managed release.
+`test/smalltalk-builder-recovery.test.js` enumerates every write of a typed first
+definition and proves the two formats do not occupy each other's identities;
+`test/smalltalk-method-reconciliation.test.js` proves concurrent identical typed
+declarations converge. `test/native-life-serialized-state.test.js` authors a typed
+successor of Life's `nextState`, installs it through the guarded managed owner into
+independently bootstrapped infrastructure, and reads, replaces and replays it through
+the public authorized seams with the original oracle and shared infrastructure
+unchanged.

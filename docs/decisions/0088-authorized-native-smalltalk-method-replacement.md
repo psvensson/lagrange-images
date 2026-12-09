@@ -1,7 +1,7 @@
 # ADR 0088: Authorized native Smalltalk method replacement
 
 Status: implemented
-Proven by: test/smalltalk-authorized-method-replacement.test.js, test/smalltalk-method-position-authority.test.js, test/portable-runtime-environment-api.test.js, test/smalltalk-expected-current-binding.test.js, test/smalltalk-replacement-lane.test.js, test/cuis-json-native-import-real.test.js
+Proven by: test/smalltalk-authorized-method-replacement.test.js, test/smalltalk-method-position-authority.test.js, test/portable-runtime-environment-api.test.js, test/smalltalk-expected-current-binding.test.js, test/smalltalk-replacement-lane.test.js, test/cuis-json-native-import-real.test.js, test/native-life-serialized-state.test.js
 
 ## Problem
 
@@ -425,26 +425,29 @@ reconciliation API. Real Cuis-origin E3 acceptance over the pinned upstream impo
 slice D of bead `lagrange-images-qax` and is described in the Proof section; the handback on GitHub
 #218 is a separate step and no decision here depends on it.
 
+## Amendment — replacement of a typed method declaration (ADR 0096)
 
-## Candidate amendment — portable typed method replacement (ADR 0096)
+Nothing in this seam changes: the grant, its order before every graph read, the token
+scope, the admission of the caller's exact observation and the frozen `{replaced: true}`
+receipt are as decided above, and the module still names no lane, reads no Block or
+CodeArtifact and requests no retention.
 
-The legacy E3 receipt and grant/position/token/expected-current contracts remain
-unchanged. Legacy methods use the original metadata guards and source-retention
-default. A method explicitly authored with `retainMethodDefinition: true` has a
-versioned declaration in its retained-source artifact, carrying selector, source
-and lane. For a guarded replacement with no caller-named lane, the native
-class-builder owner admits the observed declaration against the existing direct
-semantic/executable artifact association and validates the WASM function/module
-selection when applicable. Explicit contradictory local annotations still
-refuse; legacy source-v0 material alone cannot establish the missing role.
-It preserves the declaration and supplied new source in the new revision. The
-authorized seam still only authorizes and forwards the exact observation and
-source; it publishes no lane choice or additional receipt fields.
+What changes is at the class builder, and is decided in the ADR 0096 amendment "typed
+native method declaration". Two statements above are narrowed by it:
 
-For admitted typed revisions with reminted IDs, identical guarded replay
-compares the observed declaration, semantic program, lane and exact capture
-bindings/layout, ignoring absent portable annotations only. Legacy authored
-identity checks and unguarded authoring retain their existing contract. This
-is a structural association over trusted graph material, not proof that
-arbitrary executable bytes derive from their claimed source, remote catalog
-admission, or general migration. See ADR 0096 for scope and witnesses.
+- Decision 6 as amended (bead `lagrange-images-it3`) reads the observed revision's lane
+  from the Block metadata the class builder published. That remains the rule for a
+  legacy revision. A revision authored with `retainMethodDefinition: true` states its
+  selector and lane in its retained declaration, and the class builder admits it from
+  that declaration and the existing executable/semantic artifact owners, so it stays
+  replaceable after a portable installation has dropped the metadata.
+- "Source is not persisted" remains true of this seam and of every legacy revision.
+  When the OBSERVED revision is a typed declaration, the class builder publishes the
+  replacement as a typed declaration carrying the supplied source, so a fresh authorized
+  read after such a replacement reports the new source instead of `null`.
+
+An identical replacement of a typed revision is still a write-free success, including
+over reminted identities; the comparison is defined in the ADR 0096 amendment. Proven
+for this seam by `test/native-life-serialized-state.test.js` (authorization, stale
+token, replay and retained source through the public operations on installed native
+Life) and for the owner by `test/smalltalk-replacement-lane.test.js`.

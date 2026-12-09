@@ -354,7 +354,7 @@ function normalizeMethodProvenance({selector, category = null, provenance = null
   }, `method ${selector} provenance`);
 }
 
-// Candidate declaration source: the selector is semantic, not descriptive Block
+// Typed declaration source (ADR 0096 amendment): the selector is semantic, not descriptive Block
 // metadata. Preserve the existing raw-source format and revision IDs unless a
 // trusted author explicitly requests the typed definition.
 const NATIVE_METHOD_SOURCE_V1 = 'symmetric-smalltalk/method-source/v1';
@@ -377,8 +377,10 @@ function decodeRetainedMethodSource(artifact) {
   } catch {
     return null;
   }
+  // ONE encoding per declaration: the text must be exactly what this owner writes for those three
+  // fields, in that order. That single comparison is what refuses an extra or duplicate field, a
+  // reordered one and insignificant whitespace, so identical declarations cannot differ in identity.
   if (!declaration || typeof declaration !== 'object' || Array.isArray(declaration)
-    || Object.keys(declaration).length !== 3
     || typeof declaration.selector !== 'string' || declaration.selector.length === 0
     || typeof declaration.source !== 'string' || declaration.source.length === 0
     || !isMethodLane(declaration.lane)
@@ -602,6 +604,10 @@ async function isSameInstalledMethod({
   // semantic input. Release material remints its IDs; comparing those IDs to
   // newly derived authoring IDs would turn an exact replay into a new revision.
   // This branch is available only for the already admitted observed binding.
+  // Two of its comparisons restate what the caller has already established and
+  // so cannot be told apart by a test: the plan-time expectation check makes
+  // `installed` the observed binding, and an unnamed lane IS the declared lane.
+  // They are kept so this branch is correct on its own terms.
   if (retainMethodDefinition && observedDefinition && isObjectRef(installed)
     && installed.imageId === imageId && installed.objectId === observedDefinition.block.id) {
     const {block, semantic, declaration} = observedDefinition;

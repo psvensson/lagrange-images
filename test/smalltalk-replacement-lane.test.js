@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import {
   CUIS_NATIVE_ROOT_OBJECT_IDENTITY,
   CUIS_SEMANTIC_EXPORT_V2,
+  OBJECT_READ_OPERATION,
+  SMALLTALK_METHOD_READ_OPERATION,
+  authorizedDescribeSmalltalkMethod,
   createRuntime,
+  defineMethods,
   defineMethodsFromSource,
   exportGraphBundleWithSourceMap,
   findSmalltalkKernel,
@@ -16,8 +20,11 @@ import {
   methodBlockRef,
   methodSource,
   objectRef,
+  objectResource,
   prepareGraphBundleImport,
+  reconcileMethods,
   reconcileMethodsFromSource,
+  smalltalkMethodPositionResource,
   textValue,
 } from '../src/runtime.js';
 import {
@@ -649,59 +656,102 @@ test('the Cuis adapter fixture really is WASM-lane material', async () => {
 });
 
 
-// A lower-cost owner fixture complements the application-scale Life witness.
-// Remint actual method material through the ordinary graph owner. Trusted
-// setup binds the imported Block to an existing native position, so this test
-// isolates lane/replay semantics from kernel/class migration.
+// ---------------------------------------------------------------------------------------------
+// Typed method declarations over reminted, metadata-free material (ADR 0096 amendment)
+// ---------------------------------------------------------------------------------------------
+//
+// A lower-cost owner fixture complements the application-scale Life witness. Graph bundle v1
+// remints record identities and drops descriptive metadata, so these tests pass real method
+// material through the ordinary graph owner and bind the copy at an existing native position in
+// trusted setup. That isolates lane/replay semantics from kernel and class migration.
+
+// Trusted setup only: point one existing selector position at `ref`.
+async function bindAt(images, options, selector, ref) {
+  const behavior = await images.getObject('app', options.classRef.objectId);
+  const dictionaryRef = behavior.slots['behavior-methods'];
+  const record = await images.getObject('app', dictionaryRef.objectId);
+  const indexed = [...record.indexed];
+  let bound = 0;
+  for (let index = 0; index < indexed.length; index += 3) {
+    if (indexed[index + 1]?.value === selector) {
+      indexed[index + 2] = ref;
+      bound += 1;
+    }
+  }
+  assert.equal(bound, 1);
+  await images.putObject('app', {
+    id: record.id, shape: record.shape, slots: record.slots, indexed, metadata: record.metadata,
+  }, {expectedVersion: record._version});
+  assert.deepEqual(await methodBlockRef({...options, selector}), ref);
+}
+
+// `bindCaptures` reuses the complete captured infrastructure closure of the original (the shape a
+// guarded managed installation produces); without it the captured primitives are copied too, which
+// is a genuinely different definition.
+async function bindReminted(images, options, selector, original, {bindCaptures = true} = {}) {
+  const exported = await exportGraphBundleWithSourceMap({images, roots: {method: original}});
+  // The method is a new revision identity; its already-installed captured
+  // infrastructure is not. Reuse the complete actual capture closure in
+  // this same-image fixture, never infer equivalence from matching names.
+  const preboundLocalRefs = {};
+  const originalBlock = await images.getBlock('app', original.objectId);
+  if (bindCaptures && originalBlock.environment) {
+    const environment = await images.getLexicalEnvironment('app', originalBlock.environment.objectId);
+    const roots = Object.fromEntries(Object.entries(environment.bindings)
+      .filter(([, binding]) => binding.value?.kind === 'ref')
+      .map(([id, binding]) => [id, binding.value]));
+    if (Object.keys(roots).length > 0) {
+      const captured = await exportGraphBundleWithSourceMap({images, roots});
+      const retainedIds = new Set(Object.values(captured.localToSourceRef).map((ref) => ref.objectId));
+      for (const [localId, ref] of Object.entries(exported.localToSourceRef)) {
+        if (retainedIds.has(ref.objectId)) preboundLocalRefs[localId] = ref;
+      }
+    }
+  }
+  const plan = await prepareGraphBundleImport({
+    images, targetImageId: 'app', bundle: exported.bundle,
+    expectedContentIdentity: exported.contentIdentity, preboundLocalRefs,
+  });
+  await images.createRecords('app', plan.recordInputs);
+  const ref = plan.roots.method;
+  assert.notDeepEqual(ref, original);
+  assert.deepEqual((await images.getBlock('app', ref.objectId)).metadata, {});
+  await bindAt(images, options, selector, ref);
+  return ref;
+}
+
+// The explicit edges an outside observer follows from a method Block: executable, its direct
+// semantic input, the retained declaration, and the capture environment.
+async function methodArtifacts(images, ref) {
+  const block = await images.getBlock('app', ref.objectId);
+  const code = await images.getCodeArtifact('app', block.code.objectId);
+  const semantic = await images.getCodeArtifact('app', code.derivedFrom[0].objectId);
+  const declaration = semantic.derivedFrom?.length === 1
+    ? await images.getCodeArtifact('app', semantic.derivedFrom[0].objectId) : null;
+  const environment = block.environment
+    ? await images.getLexicalEnvironment('app', block.environment.objectId) : null;
+  return {block, code, semantic, declaration, environment};
+}
+
+// A refused guarded replacement names the lane owner's error and publishes nothing.
+async function refusesWithoutWrites({images, options, watched, selector, observed, reason}) {
+  const before = await images.frontier('app');
+  await assert.rejects(reconcileMethodsFromSource({
+    ...options, images: watched, methods: [{selector, source: '[ ^ 7 ]', expectedCurrent: observed}],
+  }), (error) => {
+    assert.equal(error.name, 'SmalltalkMethodLaneError');
+    assert.match(error.message, reason);
+    return true;
+  });
+  assert.equal(await images.frontier('app'), before, 'a refusal publishes nothing');
+  assert.deepEqual(await methodBlockRef({...options, selector}), observed);
+}
+
+const otherLane = (lane) => (lane === 'wasm' ? 'neutral' : 'wasm');
+
 test('typed reminted methods preserve both lanes and source, refuse contradictory declarations, and replay without writes', async () => {
   await withKernel(async (runtime, options) => {
     const {images} = runtime;
-    async function bindReminted(selector, original, {bindCaptures = true} = {}) {
-      const exported = await exportGraphBundleWithSourceMap({images, roots: {method: original}});
-      // The method is a new revision identity; its already-installed captured
-      // infrastructure is not. Reuse the complete actual capture closure in
-      // this same-image fixture, never infer equivalence from matching names.
-      const preboundLocalRefs = {};
-      const originalBlock = await images.getBlock('app', original.objectId);
-      if (bindCaptures && originalBlock.environment) {
-        const environment = await images.getLexicalEnvironment('app', originalBlock.environment.objectId);
-        const roots = Object.fromEntries(Object.entries(environment.bindings)
-          .filter(([, binding]) => binding.value?.kind === 'ref')
-          .map(([id, binding]) => [id, binding.value]));
-        if (Object.keys(roots).length > 0) {
-          const captured = await exportGraphBundleWithSourceMap({images, roots});
-          const retainedIds = new Set(Object.values(captured.localToSourceRef).map((ref) => ref.objectId));
-          for (const [localId, ref] of Object.entries(exported.localToSourceRef)) {
-            if (retainedIds.has(ref.objectId)) preboundLocalRefs[localId] = ref;
-          }
-        }
-      }
-      const plan = await prepareGraphBundleImport({
-        images, targetImageId: 'app', bundle: exported.bundle,
-        expectedContentIdentity: exported.contentIdentity, preboundLocalRefs,
-      });
-      await images.createRecords('app', plan.recordInputs);
-      const ref = plan.roots.method;
-      assert.notDeepEqual(ref, original);
-      assert.deepEqual((await images.getBlock('app', ref.objectId)).metadata, {});
-      const behavior = await images.getObject('app', options.classRef.objectId);
-      const dictionaryRef = behavior.slots['behavior-methods'];
-      const record = await images.getObject('app', dictionaryRef.objectId);
-      const indexed = [...record.indexed];
-      let bound = 0;
-      for (let index = 0; index < indexed.length; index += 3) {
-        if (indexed[index + 1]?.value === selector) {
-          indexed[index + 2] = ref;
-          bound += 1;
-        }
-      }
-      assert.equal(bound, 1);
-      await images.putObject('app', {
-        id: record.id, shape: record.shape, slots: record.slots, indexed, metadata: record.metadata,
-      }, {expectedVersion: record._version});
-      assert.deepEqual(await methodBlockRef({...options, selector}), ref);
-      return ref;
-    }
     for (const [lane, selector, expectedLane] of [['neutral', 'typedNeutral', NEUTRAL], ['wasm', 'typedWasm', WASM]]) {
       const source = '[ ^ 3 ]';
       await defineMethodsFromSource({
@@ -710,7 +760,7 @@ test('typed reminted methods preserve both lanes and source, refuse contradictor
       const original = await methodBlockRef({...options, selector});
       // A graph copy that changes captured identities is not an exact replay,
       // even when the source and semantic program are byte-identical.
-      const copied = await bindReminted(selector, original, {bindCaptures: false});
+      const copied = await bindReminted(images, options, selector, original, {bindCaptures: false});
       const copiedBlock = await images.getBlock('app', copied.objectId);
       const originalBlock = await images.getBlock('app', original.objectId);
       const copiedEnv = await images.getLexicalEnvironment('app', copiedBlock.environment.objectId);
@@ -721,7 +771,7 @@ test('typed reminted methods preserve both lanes and source, refuse contradictor
       });
       assert.notDeepEqual(await methodBlockRef({...options, selector}), copied,
         'different capture identities require a new binding');
-      const observed = await bindReminted(selector, original);
+      const observed = await bindReminted(images, options, selector, original);
       const block = await images.getBlock('app', observed.objectId);
       const installedEnv = await images.getLexicalEnvironment('app', block.environment.objectId);
       assert.deepEqual(installedEnv.bindings, originalEnv.bindings, 'reuse exact captured identities');
@@ -805,5 +855,384 @@ test('typed reminted methods preserve both lanes and source, refuse contradictor
       await answers(runtime, selector, 7);
       assert.deepEqual(await images.getBlock('app', observed.objectId), block);
     }
+  });
+});
+
+// WRONG IMPLEMENTATION THIS TEST MUST KILL: one that lets the typed declaration silently win over a
+// local annotation that contradicts it. A locally authored typed revision carries BOTH the legacy
+// Block annotation and the declaration; a record where they disagree did not come from this owner.
+test('a locally authored typed revision refuses annotations that contradict its declaration', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+    for (const lane of ['neutral', 'wasm']) {
+      const selector = `annotated${lane}`;
+      await defineMethodsFromSource({
+        ...options, lane, methods: [{selector, source: '[ ^ 3 ]', retainMethodDefinition: true}],
+      });
+      const observed = await methodBlockRef({...options, selector});
+      const {block, declaration} = await methodArtifacts(images, observed);
+      assert.equal(block.metadata.methodDefinition, 'symmetric-smalltalk/method-source/v1');
+      const withBlock = (metadata) => intercepting(images, {
+        getBlock: async (imageId, id) => id === block.id
+          ? {...block, metadata} : images.getBlock(imageId, id),
+      });
+      for (const [metadata, reason] of [
+        [{...block.metadata, lane: otherLane(lane)}, /disagrees with the annotated execution lane/],
+        [{...block.metadata, selector: 'another'}, /a method of another selector/],
+        [{...block.metadata, methodDefinition: 'symmetric-smalltalk/method-source/v9'}, /unsupported method declaration/],
+      ]) {
+        await refusesWithoutWrites({images, options, watched: withBlock(metadata), selector, observed, reason});
+      }
+      // The annotation claims a typed declaration that the retained source does not carry.
+      await refusesWithoutWrites({
+        images, options, selector, observed, reason: /not a native method/,
+        watched: intercepting(images, {
+          getCodeArtifact: async (imageId, id) => id === declaration.id
+            ? {...declaration, representation: 'symmetric-smalltalk/source-v0', content: textValue('[ ^ 3 ]')}
+            : images.getCodeArtifact(imageId, id),
+        }),
+      });
+      // Unmodified, the same revision is replaceable and stays typed in its lane.
+      await reconcileMethodsFromSource({
+        ...options, methods: [{selector, source: '[ ^ 7 ]', expectedCurrent: observed}],
+      });
+      const next = await methodBlockRef({...options, selector});
+      assert.equal((await laneOf(runtime, next)).lane, lane);
+      assert.equal(await methodSource({images, imageId: 'app', blockRef: next, selector}), '[ ^ 7 ]');
+    }
+  });
+});
+
+// The WASM half of typed admission. ADR 0012 lets one compiled module serve several
+// content-equivalent semantic inputs, so the reused module's compilation input is NOT the record the
+// function wrapper names. The owner therefore follows the function table to the selected member and
+// compares the compiler's own input projection there.
+//
+// WRONG IMPLEMENTATIONS THIS TEST MUST KILL: requiring record identity (rejects every legitimate
+// cache hit, the #387 failure A); accepting any member, a fixed position, a foreign image's
+// artifact, another language's artifact or an incompatible module.
+test('typed WASM admission follows the function table to the compiled input it actually selects', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+
+    // A REAL cache hit, no read facade: the same source is first compiled for a legacy revision and
+    // then authored again as a typed declaration, so the second function wraps the first module.
+    const reused = 'reusedModule';
+    const source = '[ ^ 3 ]';
+    await defineMethodsFromSource({...options, lane: 'wasm', methods: [{selector: reused, source, retainSource: true}]});
+    const legacy = await methodArtifacts(images, await methodBlockRef({...options, selector: reused}));
+    await reconcileMethodsFromSource({
+      ...options, lane: 'wasm', methods: [{selector: reused, source, retainMethodDefinition: true}],
+    });
+    const typed = await methodBlockRef({...options, selector: reused});
+    const authored = await methodArtifacts(images, typed);
+    assert.deepEqual(authored.code.derivedFrom[1], legacy.code.derivedFrom[1], 'the typed revision reuses the legacy module');
+    assert.notEqual(authored.semantic.id, legacy.semantic.id, 'through a different semantic record');
+    const observedReuse = await bindReminted(images, options, reused, typed);
+    const transported = await methodArtifacts(images, observedReuse);
+    const transportedModule = await images.getCodeArtifact('app', transported.code.derivedFrom[1].objectId);
+    assert.equal(transportedModule.derivedFrom.length, 1);
+    assert.notEqual(transportedModule.derivedFrom[0].objectId, transported.semantic.id,
+      'the reminted module still names its ORIGINAL compilation input, not the wrapper\'s');
+    const reuseFrontier = await images.frontier('app');
+    await reconcileMethodsFromSource({...options, methods: [{selector: reused, source, expectedCurrent: observedReuse}]});
+    assert.equal(await images.frontier('app'), reuseFrontier, 'a real cache-hit graph is admitted and replays without writes');
+    await answers(runtime, reused, 3);
+    await reconcileMethodsFromSource({...options, methods: [{selector: reused, source: '[ ^ 8 ]', expectedCurrent: observedReuse}]});
+    assert.deepEqual(await laneOf(runtime, await methodBlockRef({...options, selector: reused})), WASM);
+    await answers(runtime, reused, 8);
+
+    // A grouped module: the method and its nested Block are two ordered members of one module.
+    const selector = 'groupedModule';
+    const nested = '[ ^ [ :x | x ] value: 3 ]';
+    await defineMethodsFromSource({
+      ...options, lane: 'wasm', methods: [{selector, source: nested, retainMethodDefinition: true}],
+    });
+    const observed = await bindReminted(images, options, selector, await methodBlockRef({...options, selector}));
+    const {code, semantic} = await methodArtifacts(images, observed);
+    const module = await images.getCodeArtifact('app', code.derivedFrom[1].objectId);
+    const contract = JSON.parse(module.content.value);
+    assert.deepEqual(contract.functions.map(({memberIndex}) => memberIndex), [0, 1]);
+    assert.equal(module.derivedFrom.length, 2);
+    assert.deepEqual(module.derivedFrom[0], objectRef('app', semantic.id));
+    const withArtifacts = (overrides) => intercepting(images, {
+      getCodeArtifact: async (imageId, id) => {
+        for (const [match, artifact] of overrides) {
+          if (match(imageId, id)) return artifact;
+        }
+        return images.getCodeArtifact(imageId, id);
+      },
+    });
+    const isModule = (imageId, id) => imageId === 'app' && id === module.id;
+    const before = await images.frontier('app');
+    const admitted = async (watched, message) => {
+      await reconcileMethodsFromSource({
+        ...options, images: watched, methods: [{selector, source: nested, expectedCurrent: observed}],
+      });
+      assert.equal(await images.frontier('app'), before, message);
+      assert.deepEqual(await methodBlockRef({...options, selector}), observed);
+    };
+    await admitted(images, 'the unmodified grouped module is admitted');
+
+    // The same module with its members consistently renumbered: the function table says the method
+    // is member 1, and the provenance list is reordered to match. Selection follows the table.
+    const renumbered = {
+      ...module,
+      content: textValue(JSON.stringify({
+        ...contract,
+        functions: contract.functions.map((entry) => ({...entry, memberIndex: 1 - entry.memberIndex})),
+      })),
+      derivedFrom: [module.derivedFrom[1], module.derivedFrom[0]],
+    };
+    await admitted(withArtifacts([[isModule, renumbered]]), 'a consistently renumbered member table is admitted');
+
+    const refused = (overrides, reason) => refusesWithoutWrites({
+      images, options, watched: withArtifacts(overrides), selector, observed, reason,
+    });
+    // Provenance reordered WITHOUT renumbering: the selected member is now the nested Block's input.
+    await refused([[isModule, {...module, derivedFrom: [module.derivedFrom[1], module.derivedFrom[0]]}]],
+      /selects a different semantic member/);
+    // Missing member.
+    await refused([[isModule, {...module, derivedFrom: []}]], /semantic member|module selection/);
+    // An equal-content artifact in ANOTHER image is not this module's local compilation input.
+    await refused([
+      [isModule, {...module, derivedFrom: [objectRef('elsewhere', semantic.id), module.derivedFrom[1]]}],
+      [(imageId, id) => imageId === 'elsewhere' && id === semantic.id, {...semantic, imageId: 'elsewhere'}],
+    ], /selects a different semantic member/);
+    // Equal representation and content under another language is a different compilation input.
+    await refused([
+      [isModule, {...module, derivedFrom: [objectRef('app', 'foreign-language-input'), module.derivedFrom[1]]}],
+      [(imageId, id) => imageId === 'app' && id === 'foreign-language-input',
+        {...semantic, id: 'foreign-language-input', languageId: 'common-lisp'}],
+    ], /selects a different semantic member/);
+    // The module itself: absent, or not this language's compiled module.
+    await refused([[isModule, null]], /no compatible local module/);
+    await refused([[isModule, {...module, languageId: 'common-lisp'}]], /no compatible local module/);
+    await refused([[isModule, {...module, imageId: 'elsewhere'}]], /no compatible local module/);
+  });
+});
+
+// Exact guarded replay over reminted ids compares the whole definition the caller would publish,
+// one property at a time. Each case below differs from the observed revision in exactly ONE respect
+// and must therefore advance the position instead of reporting a write-free success.
+//
+// WRONG IMPLEMENTATION THIS TEST MUST KILL: a replay check that, having lost the deterministic ids
+// the authoring path compares, quietly compares less than the authoring path did.
+test('guarded replay over a reminted typed revision is exact in source, program, provenance and captures', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+    const selector = 'exactReplay';
+    const source = '[ ^ 3 ]';
+    await defineMethodsFromSource({
+      ...options, lane: 'neutral', methods: [{selector, source, retainMethodDefinition: true}],
+    });
+    const original = await methodBlockRef({...options, selector});
+    const fresh = () => bindReminted(images, options, selector, original);
+
+    // Control: nothing differs.
+    let observed = await fresh();
+    let before = await images.frontier('app');
+    await reconcileMethodsFromSource({...options, methods: [{selector, source, expectedCurrent: observed}]});
+    assert.equal(await images.frontier('app'), before, 'the identical definition is a write-free replay');
+
+    const advances = async (request, watched, message) => {
+      await reconcileMethodsFromSource({
+        ...options, images: watched, methods: [{selector, source, ...request, expectedCurrent: observed}],
+      });
+      const next = await methodBlockRef({...options, selector});
+      assert.notDeepEqual(next, observed, message);
+      return next;
+    };
+
+    // Source text alone: whitespace compiles to the identical program, yet the declaration differs.
+    const {semantic} = await methodArtifacts(images, observed);
+    const respaced = await advances({source: '[ ^  3 ]'}, images, 'a changed source text is a new revision');
+    const respacedArtifacts = await methodArtifacts(images, respaced);
+    assert.equal(respacedArtifacts.semantic.content.value, semantic.content.value, 'the semantic program really is unchanged');
+    assert.equal(await methodSource({images, imageId: 'app', blockRef: respaced, selector}), '[ ^  3 ]');
+
+    // Provenance: transported material carries none, so naming one is a different definition.
+    observed = await fresh();
+    await advances({category: 'accessing'}, images, 'a supplied category is a new revision');
+
+    // The semantic program, with identical declared source (a read facade: in the neutral lane the
+    // admission step does not compare program content, so only the replay check can see this).
+    observed = await fresh();
+    const artifacts = await methodArtifacts(images, observed);
+    const program = JSON.parse(artifacts.semantic.content.value);
+    await advances({}, intercepting(images, {
+      getCodeArtifact: async (imageId, id) => id === artifacts.semantic.id
+        ? {...artifacts.semantic, content: textValue(JSON.stringify({...program, parameters: [{id: 'extra', name: 'extra'}]}))}
+        : images.getCodeArtifact(imageId, id),
+    }), 'a different semantic program is a new revision');
+
+    // The capture environment: a parent chain, and a foreign annotation, are not this owner's.
+    for (const [change, message] of [
+      [{parent: objectRef('app', 'some-other-environment')}, 'an environment with a parent is not the method environment'],
+      [{metadata: {smalltalk: 'closure-environment'}}, 'a foreign environment annotation is not the method environment'],
+    ]) {
+      observed = await fresh();
+      const {environment} = await methodArtifacts(images, observed);
+      await advances({}, intercepting(images, {
+        getLexicalEnvironment: async (imageId, id) => id === environment.id
+          ? {...environment, ...change} : images.getLexicalEnvironment(imageId, id),
+      }), message);
+    }
+
+    // A capture-free definition has NO environment; one that points at an environment is different.
+    const free = 'captureFree';
+    const freeMethod = {
+      selector: free,
+      program: {parameters: [], captures: [], body: {op: 'literal', value: integerValue(5)}},
+      source: 'captureFree ^ 5',
+      retainMethodDefinition: true,
+    };
+    await defineMethods({...options, lane: 'neutral', methods: [freeMethod]});
+    const freeObserved = await bindReminted(images, options, free, await methodBlockRef({...options, selector: free}));
+    const freeBlock = await images.getBlock('app', freeObserved.objectId);
+    assert.equal(freeBlock.environment, null);
+    before = await images.frontier('app');
+    await reconcileMethods({...options, methods: [{...freeMethod, expectedCurrent: freeObserved}]});
+    assert.equal(await images.frontier('app'), before, 'the capture-free definition replays without writes');
+    const {environment: borrowed} = await methodArtifacts(images, await fresh());
+    await reconcileMethods({
+      ...options,
+      images: intercepting(images, {
+        getBlock: async (imageId, id) => id === freeBlock.id
+          ? {...freeBlock, environment: objectRef('app', borrowed.id)} : images.getBlock(imageId, id),
+      }),
+      methods: [{...freeMethod, expectedCurrent: freeObserved}],
+    });
+    assert.notDeepEqual(await methodBlockRef({...options, selector: free}), freeObserved,
+      'a capture-free definition is not a Block that carries an environment');
+  });
+});
+
+// The declaration is ordinary semantic material, so it must survive being transported AGAIN: once
+// unmodified, and once after an edit made in the installing image. Nested Blocks ride along in both
+// lanes (a grouped module in the WASM lane, prototype Blocks in the neutral lane).
+test('a typed declaration survives a second remint cycle, before and after an edit, in both lanes', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+    for (const [lane, expectedLane] of [['neutral', NEUTRAL], ['wasm', WASM]]) {
+      const selector = `twice${lane}`;
+      const source = '[ ^ [ :x | x ] value: 3 ]';
+      await defineMethodsFromSource({
+        ...options, lane, methods: [{selector, source, retainMethodDefinition: true}],
+      });
+      const first = await bindReminted(images, options, selector, await methodBlockRef({...options, selector}));
+      const second = await bindReminted(images, options, selector, first);
+      assert.notDeepEqual(second, first);
+      await answers(runtime, selector, 3, 'the twice-reminted method executes');
+      assert.equal(await methodSource({images, imageId: 'app', blockRef: second, selector}), source);
+      const before = await images.frontier('app');
+      await reconcileMethodsFromSource({...options, methods: [{selector, source, expectedCurrent: second}]});
+      assert.equal(await images.frontier('app'), before, 'and replays without writes');
+
+      const edited = '[ ^ [ :x | x ] value: 7 ]';
+      await reconcileMethodsFromSource({...options, methods: [{selector, source: edited, expectedCurrent: second}]});
+      const successor = await methodBlockRef({...options, selector});
+      assert.equal((await laneOf(runtime, successor)).representation, expectedLane.representation);
+      await answers(runtime, selector, 7);
+
+      // The edited successor is locally authored (annotated); transporting it strips that again.
+      const third = await bindReminted(images, options, selector, successor);
+      assert.equal(await methodSource({images, imageId: 'app', blockRef: third, selector}), edited);
+      await answers(runtime, selector, 7, 'the transported successor executes');
+      const again = '[ ^ [ :x | x ] value: 9 ]';
+      await reconcileMethodsFromSource({...options, methods: [{selector, source: again, expectedCurrent: third}]});
+      const last = await methodBlockRef({...options, selector});
+      assert.deepEqual(await laneOf(runtime, last), expectedLane, 'a second authorized edit keeps the lane');
+      assert.equal(await methodSource({images, imageId: 'app', blockRef: last, selector}), again);
+      await answers(runtime, selector, 9);
+    }
+  });
+});
+
+// A typed declaration IS its retained source. On the program-level path, where no source text is
+// implied, asking for one without supplying text is refused before anything is published; otherwise
+// a Block would be annotated as a typed declaration that no declaration artifact backs.
+test('a typed declaration without source is refused before publication', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+    const method = {
+      selector: 'undeclared',
+      program: {parameters: [], captures: [], body: {op: 'literal', value: integerValue(1)}},
+      retainMethodDefinition: true,
+    };
+    for (const lane of ['neutral', 'wasm']) {
+      const before = await images.frontier('app');
+      await assert.rejects(defineMethods({...options, lane, methods: [method]}),
+        /retainMethodDefinition requires source/);
+      assert.equal(await images.frontier('app'), before);
+      assert.equal(await methodBlockRef({...options, selector: 'undeclared'}), null);
+    }
+  });
+});
+
+// Retention is decided per observed revision, never per call. One guarded batch that replaces a
+// typed revision and a legacy one keeps the typed declaration and leaves the legacy one source-null
+// (ADR 0087/0088: an authorized replacement persists no source unless the revision is typed).
+test('one guarded batch retains source for the typed position only', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+    await defineMethodsFromSource({
+      ...options, lane: 'wasm', methods: [
+        {selector: 'batchTyped', source: '[ ^ 1 ]', retainMethodDefinition: true},
+        {selector: 'batchLegacy', source: '[ ^ 2 ]'},
+      ],
+    });
+    const typed = await methodBlockRef({...options, selector: 'batchTyped'});
+    const legacy = await methodBlockRef({...options, selector: 'batchLegacy'});
+    await reconcileMethodsFromSource({
+      ...options, methods: [
+        {selector: 'batchTyped', source: '[ ^ 3 ]', expectedCurrent: typed},
+        {selector: 'batchLegacy', source: '[ ^ 4 ]', expectedCurrent: legacy},
+      ],
+    });
+    const nextTyped = await methodBlockRef({...options, selector: 'batchTyped'});
+    const nextLegacy = await methodBlockRef({...options, selector: 'batchLegacy'});
+    assert.equal(await methodSource({images, imageId: 'app', blockRef: nextTyped, selector: 'batchTyped'}), '[ ^ 3 ]');
+    assert.equal(await methodSource({images, imageId: 'app', blockRef: nextLegacy, selector: 'batchLegacy'}), null,
+      'the legacy replacement persists no source');
+    assert.deepEqual(await laneOf(runtime, nextTyped), WASM);
+    assert.deepEqual(await laneOf(runtime, nextLegacy), WASM);
+    await answers(runtime, 'batchTyped', 3);
+    await answers(runtime, 'batchLegacy', 4);
+  });
+});
+
+// A declaration states the selector it was authored for. Real graph state, no read facade: a typed
+// Block bound at ANOTHER selector's position is neither that position's source nor replaceable there.
+test('a typed declaration bound at another selector is neither browsable source nor replaceable there', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+    const lane = 'neutral';
+    await defineMethodsFromSource({
+      ...options, lane, methods: [
+        {selector: 'declaredHere', source: '[ ^ 1 ]', retainMethodDefinition: true},
+        {selector: 'boundThere', source: '[ ^ 2 ]', retainMethodDefinition: true},
+      ],
+    });
+    const declared = await methodBlockRef({...options, selector: 'declaredHere'});
+    const misplaced = await bindReminted(images, options, 'boundThere', declared);
+    const grants = ['declaredHere', 'boundThere'].map((selector) => ({
+      operation: SMALLTALK_METHOD_READ_OPERATION,
+      resource: smalltalkMethodPositionResource('app', options.classRef, selector),
+    }));
+    const principal = runtime.authority.issue({principal: 'browser', grants: [
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('app', options.classRef.objectId)}, ...grants,
+    ]});
+    const require = (demand) => runtime.authority.require(principal, demand);
+    const describe = (selector) => authorizedDescribeSmalltalkMethod({
+      images, imageId: 'app', classRef: options.classRef, selector, require,
+    });
+    assert.equal((await describe('declaredHere')).source, '[ ^ 1 ]');
+    assert.equal((await describe('boundThere')).source, null,
+      'a declaration for another selector is not this position\'s source');
+    await refusesWithoutWrites({
+      images, options, watched: images, selector: 'boundThere', observed: misplaced,
+      reason: /a method of another selector/,
+    });
   });
 });
