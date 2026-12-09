@@ -321,3 +321,19 @@ coordinator remains a non-exporter.
 because a CodeArtifact dependency graph and a Block+environment are naturally multi-root; the first
 slice may implement the single-root path and the shared/multi-root path together since they share
 the closure walk, but it should NOT defer cycles/shared-refs — those are the point.
+
+## Amendment — closed multi-root sub-bundle projection
+
+The native Life diagnostic (#378, run 48091114411) used a trusted authoring-side
+mapping between infrastructure closure IDs and full release local IDs. That
+mapping need not be transported. The existing `extractSubBundleFromBundle`
+owner now accepts a non-empty, duplicate-free `rootKeys` list selecting named
+roots of an already valid, closed v1 bundle, mutually exclusive with its
+existing single-root arguments. It reuses the same virtual-record exporter to
+produce ONE canonical sub-bundle and the transient sub-local-to-original-local
+ID correspondence, independent of selection order. Cross-root sharing, cycles,
+and aliases are preserved; unselected unreachable records are excluded. This
+is not an external-requirement schema or a compatibility/admission policy.
+The new selection mode refuses bundles with externals; existing single-root
+behavior and v1 bytes are unchanged. Tests: `test/graph-bundle-root-selection.test.js`
+and `test/native-life-serialized-state.test.js`.
