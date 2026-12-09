@@ -424,3 +424,27 @@ protocol/category, a durable Cuis provenance association, a public compiler or a
 reconciliation API. Real Cuis-origin E3 acceptance over the pinned upstream import path has landed as
 slice D of bead `lagrange-images-qax` and is described in the Proof section; the handback on GitHub
 #218 is a separate step and no decision here depends on it.
+
+
+## Candidate amendment — portable typed method replacement (ADR 0096)
+
+The legacy E3 receipt and grant/position/token/expected-current contracts remain
+unchanged. Legacy methods use the original metadata guards and source-retention
+default. A method explicitly authored with `retainMethodDefinition: true` has a
+versioned declaration in its retained-source artifact, carrying selector, source
+and lane. For a guarded replacement with no caller-named lane, the native
+class-builder owner admits the observed declaration against the existing direct
+semantic/executable artifact association and validates the WASM function/module
+selection when applicable. Explicit contradictory local annotations still
+refuse; legacy source-v0 material alone cannot establish the missing role.
+It preserves the declaration and supplied new source in the new revision. The
+authorized seam still only authorizes and forwards the exact observation and
+source; it publishes no lane choice or additional receipt fields.
+
+For admitted typed revisions with reminted IDs, identical guarded replay
+compares the observed declaration, semantic program, lane and exact capture
+bindings/layout, ignoring absent portable annotations only. Legacy authored
+identity checks and unguarded authoring retain their existing contract. This
+is a structural association over trusted graph material, not proof that
+arbitrary executable bytes derive from their claimed source, remote catalog
+admission, or general migration. See ADR 0096 for scope and witnesses.
