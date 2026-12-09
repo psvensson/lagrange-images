@@ -265,7 +265,7 @@ async function authorizedMethodPosition({images, imageId, classRef, selector, re
     );
   }
 
-  const source = await methodSource({images, imageId, blockRef: binding.method, block});
+  const source = await methodSource({images, imageId, blockRef: binding.method, block, selector});
   const provenance = await methodProvenance({images, imageId, blockRef: binding.method, block});
 
   return Object.freeze({
