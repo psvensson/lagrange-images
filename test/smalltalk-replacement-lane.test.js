@@ -5,6 +5,7 @@ import {
   CUIS_SEMANTIC_EXPORT_V2,
   createRuntime,
   defineMethodsFromSource,
+  exportGraphBundleWithSourceMap,
   findSmalltalkKernel,
   importCuisNativePackage,
   installSmalltalkAllocationProtocol,
@@ -13,8 +14,11 @@ import {
   installSymmetricSmalltalkBlock,
   integerValue,
   methodBlockRef,
+  methodSource,
   objectRef,
+  prepareGraphBundleImport,
   reconcileMethodsFromSource,
+  textValue,
 } from '../src/runtime.js';
 import {
   SmalltalkMethodLaneError,
@@ -34,11 +38,9 @@ import {
 //
 // WHY THIS OWNER AND NOT THE SEAM. `installMethods` publishes `metadata: {smalltalk: 'method',
 // selector, lane}` on every method Block it installs, and already compares that field in
-// `isSameInstalledMethod`. Reading it back here is the owner reading its own record. Nothing in this
-// path opens a Block's CODE artifact, decodes an executable representation or consults the executor
-// registry — which is exactly why the same question may not be answered in
-// `smalltalk-authorized-method-replacement.js` (ADR 0087/0088 rejected a second CodeArtifact
-// decoder), and `test/smalltalk-authorized-method-replacement.test.js` keeps that boundary honest.
+// `isSameInstalledMethod`. Legacy records keep those guards. The typed declaration amendment
+// validates its direct semantic/executable association through the existing artifact owners here,
+// not in `smalltalk-authorized-method-replacement.js`. The latter remains a thin authorized seam.
 //
 // Every proof here makes the competing outcomes OBSERVABLE — a distinct integer through a real send,
 // and the code artifact's own representation — because the wrong implementations these tests exist
@@ -643,5 +645,117 @@ test('the Cuis adapter fixture really is WASM-lane material', async () => {
       record.kind === 'block' && record.metadata?.smalltalk === 'method' && record.metadata.selector === 'answer');
     assert.equal(blocks.length, 1);
     assert.equal(blocks[0].metadata.lane, 'wasm');
+  });
+});
+
+
+// A lower-cost owner fixture complements the application-scale Life witness.
+// Remint actual method material through the ordinary graph owner. Trusted
+// setup binds the imported Block to an existing native position, so this test
+// isolates lane/replay semantics from kernel/class migration.
+test('typed reminted methods preserve both lanes and source, refuse contradictory declarations, and replay without writes', async () => {
+  await withKernel(async (runtime, options) => {
+    const {images} = runtime;
+    async function bindReminted(selector, original) {
+      const exported = await exportGraphBundleWithSourceMap({images, roots: {method: original}});
+      const plan = await prepareGraphBundleImport({
+        images, targetImageId: 'app', bundle: exported.bundle,
+        expectedContentIdentity: exported.contentIdentity,
+      });
+      await images.createRecords('app', plan.recordInputs);
+      const ref = plan.roots.method;
+      assert.notDeepEqual(ref, original);
+      assert.deepEqual((await images.getBlock('app', ref.objectId)).metadata, {});
+      const behavior = await images.getObject('app', options.classRef.objectId);
+      const dictionaryRef = behavior.slots['behavior-methods'];
+      const record = await images.getObject('app', dictionaryRef.objectId);
+      const indexed = [...record.indexed];
+      let bound = 0;
+      for (let index = 0; index < indexed.length; index += 3) {
+        if (indexed[index + 1]?.value === selector) {
+          indexed[index + 2] = ref;
+          bound += 1;
+        }
+      }
+      assert.equal(bound, 1);
+      await images.putObject('app', {
+        id: record.id, shape: record.shape, slots: record.slots, indexed, metadata: record.metadata,
+      }, {expectedVersion: record._version});
+      assert.deepEqual(await methodBlockRef({...options, selector}), ref);
+      return ref;
+    }
+    for (const [lane, selector, expectedLane] of [['neutral', 'typedNeutral', NEUTRAL], ['wasm', 'typedWasm', WASM]]) {
+      const source = '[ ^ 3 ]';
+      await defineMethodsFromSource({
+        ...options, lane, methods: [{selector, source, retainMethodDefinition: true}],
+      });
+      const original = await methodBlockRef({...options, selector});
+      const observed = await bindReminted(selector, original);
+      const block = await images.getBlock('app', observed.objectId);
+      const code = await images.getCodeArtifact('app', block.code.objectId);
+      const semantic = await images.getCodeArtifact('app', code.derivedFrom[0].objectId);
+      const retained = await images.getCodeArtifact('app', semantic.derivedFrom[0].objectId);
+      assert.deepEqual(JSON.parse(retained.content.value), {selector, source, lane});
+      await answers(runtime, selector, 3);
+
+      const before = await images.frontier('app');
+      for (const replacement of [
+        {...retained, content: textValue(JSON.stringify({selector: 'wrong', source, lane}))},
+        {...retained, content: textValue(JSON.stringify({selector, source, lane: lane === 'wasm' ? 'neutral' : 'wasm'}))},
+        {...retained, content: textValue(JSON.stringify({selector, source}))},
+        {...retained, representation: 'symmetric-smalltalk/source-v0', content: textValue(source)},
+      ]) {
+        const watched = intercepting(images, {
+          getCodeArtifact: async (imageId, id) => id === retained.id
+            ? replacement : images.getCodeArtifact(imageId, id),
+        });
+        await assert.rejects(reconcileMethodsFromSource({
+          ...options, images: watched, methods: [{selector, source: '[ ^ 7 ]', expectedCurrent: observed}],
+        }), {name: 'SmalltalkMethodLaneError'});
+        assert.equal(await images.frontier('app'), before);
+        assert.deepEqual(await methodBlockRef({...options, selector}), observed);
+      }
+      if (lane === 'wasm') {
+        const moduleRef = code.derivedFrom[1];
+        const module = await images.getCodeArtifact('app', moduleRef.objectId);
+        const watched = intercepting(images, {
+          getCodeArtifact: async (imageId, id) => id === module.id
+            ? {...module, derivedFrom: [objectRef('app', retained.id)]} : images.getCodeArtifact(imageId, id),
+        });
+        await assert.rejects(reconcileMethodsFromSource({
+          ...options, images: watched, methods: [{selector, source: '[ ^ 7 ]', expectedCurrent: observed}],
+        }), /different semantic member/);
+        assert.equal(await images.frontier('app'), before);
+      }
+      await reconcileMethodsFromSource({
+        ...options, methods: [{selector, source, expectedCurrent: observed}],
+      });
+      assert.equal(await images.frontier('app'), before, 'identical replay over reminted IDs is write-free');
+      assert.deepEqual(await methodBlockRef({...options, selector}), observed);
+      const changed = '[ ^ 7 ]';
+      await reconcileMethodsFromSource({
+        ...options, methods: [{selector, source: changed, expectedCurrent: observed}],
+      });
+      const next = await methodBlockRef({...options, selector});
+      assert.notDeepEqual(next, observed);
+      assert.deepEqual(await laneOf(runtime, next), expectedLane);
+      assert.equal(await methodSource({images, imageId: 'app', blockRef: next, selector}), changed);
+      const newBlock = await images.getBlock('app', next.objectId);
+      const newCode = await images.getCodeArtifact('app', newBlock.code.objectId);
+      const newSemantic = await images.getCodeArtifact('app', newCode.derivedFrom[0].objectId);
+      const newDeclaration = await images.getCodeArtifact('app', newSemantic.derivedFrom[0].objectId);
+      assert.deepEqual(JSON.parse(newDeclaration.content.value), {selector, source: changed, lane});
+      const after = await images.frontier('app');
+      await assert.rejects(reconcileMethodsFromSource({
+        ...options, methods: [{selector, source: '[ ^ 9 ]', expectedCurrent: observed}],
+      }), {name: 'SmalltalkStaleMethodPositionError'});
+      assert.equal(await images.frontier('app'), after);
+      await reconcileMethodsFromSource({
+        ...options, methods: [{selector, source: changed, expectedCurrent: next}],
+      });
+      assert.equal(await images.frontier('app'), after, 'identical replay of successor is write-free');
+      await answers(runtime, selector, 7);
+      assert.deepEqual(await images.getBlock('app', observed.objectId), block);
+    }
   });
 });
