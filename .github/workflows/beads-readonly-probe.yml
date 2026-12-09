@@ -1,0 +1,91 @@
+# Disposable diagnostic branch only. Not a merge candidate or a production workflow.
+name: Beads remote read-only connectivity probe
+on:
+  push:
+    branches: [agent/beads-readonly-continuation-20261209]
+permissions:
+  contents: read
+concurrency:
+  group: beads-readonly-continuation-20261209
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.repository == 'psvensson/lagrange-images' && github.ref == 'refs/heads/agent/beads-readonly-continuation-20261209'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Confirm authoritative remote and download the pinned Beads binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git remote get-url origin)" = "https://github.com/psvensson/lagrange-images"
+          node -e 'if (require("./package.json").devDependencies["@beads/bd"] !== "1.2.2") process.exit(1)'
+          node -e 'const m=require("./.beads/metadata.json"); if(m.dolt_mode!=="embedded" || m.project_id!=="3874351b-29f1-4999-a2d9-4d4bdb4b6777") process.exit(1)'
+          grep -Fx 'sync.remote: "git+https://github.com/psvensson/lagrange-images"' .beads/config.yaml >/dev/null
+          git ls-remote --exit-code origin refs/dolt/data >"$RUNNER_TEMP/beads-remote-ref"
+          echo "BEADS_PROBE remote-present"
+          archive="$RUNNER_TEMP/beads-1.2.2.tar.gz"
+          mkdir "$RUNNER_TEMP/beads-bin"
+          curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry 2 -fsSL \
+            https://github.com/gastownhall/beads/releases/download/v1.2.2/beads_1.2.2_linux_amd64.tar.gz -o "$archive"
+          echo "8140098a51d3b81d5548d1c5e6db1a2d9930e5d141efe2a4bff7d079c4d321e8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP/beads-bin" bd
+          chmod +x "$RUNNER_TEMP/beads-bin/bd"
+          "$RUNNER_TEMP/beads-bin/bd" version
+      - name: Bootstrap existing Dolt graph locally and verify one known ID
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export GIT_TERMINAL_PROMPT=0
+          bd="$RUNNER_TEMP/beads-bin/bd"
+          # No credentials are persisted, no push/update commands, no issue content in output.
+          # Command output is deliberately discarded with the ephemeral runner, even on failure.
+          if ! timeout 180 "$bd" bootstrap --non-interactive >"$RUNNER_TEMP/beads-bootstrap.log" 2>&1; then
+            echo "BEADS_PROBE bootstrap-failed"
+            exit 1
+          fi
+          echo "BEADS_PROBE bootstrap-succeeded"
+          if ! timeout 45 "$bd" show lagrange-images-0pxf.4 --json >"$RUNNER_TEMP/beads-known.json" 2>"$RUNNER_TEMP/beads-known.err"; then
+            echo "BEADS_PROBE known-issue-read-failed"
+            exit 1
+          fi
+          node -e 'const v=require(process.argv[1]); const rows=Array.isArray(v)?v:[v]; if(!rows.some(x=>x && x.id==="lagrange-images-0pxf.4")) process.exit(1)' "$RUNNER_TEMP/beads-known.json"
+          echo "BEADS_PROBE known-issue-present"
+          if ! timeout 45 "$bd" ready --json >"$RUNNER_TEMP/beads-ready.json" 2>"$RUNNER_TEMP/beads-ready.err"; then
+            echo "BEADS_PROBE ready-read-failed"
+            exit 1
+          fi
+          node -e 'if(!Array.isArray(require(process.argv[1]))) process.exit(1)' "$RUNNER_TEMP/beads-ready.json"
+          echo "BEADS_PROBE ready-readable"
+          # Allowlisted existing IDs only, and only routing metadata (no descriptions, names or notes).
+          for issue in lagrange-images-1zp2 lagrange-images-j3u1 lagrange-images-mr65 lagrange-images-1emy lagrange-images-92s0 lagrange-images-0pxf.4 lagrange-images-f5kd; do
+            if ! timeout 30 "$bd" show "$issue" --json >"$RUNNER_TEMP/beads-status.json" 2>"$RUNNER_TEMP/beads-status.err"; then
+              echo "BEADS_STATUS unavailable $issue"
+              continue
+            fi
+            node -e 'const v=require(process.argv[1]); const x=(Array.isArray(v)?v:[v]).find(x=>x && x.id===process.argv[2]); if(!x) process.exit(1); console.log("BEADS_STATUS "+JSON.stringify({id:x.id,status:x.status,priority:x.priority,type:x.issue_type??x.type}));' "$RUNNER_TEMP/beads-status.json" "$issue"
+          done
+          # Find possible overlapping work without disclosing task contents.
+          for keyword in "self-host" "self-use" "installable service" "decision allocation" "development environment"; do
+            if ! timeout 30 "$bd" list --all --limit 0 --title-contains "$keyword" --json >"$RUNNER_TEMP/beads-match.json" 2>"$RUNNER_TEMP/beads-match.err"; then
+              echo "BEADS_MATCH unavailable"
+              continue
+            fi
+            node -e 'const v=require(process.argv[1]); if(!Array.isArray(v)) process.exit(1); const rows=v.filter(x=>x&&/^lagrange-images-[a-zA-Z0-9.]+$/.test(x.id)).slice(0,40).map(x=>({id:x.id,status:x.status,priority:x.priority})); console.log("BEADS_MATCH "+JSON.stringify({keyword:process.argv[2],rows}));' "$RUNNER_TEMP/beads-match.json" "$keyword"
+          done
+          rm -f "$RUNNER_TEMP/beads-status.json" "$RUNNER_TEMP/beads-status.err" "$RUNNER_TEMP/beads-match.json" "$RUNNER_TEMP/beads-match.err"
+          git ls-remote --exit-code origin refs/dolt/data >"$RUNNER_TEMP/beads-remote-ref-after"
+          if cmp -s "$RUNNER_TEMP/beads-remote-ref" "$RUNNER_TEMP/beads-remote-ref-after"; then
+            echo "BEADS_PROBE remote-ref-unchanged"
+          else
+            echo "BEADS_PROBE remote-ref-changed-concurrently"
+          fi
+      - name: Discard local diagnostic data
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/beads-bootstrap.log" "$RUNNER_TEMP/beads-known.json" "$RUNNER_TEMP/beads-known.err" "$RUNNER_TEMP/beads-ready.json" "$RUNNER_TEMP/beads-ready.err"
