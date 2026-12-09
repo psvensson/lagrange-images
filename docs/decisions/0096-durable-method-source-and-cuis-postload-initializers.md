@@ -143,3 +143,18 @@ successor of Life's `nextState`, installs it through the guarded managed owner i
 independently bootstrapped infrastructure, and reads, replaces and replays it through
 the public authorized seams with the original oracle and shared infrastructure
 unchanged.
+
+Evidence, 2026-12-09 (bead `lagrange-images-mr65`). The last test in
+`test/native-life-serialized-state.test.js` now covers successor capture and recovery.
+It installs the editable Life release, runs it, and forks that Image as a candidate. It
+replaces `nextState` in the candidate through the authorized seam, runs the frozen
+oracle and a test of the new behavior, and checks that no record of the original Image
+changed. It captures the candidate's live graph as a new Project release with the
+existing release owner; the original release stays unchanged. The successor is selected
+from a single trusted local Library and installed as a first install into a fresh Image
+in a second runtime. After that runtime closes and reopens, the successor's source, live
+state and behavior read back without recompilation. A second authorized edit that names
+no lane then compiles to `wasm-function/v2` from the recovered declaration. Scope: the
+development runtime uses the mock backend. The successor runtime uses the Lagrange
+backend adapter over a local SQLite file on one host. This is not real distributed
+Lagrange. No upgrade, activation or migration is exercised.
