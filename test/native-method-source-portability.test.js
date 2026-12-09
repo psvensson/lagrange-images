@@ -139,8 +139,8 @@ test('the native method source owner follows the direct retained-source edge bef
 
 // Candidate first slice for the observed native Life edit refusal (#386).
 // A versioned declaration must be identity-bearing without restoring metadata,
-// and the old authoring/release bytes must not be rewritten. This deliberately
-// does NOT change the existing authorized replacement/lane contract yet.
+// and the old authoring/release bytes must not be rewritten. The declaration
+// explicitly binds the lane; separate lane and Life tests exercise editing.
 test('a typed native method declaration survives release in both lanes without changing legacy identity', async () => {
   const runtime = await createRuntime({backend: {mode: 'mock'}});
   try {
@@ -202,14 +202,16 @@ test('a typed native method declaration survives release in both lanes without c
         assert.equal(retained.content.value, source);
       } else {
         assert.equal(retained.representation, 'symmetric-smalltalk/method-source/v1');
-        assert.equal(retained.content.value, JSON.stringify({selector, source}));
+        assert.equal(retained.content.value, JSON.stringify({selector, source, lane}));
         assert.equal(await methodSource({images, imageId: TARGET, blockRef, selector: 'another'}), null);
         // Reject noncanonical, extra-field and wrong-type declarations. No
         // alternative source path, guessed ID, or arbitrary artifact search.
         for (const value of [
-          JSON.stringify({selector, source, extra: true}),
-          JSON.stringify({source, selector}),
-          JSON.stringify({selector, source: 42}),
+          JSON.stringify({selector, source, lane, extra: true}),
+          JSON.stringify({source, selector, lane}),
+          JSON.stringify({selector, source: 42, lane}),
+          JSON.stringify({selector, source}),
+          JSON.stringify({selector, source, lane: 'jvm'}),
           '{"selector":',
         ]) {
           const reader = {getCodeArtifact: async (imageId, id) => {
