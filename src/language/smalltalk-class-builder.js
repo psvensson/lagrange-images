@@ -33,6 +33,7 @@ import {
   lexicalEnvironmentProjection,
 } from '../graph/ensure-records.js';
 import {TupleSet} from '../support/tuple-map.js';
+import {wasmSemanticInput} from '../compilation/wasm-semantic-input.js';
 import {sameRef} from './smalltalk-lookup.js';
 import {ensureMethodDictionaryShape} from './smalltalk-method-dictionary-migration.js';
 import {directNestedBlocks, installNestedPrototypes} from './smalltalk-nested-blocks.js';
@@ -301,8 +302,20 @@ async function installedMethodLane({images, classRef, selector, block}) {
       refuse('the method executable has an invalid module selection');
     }
     const semanticRef = objectRef(semantic.imageId, semantic.id);
-    if (!sameRef(module.derivedFrom?.[selected.descriptor.memberIndex], semanticRef)) {
-      refuse('the method executable selects a different semantic member');
+    const compiledRef = module.derivedFrom?.[selected.descriptor.memberIndex];
+    if (!sameRef(compiledRef, semanticRef)) {
+      // ADR 0012: the function wrapper preserves the current semantic ref;
+      // the reused module keeps its original compilation provenance. Reuse
+      // is content-based, not an assertion that those record IDs agree.
+      if (!isObjectRef(compiledRef) || compiledRef.imageId !== block.imageId) {
+        refuse('the method executable selects a different semantic member');
+      }
+      const compiled = await images.getCodeArtifact(compiledRef.imageId, compiledRef.objectId);
+      if (compiled?.kind !== 'code-artifact' || compiled.id !== compiledRef.objectId
+        || compiled.imageId !== compiledRef.imageId
+        || canonicalJson(wasmSemanticInput(compiled)) !== canonicalJson(wasmSemanticInput(semantic))) {
+        refuse('the method executable selects a different semantic member');
+      }
     }
   }
   return {lane: declaration.lane, definition: artifacts};
