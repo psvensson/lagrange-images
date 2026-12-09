@@ -444,10 +444,31 @@ async function exportGraphBundleWithSourceMap(options = {}) {
   return await exportGraphBundleInternal({...options, includeSourceMap: true});
 }
 
-async function extractSubBundleFromBundle({bundle, rootLocalId, rootKey = 'root', crypto} = {}) {
+async function extractSubBundleFromBundle({bundle, rootLocalId, rootKey, rootKeys, crypto} = {}) {
   assertGraphBundleV1(bundle);
-  if (typeof rootLocalId !== 'string' || !Object.hasOwn(bundle.records, rootLocalId)) {
-    throw new TypeError(`rootLocalId ${JSON.stringify(rootLocalId)} is not present in bundle.records`);
+  // A named subset of existing release roots must be projected together: one
+  // correspondence for their entire closure preserves sharing across roles.
+  // Limit this new selection mode to closed bundles (ADR 0075), without
+  // changing the existing single-root or external-requirement contract.
+  let selected;
+  if (rootKeys !== undefined) {
+    if (rootLocalId !== undefined || rootKey !== undefined) {
+      throw new TypeError('rootKeys cannot be combined with rootLocalId or rootKey');
+    }
+    if (Object.keys(bundle.externals).length !== 0) {
+      throw new TypeError('rootKeys selection requires a closed graph bundle');
+    }
+    if (!Array.isArray(rootKeys) || rootKeys.length === 0
+      || Array.from(rootKeys).some((key) => typeof key !== 'string' || !Object.hasOwn(bundle.roots, key))
+      || new Set(rootKeys).size !== rootKeys.length) {
+      throw new TypeError('rootKeys must be a non-empty list of distinct existing bundle root keys');
+    }
+    selected = Object.fromEntries(rootKeys.map((key) => [key, bundle.roots[key]]));
+  } else {
+    if (typeof rootLocalId !== 'string' || !Object.hasOwn(bundle.records, rootLocalId)) {
+      throw new TypeError(`rootLocalId ${JSON.stringify(rootLocalId)} is not present in bundle.records`);
+    }
+    selected = {[rootKey === undefined ? 'root' : rootKey]: rootLocalId};
   }
   const VIRTUAL_IMAGE = 'bundle-virtual';
   const virtualTargetRefs = {};
@@ -488,7 +509,7 @@ async function extractSubBundleFromBundle({bundle, rootLocalId, rootKey = 'root'
   };
   const exported = await exportGraphBundleWithSourceMap({
     images: virtualImages,
-    roots: {[rootKey]: objectRef(VIRTUAL_IMAGE, rootLocalId)},
+    roots: Object.fromEntries(Object.entries(selected).map(([key, localId]) => [key, virtualTargetRefs[localId]])),
     referencePolicy: {classify: (ref) => (ref.imageId === VIRTUAL_IMAGE ? 'internal' : 'external')},
     crypto,
   });
