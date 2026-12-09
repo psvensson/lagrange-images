@@ -32,6 +32,7 @@ import {
   lagrangeCodeV0ToResumableWasmModuleCompiler,
 } from '../wasm/resumable-compiler.js';
 import {CompilationService} from './compilation-service.js';
+import {wasmSemanticInput} from './wasm-semantic-input.js';
 import {CodeCompilerRegistry} from './compiler-registry.js';
 import {CompilationGroupCompilerRegistry} from './group-compiler-registry.js';
 
@@ -74,21 +75,13 @@ async function compileWithV1ResumableFallback(request, context, tailCompiler, re
   }
 }
 
-const sourceCacheKey = ({source}) => Object.freeze({
-  languageId: source.languageId,
-  representation: source.representation,
-  content: source.content,
-});
+const sourceCacheKey = ({source}) => wasmSemanticInput(source);
 
 const groupCacheKey = ({group, members}) => Object.freeze({
   policyId: group.policyId,
   targetRepresentation: group.targetRepresentation,
   options: group.options,
-  members: members.map((member) => Object.freeze({
-    languageId: member.languageId,
-    representation: member.representation,
-    content: member.content,
-  })),
+  members: members.map(wasmSemanticInput),
 });
 
 const reusableLagrangeCodeV0ToWasmCompiler = Object.freeze({

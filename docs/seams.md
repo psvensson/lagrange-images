@@ -85,6 +85,7 @@ an interface or definition artifact.
 | Representation | What it holds |
 | --- | --- |
 | `symmetric-smalltalk/source-v0` | language source text |
+| `symmetric-smalltalk/method-source/v1` | a retained native method DECLARATION: the text `JSON.stringify({selector, source, lane})` in that field order (ADR 0096 amendment). Written only for a method authored with `retainMethodDefinition: true`; read only through the class builder (`methodSource`, lane admission) |
 | `symmetric-smalltalk/syntax-v0` | parsed syntax |
 | `common-lisp/source-v0` | in-image Common Lisp source text (ADR 0099) |
 | `common-lisp/syntax-v0` | parsed Common Lisp S-expression AST (ADR 0099) |
