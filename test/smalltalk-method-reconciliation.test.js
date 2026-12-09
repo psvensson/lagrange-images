@@ -9,6 +9,7 @@ import {
   installSymmetricSmalltalkBlock,
   integerValue,
   methodBlockRef,
+  methodSource,
   objectRef,
   readBehavior,
   reconcileMethods,
@@ -111,6 +112,39 @@ test('concurrent identical native method revisions converge on the winning dicti
     assert.deepEqual(await execute(runtime, 'reconciledValue', 'execute-identical-winner'), integerValue(2));
     // Boundary falsifier: deleting the class-builder VersionConflictError translation makes the
     // stale outer CAS escape raw here instead of reaching these assertions.
+    for (const record of (await runtime.images.listRecords('app')).filter(({id}) => id.includes('/revision/'))) {
+      assert.equal(record._version, 1, `${record.kind} ${record.id} was admitted exactly once`);
+    }
+  });
+});
+
+// The same convergence for a typed declaration (ADR 0096 amendment). The loser classifies the
+// winner by the identity IT would have written, so the typed opt-in has to reach that
+// classification: computing the legacy revision id there reports a conflict for an identical winner.
+test('concurrent identical typed method declarations converge on the winning dictionary CAS', async () => {
+  await withFixture(async (runtime, _kernel, options) => {
+    const typed = {...method(2), source: 'reconciledValue ^ 2', retainMethodDefinition: true};
+    const reconcileTyped = () => reconcileMethods({...options, methods: [typed]});
+    const putObject = runtime.images.putObject.bind(runtime.images);
+    let winner = null;
+    runtime.images.putObject = async (imageId, input, writeOptions) => {
+      if (winner === null && input.id === `${options.classRef.objectId}/methods`
+        && writeOptions?.expectedVersion !== undefined) {
+        runtime.images.putObject = putObject;
+        winner = await reconcileTyped();
+      }
+      return await putObject(imageId, input, writeOptions);
+    };
+
+    const loserResult = await reconcileTyped();
+    runtime.images.putObject = putObject;
+    assert.ok(winner, 'the identical contender won between validation and publication');
+    assert.deepEqual(loserResult, winner, 'the stale contender adopted the complete semantic winner');
+    assert.deepEqual(await execute(runtime, 'reconciledValue', 'execute-identical-typed-winner'), integerValue(2));
+    const current = await methodBlockRef({...options, selector: 'reconciledValue'});
+    assert.equal(await methodSource({
+      images: runtime.images, imageId: 'app', blockRef: current, selector: 'reconciledValue',
+    }), 'reconciledValue ^ 2');
     for (const record of (await runtime.images.listRecords('app')).filter(({id}) => id.includes('/revision/'))) {
       assert.equal(record._version, 1, `${record.kind} ${record.id} was admitted exactly once`);
     }

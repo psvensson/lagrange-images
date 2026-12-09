@@ -16,7 +16,8 @@ import {sameRef} from './smalltalk-lookup.js';
 // It replaces ONE EXISTING method at the logical position ADR 0086 already defines — `{Class or
 // Metaclass, selector}` — from explicitly supplied new source, only if the binding the caller
 // OBSERVED is still the current one. It adds no method, removes none, edits no class, persists no
-// source, carries no protocol/category and no Cuis provenance, and publishes no compiler and no
+// source on legacy revisions (the typed declaration owner preserves typed source), carries no
+// protocol/category and no Cuis provenance, and publishes no compiler and no
 // generic reconciliation API.
 //
 // THIS MODULE OWNS EXACTLY SIX THINGS, and deliberately nothing else:
@@ -83,9 +84,10 @@ import {sameRef} from './smalltalk-lookup.js';
 // which is all the owner needs; the Environment never has to know what a lane is, and a future
 // explicit lane migration would be a separate operation with its own policy.
 //
-// SOURCE IS NOT PERSISTED. `source` is the explicitly supplied NEW source and this seam is not a
-// source editor: it compiles through the existing owner and retains no text, so ADR 0087's
-// `source: null` stays truthful after a successful replacement. #218 scopes E3 this way on purpose.
+// Legacy E3 does not retain source: ADR 0087's `source: null` remains truthful.
+// For an explicitly typed native declaration, the class builder owns preservation
+// of its source/selector/lane; this seam still only supplies new source and the
+// caller's exact observation, and neither chooses a lane nor requests retention.
 //
 // THE RESULT IS DELIBERATELY MINIMAL. `{replaced: true}`, frozen, and nothing else — no new Block
 // ref, no descriptor, no replacement token, no source. The consumer has already committed to a fresh

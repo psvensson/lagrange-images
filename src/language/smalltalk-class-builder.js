@@ -33,6 +33,7 @@ import {
   lexicalEnvironmentProjection,
 } from '../graph/ensure-records.js';
 import {TupleSet} from '../support/tuple-map.js';
+import {wasmSemanticInput} from '../compilation/wasm-semantic-input.js';
 import {sameRef} from './smalltalk-lookup.js';
 import {ensureMethodDictionaryShape} from './smalltalk-method-dictionary-migration.js';
 import {directNestedBlocks, installNestedPrototypes} from './smalltalk-nested-blocks.js';
@@ -60,7 +61,7 @@ import {
   readBehavior,
 } from './smalltalk-kernel.js';
 import {WASM_FUNCTION_V1, WASM_FUNCTION_V2} from '../code/wasm-artifacts.js';
-import {functionModuleRef} from '../wasm/function-contract.js';
+import {functionModuleRef, resolveFunctionContract} from '../wasm/function-contract.js';
 import {WASM_MODULE_V2, readModuleDescriptor, soleModuleEntry} from '../wasm/module-contract.js';
 import {assembleWasmV1FunctionArtifact} from '../wasm/tree-installer-v1.js';
 import {ensureClassStateCompanion} from './smalltalk-class-state.js';
@@ -238,33 +239,11 @@ function assertMethodLane(lane) {
   return lane;
 }
 
-// The execution lane a native method revision was compiled in — the ONE question bead
-// lagrange-images-it3 exists to give an owner.
-//
-// `installMethods` publishes `metadata: {smalltalk: 'method', selector, lane}` on every method Block
-// it installs, and `isSameInstalledMethod` already compares part of that same record to decide
-// whether a definition is the one already installed. So this owner is reading back a fact IT WROTE
-// ITSELF. That is what makes the question answerable here and not at a public seam: nothing below
-// opens the Block's code artifact, decodes an executable representation or consults an executor
-// registry, so no second CodeArtifact decoder is created — the path ADR 0087 rejected for the read
-// seam and ADR 0088 rejected for the write seam.
-//
-// It validates the whole of that small contract rather than reading `lane` out of it in isolation,
-// because "this ref is bound at the position" is not yet "this ref is a native method revision of
-// THIS position". A record that is absent, is not marked as an ordinary native method, names a
-// DIFFERENT selector, or records no usable lane cannot have a lane preserved from it. Identity is
-// deliberately NOT reconstructed from ids: `isSameInstalledMethod` does that for a different
-// question (is this the definition already installed), and answering THIS question that way would
-// make a legitimately revised method unreplaceable.
-//
-// The ref's own shape — unpinned, local to this image — is NOT rechecked here.
-// `readExpectedCurrentBindings` is the owner of that rule and has already applied it; restating it
-// would be the duplication bead lagrange-images-jtz.2 was closed to remove.
-//
-// There is deliberately NO default anywhere in here. Answering "neutral because we could not tell"
-// would migrate the execution representation of exactly the records whose provenance is least
-// trustworthy: every method binding this owner writes carries this metadata, so one that does not
-// arrived through a generic graph write — the threat model `assertUniqueSelectorShape` exists for.
+// The existing native owner chooses the policy of the immutable observed
+// revision, never that of the current winner. Legacy authored revisions keep
+// their original metadata guards. A transported declaration is semantic
+// material: it must carry the selector and lane and agree with the executable
+// and its direct semantic input. Missing legacy metadata is not a declaration.
 async function installedMethodLane({images, classRef, selector, block}) {
   const refuse = (reason) => {
     throw new SmalltalkMethodLaneError(
@@ -274,10 +253,72 @@ async function installedMethodLane({images, classRef, selector, block}) {
   };
   const record = await images.getBlock(block.imageId, block.objectId);
   if (!record) refuse('the observed revision is not a Block in this image');
-  if (record.metadata?.smalltalk !== 'method') refuse('the observed revision is not a native method');
-  if (record.metadata?.selector !== selector) refuse('the observed revision is a method of another selector');
-  if (!isMethodLane(record.metadata?.lane)) refuse('the observed revision records no known execution lane');
-  return record.metadata.lane;
+  const metadata = record.metadata ?? {};
+  const annotated = ['smalltalk', 'selector', 'lane', 'methodDefinition'].some((key) => Object.hasOwn(metadata, key));
+  if (annotated) {
+    if (metadata.smalltalk !== 'method') refuse('the observed revision is not a native method');
+    if (metadata.selector !== selector) refuse('the observed revision is a method of another selector');
+    if (!isMethodLane(metadata.lane)) refuse('the observed revision records no known execution lane');
+    if (Object.hasOwn(metadata, 'methodDefinition') && metadata.methodDefinition !== NATIVE_METHOD_SOURCE_V1) {
+      refuse('the observed revision records an unsupported method declaration');
+    }
+  }
+
+  const artifacts = await readNativeMethodArtifacts({images, imageId: block.imageId, blockRef: block, block: record});
+  if (artifacts?.sourceArtifact?.representation !== NATIVE_METHOD_SOURCE_V1) {
+    if (!annotated || Object.hasOwn(metadata, 'methodDefinition')) refuse('the observed revision is not a native method');
+    return {lane: metadata.lane, definition: null};
+  }
+  const {code, semantic, declaration} = artifacts;
+  if (!declaration) refuse('the observed revision has a malformed method declaration');
+  if (declaration.selector !== selector) refuse('the observed revision is a method of another selector');
+  if (annotated && declaration.lane !== metadata.lane) refuse('the method declaration disagrees with the annotated execution lane');
+
+  const neutralRepresentation = {
+    [LAGRANGE_CODE_V0]: NEUTRAL_EXPRESSION_V0,
+    [LAGRANGE_CODE_V1]: NEUTRAL_EXPRESSION_V1,
+    [LAGRANGE_CODE_V2]: NEUTRAL_EXPRESSION_V2,
+  }[semantic.representation];
+  if (declaration.lane === 'neutral' && code.representation !== neutralRepresentation) {
+    refuse('the method declaration disagrees with the executable lane');
+  }
+  if (declaration.lane === 'wasm') {
+    if (code.representation !== WASM_FUNCTION_V2) refuse('the method declaration disagrees with the executable lane');
+    // The existing function/module owners validate the selection and its
+    // semantic member, including grouped compilations. Do not select by name,
+    // copy metadata or accept a foreign module. This is a structural check of
+    // trusted release material, not proof that arbitrary bytes were compiled
+    // from the claimed source.
+    const moduleRef = functionModuleRef(code);
+    const module = await images.getCodeArtifact(moduleRef.imageId, moduleRef.objectId);
+    if (!module || module.kind !== 'code-artifact' || module.id !== moduleRef.objectId
+      || module.imageId !== block.imageId || module.languageId !== SYMMETRIC_SMALLTALK_ID
+      || module.representation !== WASM_MODULE_V2) refuse('the method executable has no compatible local module');
+    let selected;
+    try {
+      selected = resolveFunctionContract(code, readModuleDescriptor(module));
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      refuse('the method executable has an invalid module selection');
+    }
+    const semanticRef = objectRef(semantic.imageId, semantic.id);
+    const compiledRef = module.derivedFrom?.[selected.descriptor.memberIndex];
+    if (!sameRef(compiledRef, semanticRef)) {
+      // ADR 0012: the function wrapper preserves the current semantic ref;
+      // the reused module keeps its original compilation provenance. Reuse
+      // is content-based, not an assertion that those record IDs agree.
+      if (!isObjectRef(compiledRef) || compiledRef.imageId !== block.imageId) {
+        refuse('the method executable selects a different semantic member');
+      }
+      const compiled = await images.getCodeArtifact(compiledRef.imageId, compiledRef.objectId);
+      if (compiled?.kind !== 'code-artifact' || compiled.id !== compiledRef.objectId
+        || compiled.imageId !== compiledRef.imageId
+        || canonicalJson(wasmSemanticInput(compiled)) !== canonicalJson(wasmSemanticInput(semantic))) {
+        refuse('the method executable selects a different semantic member');
+      }
+    }
+  }
+  return {lane: declaration.lane, definition: artifacts};
 }
 
 // A logical method position is class + selector (`methodId`). A changed definition receives an
@@ -313,7 +354,41 @@ function normalizeMethodProvenance({selector, category = null, provenance = null
   }, `method ${selector} provenance`);
 }
 
-function methodRevisionId(classObjectId, selector, program, captures, lane, source = null, provenance = null) {
+// Typed declaration source (ADR 0096 amendment): the selector is semantic, not descriptive Block
+// metadata. Preserve the existing raw-source format and revision IDs unless a
+// trusted author explicitly requests the typed definition.
+const NATIVE_METHOD_SOURCE_V1 = 'symmetric-smalltalk/method-source/v1';
+
+function retainedMethodSourceFields(selector, source, lane, retainMethodDefinition) {
+  return retainMethodDefinition
+    ? {representation: NATIVE_METHOD_SOURCE_V1, content: textValue(JSON.stringify({selector, source, lane}))}
+    : {representation: SYMMETRIC_SMALLTALK_SOURCE_V0, content: textValue(source)};
+}
+
+function decodeRetainedMethodSource(artifact) {
+  if (artifact?.content?.kind !== 'text' || typeof artifact.content.value !== 'string') return null;
+  if (artifact.representation === SYMMETRIC_SMALLTALK_SOURCE_V0) {
+    return {selector: null, source: artifact.content.value, lane: null};
+  }
+  if (artifact.representation !== NATIVE_METHOD_SOURCE_V1) return null;
+  let declaration;
+  try {
+    declaration = JSON.parse(artifact.content.value);
+  } catch {
+    return null;
+  }
+  // ONE encoding per declaration: the text must be exactly what this owner writes for those three
+  // fields, in that order. That single comparison is what refuses an extra or duplicate field, a
+  // reordered one and insignificant whitespace, so identical declarations cannot differ in identity.
+  if (!declaration || typeof declaration !== 'object' || Array.isArray(declaration)
+    || typeof declaration.selector !== 'string' || declaration.selector.length === 0
+    || typeof declaration.source !== 'string' || declaration.source.length === 0
+    || !isMethodLane(declaration.lane)
+    || JSON.stringify({selector: declaration.selector, source: declaration.source, lane: declaration.lane}) !== artifact.content.value) return null;
+  return {selector: declaration.selector, source: declaration.source, lane: declaration.lane};
+}
+
+function methodRevisionId(classObjectId, selector, program, captures, lane, source = null, provenance = null, retainMethodDefinition = false) {
   const material = canonicalJson({
     captures,
     lane,
@@ -321,6 +396,7 @@ function methodRevisionId(classObjectId, selector, program, captures, lane, sour
     semanticContent: JSON.stringify(program),
     ...(source === null || source === undefined ? {} : {source}),
     ...(provenance === null || provenance === undefined ? {} : {provenance}),
+    ...(retainMethodDefinition ? {sourceRepresentation: NATIVE_METHOD_SOURCE_V1} : {}),
   });
   return `${methodId(classObjectId, selector)}/revision/${base64urlEncode(utf8Encode(material))}`;
 }
@@ -522,10 +598,37 @@ async function ensureWasmFunction({images, compilation, imageId, id, semanticRef
 // still agree. Merely finding equal source or an arbitrary Block with equal-looking content is not
 // convergence.
 async function isSameInstalledMethod({
-  images, imageId, classRef, selector, program, captures, lane, source = null, provenance = null, installed,
+  images, imageId, classRef, selector, program, captures, lane, source = null, provenance = null, retainMethodDefinition = false, installed, observedDefinition = null,
 }) {
+  // A guarded typed revision has a position-bound declaration and an explicit
+  // semantic input. Release material remints its IDs; comparing those IDs to
+  // newly derived authoring IDs would turn an exact replay into a new revision.
+  // This branch is available only for the already admitted observed binding.
+  // Two of its comparisons restate what the caller has already established and
+  // so cannot be told apart by a test: the plan-time expectation check makes
+  // `installed` the observed binding, and an unnamed lane IS the declared lane.
+  // They are kept so this branch is correct on its own terms.
+  if (retainMethodDefinition && observedDefinition && isObjectRef(installed)
+    && installed.imageId === imageId && installed.objectId === observedDefinition.block.id) {
+    const {block, semantic, declaration} = observedDefinition;
+    if (declaration.selector !== selector || declaration.source !== source || declaration.lane !== lane
+      || semantic.representation !== methodRepresentation(program)
+      || semantic.content?.value !== JSON.stringify(program)
+      || canonicalJson(block.metadata?.provenance ?? null) !== canonicalJson(provenance ?? null)) return false;
+    const expected = describeMethodEnvironment({methodObjectId: installed.objectId, selector, captures});
+    if (expected === null) return block.environment === null;
+    if (!isObjectRef(block.environment) || block.environment.imageId !== imageId) return false;
+    const environment = await images.getLexicalEnvironment(imageId, block.environment.objectId);
+    if (!environment || environment.kind !== 'lexical-environment'
+      || environment.id !== block.environment.objectId || environment.imageId !== imageId
+      || environment.parent !== null) return false;
+    // Portable material excludes annotation metadata, not binding values.
+    const annotation = canonicalJson(environment.metadata ?? {});
+    if (annotation !== '{}' && annotation !== canonicalJson(expected.metadata)) return false;
+    return canonicalJson(environment.bindings) === canonicalJson(expected.bindings);
+  }
   const baseId = methodId(classRef.objectId, selector);
-  const revisionId = methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance);
+  const revisionId = methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance, retainMethodDefinition);
   if (!isObjectRef(installed) || installed.imageId !== imageId
     || (installed.objectId !== baseId && installed.objectId !== revisionId)) return false;
   const id = installed.objectId;
@@ -536,8 +639,9 @@ async function isSameInstalledMethod({
   if (source === null || source === undefined) {
     if (existingSource) return false;
   } else {
-    if (!existingSource || existingSource.representation !== SYMMETRIC_SMALLTALK_SOURCE_V0) return false;
-    if (existingSource.content?.value !== source) return false;
+    const desiredSource = retainedMethodSourceFields(selector, source, lane, retainMethodDefinition);
+    if (!existingSource || existingSource.representation !== desiredSource.representation) return false;
+    if (existingSource.content?.value !== desiredSource.content.value) return false;
   }
   const semantic = await images.getCodeArtifact(imageId, `${id}:semantic`);
   if (!semantic || semantic.representation !== methodRepresentation(program)) return false;
@@ -746,12 +850,14 @@ function readExpectedCurrentBindings({methods, imageId, allowRedefinition, opera
 // production from a single lane. Two guarded positions whose observed revisions sit in different
 // lanes therefore cannot both be preserved, and are refused rather than half-migrated.
 async function replacementLane({images, classRef, expected, requested}) {
-  if (requested !== undefined) return requested;
-  if (expected.size === 0) return 'neutral';
+  const definitions = new Map();
+  if (requested !== undefined) return {lane: requested, definitions};
+  if (expected.size === 0) return {lane: 'neutral', definitions};
   let preserved = null;
   let preservedSelector = null;
   for (const [selector, block] of expected) {
-    const lane = await installedMethodLane({images, classRef, selector, block});
+    const {lane, definition} = await installedMethodLane({images, classRef, selector, block});
+    if (definition) definitions.set(selector, definition);
     if (preserved !== null && lane !== preserved) {
       throw new SmalltalkMethodLaneError(
         `${classRef.imageId}/${classRef.objectId} cannot replace ${preservedSelector} and ${selector} `
@@ -762,7 +868,7 @@ async function replacementLane({images, classRef, expected, requested}) {
     preserved = lane;
     preservedSelector = selector;
   }
-  return preserved;
+  return {lane: preserved, definitions};
 }
 
 // Every guarded position, against the bindings just read. Applied at plan time and again at every
@@ -799,7 +905,7 @@ async function classifyLostMethodDictionaryCas({
   const {dictionaryRef: currentRef, existing: current, merged} =
     await readMethodDictionaryForUpdate({images, imageId, classRef});
 
-  for (const {selector, program} of methods) {
+  for (const {selector, program, retainMethodDefinition = false} of methods) {
     const installed = merged.get(selector);
     if (!installed) {
       throw new SmalltalkKernelConflictError('method dictionary', currentRef.imageId, currentRef.objectId);
@@ -813,6 +919,7 @@ async function classifyLostMethodDictionaryCas({
       captures: capturesBySelector.get(selector),
       source: sourcesBySelector.get(selector),
       provenance: provenancesBySelector.get(selector),
+      retainMethodDefinition,
       lane,
       installed,
     })) {
@@ -990,7 +1097,19 @@ async function installMethods({
   // Taking it from the current binding would refresh half of the caller's assumption while still
   // enforcing the other half, and on a moved position would compile against a lane nobody observed.
   // A named lane and an unguarded call both keep exactly what they had.
-  const lane = await replacementLane({images, classRef, expected, requested: requestedLane});
+  const {lane, definitions} = await replacementLane({images, classRef, expected, requested: requestedLane});
+  // Source compilation forwards the supplied text transiently on guarded
+  // calls. Only this owner decides to retain it when a typed observed
+  // declaration requires that. Ordinary legacy replacements remain source-null.
+  if (definitions.size > 0) {
+    methods = methods.map((method) => {
+      if (!definitions.has(method.selector)) return method;
+      if (method.retainMethodDefinition !== undefined && typeof method.retainMethodDefinition !== 'boolean') {
+        throw new TypeError('retainMethodDefinition must be a boolean');
+      }
+      return {...method, retainMethodDefinition: true, source: method.source ?? method.replacementSource};
+    });
+  }
 
   // Preflight covers duplicates *within this call* as well as against what is stored: two new
   // entries naming the same selector would otherwise both pass and the second silently win.
@@ -1003,7 +1122,7 @@ async function installMethods({
   const capturesBySelector = new Map();
   const sourcesBySelector = new Map();
   const provenancesBySelector = new Map();
-  for (const {selector, program, captures = [], source = null, category = null, provenance = null} of methods) {
+  for (const {selector, program, captures = [], source = null, category = null, provenance = null, retainMethodDefinition = false} of methods) {
     requiredText(selector, 'selector');
     if (incoming.has(selector)) {
       throw new TypeError(`${operation} declares ${selector} twice in one call`);
@@ -1012,6 +1131,10 @@ async function installMethods({
     const normalizedSource = source === null || source === undefined
       ? null
       : requiredText(source, `method ${selector} source`);
+    if (typeof retainMethodDefinition !== 'boolean') throw new TypeError('retainMethodDefinition must be a boolean');
+    if (retainMethodDefinition && normalizedSource === null) {
+      throw new TypeError(`method ${selector} retainMethodDefinition requires source`);
+    }
     const normalizedProvenance = normalizeMethodProvenance({selector, category, provenance});
     sourcesBySelector.set(selector, normalizedSource);
     provenancesBySelector.set(selector, normalizedProvenance);
@@ -1034,6 +1157,8 @@ async function installMethods({
         captures: capturesBySelector.get(selector),
         source: normalizedSource,
         provenance: normalizedProvenance,
+        retainMethodDefinition,
+        observedDefinition: definitions.get(selector),
         lane, installed: merged.get(selector),
       })) {
         alreadyInstalled.add(selector);
@@ -1064,21 +1189,22 @@ async function installMethods({
   if (alreadyInstalled.size === methods.length) return existing;
 
   const installedRefs = new Map();
-  for (const {selector, program} of methods) {
+  for (const {selector, program, retainMethodDefinition = false} of methods) {
     if (alreadyInstalled.has(selector)) continue;
     const captures = capturesBySelector.get(selector);
     const source = sourcesBySelector.get(selector);
     const provenance = provenancesBySelector.get(selector);
-    const id = merged.has(selector)
-      ? methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance)
+    // A typed declaration gets a new immutable revision identity even for a
+    // first definition. It cannot change the contents of a legacy base ID.
+    const id = merged.has(selector) || retainMethodDefinition
+      ? methodRevisionId(classRef.objectId, selector, program, captures, lane, source, provenance, retainMethodDefinition)
       : methodId(classRef.objectId, selector);
     const sourceArtifact = source === null
       ? null
       : await ensureCodeArtifact(images, imageId, {
         id: `${id}:source`,
         languageId: SYMMETRIC_SMALLTALK_ID,
-        representation: SYMMETRIC_SMALLTALK_SOURCE_V0,
-        content: textValue(source),
+        ...retainedMethodSourceFields(selector, source, lane, retainMethodDefinition),
         metadata: {smalltalk: 'method-source', selector},
       });
     const semantic = await ensureCodeArtifact(images, imageId, {
@@ -1106,6 +1232,7 @@ async function installMethods({
       smalltalk: 'method',
       selector,
       lane,
+      ...(retainMethodDefinition ? {methodDefinition: NATIVE_METHOD_SOURCE_V1} : {}),
       ...(provenance === null ? {} : {provenance}),
     };
 
@@ -2113,11 +2240,7 @@ async function methodProvenance({images, imageId, blockRef, block = null} = {}) 
   return normalizeProvenance(prov, 'method provenance');
 }
 
-async function methodSource({images, imageId, blockRef, block = null} = {}) {
-  requiredText(imageId, 'imageId');
-  if (!isObjectRef(blockRef) || blockRef.imageId !== imageId) {
-    throw new TypeError(`methodSource blockRef must be an unpinned object ref in ${imageId}`);
-  }
+async function readNativeMethodArtifacts({images, imageId, blockRef, block = null}) {
   const resolvedBlock = block ?? await images.getBlock(imageId, blockRef.objectId);
   if (resolvedBlock?.kind !== 'block' || resolvedBlock.id !== blockRef.objectId
     || resolvedBlock.imageId !== imageId) return null;
@@ -2158,9 +2281,21 @@ async function methodSource({images, imageId, blockRef, block = null} = {}) {
   const semantic = await readLocalArtifact(from[0]);
   if (!semantic || ![LAGRANGE_CODE_V0, LAGRANGE_CODE_V1, LAGRANGE_CODE_V2].includes(semantic.representation)
     || semantic.derivedFrom?.length !== 1) return null;
-  const source = await readLocalArtifact(semantic.derivedFrom[0]);
-  if (source?.representation !== SYMMETRIC_SMALLTALK_SOURCE_V0 || source.content?.kind !== 'text') return null;
-  return source.content.value;
+  const sourceArtifact = await readLocalArtifact(semantic.derivedFrom[0]);
+  return {block: resolvedBlock, code, semantic, sourceArtifact, declaration: decodeRetainedMethodSource(sourceArtifact)};
+}
+
+async function methodSource({images, imageId, blockRef, block = null, selector = null} = {}) {
+  requiredText(imageId, 'imageId');
+  if (!isObjectRef(blockRef) || blockRef.imageId !== imageId) {
+    throw new TypeError(`methodSource blockRef must be an unpinned object ref in ${imageId}`);
+  }
+  const artifacts = await readNativeMethodArtifacts({images, imageId, blockRef, block});
+  const declaration = artifacts?.declaration;
+  if (!declaration) return null;
+  // v0 has no selector declaration and remains readable as before.
+  if (selector !== null && declaration.selector !== null && declaration.selector !== selector) return null;
+  return declaration.source;
 }
 
 export {
