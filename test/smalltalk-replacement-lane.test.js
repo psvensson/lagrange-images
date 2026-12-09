@@ -656,11 +656,29 @@ test('the Cuis adapter fixture really is WASM-lane material', async () => {
 test('typed reminted methods preserve both lanes and source, refuse contradictory declarations, and replay without writes', async () => {
   await withKernel(async (runtime, options) => {
     const {images} = runtime;
-    async function bindReminted(selector, original) {
+    async function bindReminted(selector, original, {bindCaptures = true} = {}) {
       const exported = await exportGraphBundleWithSourceMap({images, roots: {method: original}});
+      // The method is a new revision identity; its already-installed captured
+      // infrastructure is not. Reuse the complete actual capture closure in
+      // this same-image fixture, never infer equivalence from matching names.
+      const preboundLocalRefs = {};
+      const originalBlock = await images.getBlock('app', original.objectId);
+      if (bindCaptures && originalBlock.environment) {
+        const environment = await images.getLexicalEnvironment('app', originalBlock.environment.objectId);
+        const roots = Object.fromEntries(Object.entries(environment.bindings)
+          .filter(([, binding]) => binding.value?.kind === 'ref')
+          .map(([id, binding]) => [id, binding.value]));
+        if (Object.keys(roots).length > 0) {
+          const captured = await exportGraphBundleWithSourceMap({images, roots});
+          const retainedIds = new Set(Object.values(captured.localToSourceRef).map((ref) => ref.objectId));
+          for (const [localId, ref] of Object.entries(exported.localToSourceRef)) {
+            if (retainedIds.has(ref.objectId)) preboundLocalRefs[localId] = ref;
+          }
+        }
+      }
       const plan = await prepareGraphBundleImport({
         images, targetImageId: 'app', bundle: exported.bundle,
-        expectedContentIdentity: exported.contentIdentity,
+        expectedContentIdentity: exported.contentIdentity, preboundLocalRefs,
       });
       await images.createRecords('app', plan.recordInputs);
       const ref = plan.roots.method;
@@ -690,8 +708,23 @@ test('typed reminted methods preserve both lanes and source, refuse contradictor
         ...options, lane, methods: [{selector, source, retainMethodDefinition: true}],
       });
       const original = await methodBlockRef({...options, selector});
+      // A graph copy that changes captured identities is not an exact replay,
+      // even when the source and semantic program are byte-identical.
+      const copied = await bindReminted(selector, original, {bindCaptures: false});
+      const copiedBlock = await images.getBlock('app', copied.objectId);
+      const originalBlock = await images.getBlock('app', original.objectId);
+      const copiedEnv = await images.getLexicalEnvironment('app', copiedBlock.environment.objectId);
+      const originalEnv = await images.getLexicalEnvironment('app', originalBlock.environment.objectId);
+      assert.notDeepEqual(copiedEnv.bindings, originalEnv.bindings);
+      await reconcileMethodsFromSource({
+        ...options, methods: [{selector, source, expectedCurrent: copied}],
+      });
+      assert.notDeepEqual(await methodBlockRef({...options, selector}), copied,
+        'different capture identities require a new binding');
       const observed = await bindReminted(selector, original);
       const block = await images.getBlock('app', observed.objectId);
+      const installedEnv = await images.getLexicalEnvironment('app', block.environment.objectId);
+      assert.deepEqual(installedEnv.bindings, originalEnv.bindings, 'reuse exact captured identities');
       const code = await images.getCodeArtifact('app', block.code.objectId);
       const semantic = await images.getCodeArtifact('app', code.derivedFrom[0].objectId);
       const retained = await images.getCodeArtifact('app', semantic.derivedFrom[0].objectId);
@@ -718,6 +751,21 @@ test('typed reminted methods preserve both lanes and source, refuse contradictor
       if (lane === 'wasm') {
         const moduleRef = code.derivedFrom[1];
         const module = await images.getCodeArtifact('app', moduleRef.objectId);
+        // Prove the accepted cache-hit shape independently of Life. The
+        // compilation input has the same semantic content at another ref;
+        // it does not need the typed source declaration itself.
+        const originalCode = await images.getCodeArtifact('app', originalBlock.code.objectId);
+        const originalSemantic = await images.getCodeArtifact('app', originalCode.derivedFrom[0].objectId);
+        assert.notEqual(originalSemantic.id, semantic.id);
+        const equivalent = intercepting(images, {
+          getCodeArtifact: async (imageId, id) => id === module.id
+            ? {...module, derivedFrom: [objectRef('app', originalSemantic.id)]} : images.getCodeArtifact(imageId, id),
+        });
+        await reconcileMethodsFromSource({
+          ...options, images: equivalent, methods: [{selector, source, expectedCurrent: observed}],
+        });
+        assert.equal(await images.frontier('app'), before);
+        assert.deepEqual(await methodBlockRef({...options, selector}), observed);
         const watched = intercepting(images, {
           getCodeArtifact: async (imageId, id) => id === module.id
             ? {...module, derivedFrom: [objectRef('app', retained.id)]} : images.getCodeArtifact(imageId, id),
