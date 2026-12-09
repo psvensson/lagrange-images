@@ -45,3 +45,39 @@ checks class and logical-method authority before resolution and delegates to thi
 owner. No grant, retention default, replacement policy or generic format changes.
 This amendment addresses source association only, not reminted native kernel,
 Behavior/MethodDictionary, guarded replacement or complete Life portability.
+
+
+## Candidate amendment — retain a typed method declaration
+
+The exact #386 failure (run 48322974843, node job 148370284368) reaches authorized
+replacement of a serialized native Life method, then refuses because the Block
+metadata carrying native role/selector/lane was intentionally excluded by ADR
+0074. Existing raw retained source has no selector declaration; neither its
+text nor an executable representation alone identifies a native method of a
+particular selector. Do not repair by copying arbitrary metadata, treating
+every executable Block as a native method, or changing the meaning of v0.
+
+First proposed slice: the existing native class builder can explicitly author
+a source-bearing definition with per-method `retainMethodDefinition: true`.
+It uses the same direct semantic -> retained-source edge, with the distinct
+representation `symmetric-smalltalk/method-source/v1` and canonical text JSON
+`{selector,source}` in that order. The flag implies retention on the from-source
+path and requires source on the lower-level path. It is an opt-in immutable
+revision identity, even for an initial definition; legacy base/revision
+identities and source-v0 remain unchanged. Exact authored replay compares
+the expected representation/content and existing complete native owner checks.
+The source owner validates the typed text and optionally the expected selector
+of the authorized browse position. No new graph record kind, release format,
+compiler, trust or authority policy. Identical source at distinct selectors
+must retain distinct declaration identities.
+
+This is an authoring/inspection candidate only, not a completed editable
+release contract or a merge authorization. Before publication the next slice
+must establish how the existing class builder preserves the declaration,
+source and lane during authorized mutation, exact replay on reminted IDs,
+and fail-closed behavior for incompatible/malformed declarations; maintain
+existing metadata-based local guards and source-v0 behavior. Old serialized
+releases cannot prove a missing selector association retroactively. A later
+Life candidate may explicitly author a successor with this declaration;
+the original frozen installation and #386 failure receipts remain unchanged.
+Bead lagrange-images-mr65; no Beads status change claimed (remote push blocked).
