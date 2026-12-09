@@ -110,3 +110,19 @@ This remains a draft pending exact-head proof and review; no shared-generation
 pinning, public dependency admission, successor publication/recovery or real
 Core Life proof is claimed. Bead lagrange-images-mr65; no Beads status change
 claimed (remote push blocked).
+
+### Cache-reuse and capture-identity correction
+
+Exact head `68918e8ed005a2a39f65dcdba53b4585dc5ba3fd`, run 48331058910,
+passed five integration lanes but failed two ordinary tests (2000 passes,
+43 skips). Life exposed the distinction required by ADR 0012: a reused WASM
+module retains its original compilation input, while the function wrapper
+points at the current semantic artifact. The class owner validates the actual
+selected member using the same built-in WASM input projection as the compiler
+cache (language, representation and content), not an exact record-ID rule.
+It still refuses foreign, missing or different input. No cache invalidation
+or metadata-derived trust. The reminted replay fixture had also duplicated
+captured primitives. Preserve exact capture equality: prebind the existing
+capture closure for the replay proof and keep a separate copied-capture
+negative control. The original failing receipts remain immutable. Neither
+correction proves arbitrary executable-byte provenance.
