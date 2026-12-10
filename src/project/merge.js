@@ -1,8 +1,9 @@
-import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
+import {OBJECT_READ_OPERATION} from '../authority/object-resource.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
 import {mergeImageFrontiers} from '../graph/merge.js';
 import {isObjectRef, objectRef} from '../value/index.js';
 import {normalizeProjectDescriptor, normalizeProjectReleaseManifest} from './model.js';
+import {requireObjectsInCanonicalOrder} from './object-demands.js';
 import {PROJECT_SHAPE_ID, projectObjectId, readProjectDescriptor} from './working-state.js';
 
 const PROJECT_DESCRIPTOR_MERGE_V1 = 'lagrange-project-descriptor-merge/v1';
@@ -712,21 +713,11 @@ async function authorizedMergeProjects({
     throw new TypeError('authorizedMergeProjects requires a require(demand) authority-check function');
   }
 
-  const rawResources = [
-    objectResource(baseImageId, projectObjectId(baseProjectId)),
-    objectResource(leftImageId, projectObjectId(leftProjectId)),
-    objectResource(rightImageId, projectObjectId(rightProjectId)),
-  ];
-  const uniqueByKey = new Map();
-  for (const res of rawResources) {
-    uniqueByKey.set(`${res.imageId}\u0000${res.objectId}`, res);
-  }
-  const orderedResources = [...uniqueByKey.values()].sort(
-    (a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId),
-  );
-  for (const resource of orderedResources) {
-    require({operation: OBJECT_READ_OPERATION, resource});
-  }
+  requireObjectsInCanonicalOrder(require, OBJECT_READ_OPERATION, [
+    {imageId: baseImageId, objectId: projectObjectId(baseProjectId)},
+    {imageId: leftImageId, objectId: projectObjectId(leftProjectId)},
+    {imageId: rightImageId, objectId: projectObjectId(rightProjectId)},
+  ]);
 
   const [baseDescriptor, leftDescriptor, rightDescriptor] = await Promise.all([
     readProjectDescriptor({images, imageId: baseImageId, projectId: baseProjectId}),
