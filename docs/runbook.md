@@ -131,8 +131,9 @@ stage; pending observed age never increments those costs. One unref 1 Hz telemet
 updates pending ages, not application readiness. A stale snapshot is only true as of its recorded
 time, and a long pending interval is not proof of a native deadlock. Telemetry write failures are
 sticky and nonthrowing; incomplete/overflow observations cannot become completed diagnostics.
-The warm source binding includes the suite, both scenario owners, cold entry, shared Life/support
-helpers and frozen release JSON before and after execution, alongside existing production inputs.
+The warm source binding includes the suite, the scenario owners (the application witness and
+the native Life helpers it composes among them), cold entry, shared Life/support helpers and
+frozen release JSON before and after execution, alongside existing production inputs.
 Cold extracted fixtures bind the same delegated Life module. A source without that module is
 supported only for the frozen original `aa6113…` monolithic cold fixture, with its absence
 recorded; creating or removing that module changes the binding. External full-source/dependency
@@ -327,6 +328,7 @@ a green `npm test` is **not** evidence that the foreign lanes are healthy.
 | `test/two-lane-callable-real.test.js` | `LAGRANGE_OPENSMALLTALK_INTEGRATION=1` | opensmalltalk-cuis-integration | one callable interface satisfied by a real Rust Component and a live Cuis image |
 | `test/mixed-language-project-real.test.js` | `LAGRANGE_OPENSMALLTALK_INTEGRATION=1` | opensmalltalk-cuis-integration | one durable Project spanning native Smalltalk, a live Cuis VM and a real Rust Component, captured/installed/recovered |
 | `test/lagrange-backend-real.test.js` | `LAGRANGE_IMAGES_REAL_LAGRANGE=1` | lagrange-backend-integration | schema and atomic transactions on real Lagrange, three Core processes on one host |
+| `test/lagrange-application-real.test.js` | `LAGRANGE_IMAGES_REAL_LAGRANGE=1` | lagrange-application-witness (not required) | native Life published, run, tested and read back by a reopened runtime, on the same three processes |
 | `test/cargo-rustc-oci-real.test.js` | `LAGRANGE_CARGO_OCI_INTEGRATION=1` | cargo-rustc-oci-integration | real Cargo/rustc in a digest-pinned image, closed inputs, executable output |
 | `test/common-lisp-sbcl-real.test.js` | `LAGRANGE_SBCL_INTEGRATION=1` | common-lisp-integration | real SBCL through the unchanged generic foreign-runtime contracts (ADR 0084) |
 
@@ -402,6 +404,52 @@ are 160 seconds for setup/transaction, 340 for kernel and 20 for cleanup, within
 shared ceiling, not additive guaranteed allowances. A phase watchdog writes a typed
 timeout and exits the owned child; the parent hard-kills a child that exhausts its
 outer bound and waits for close. A timeout is inconclusive and fails the lane.
+
+#### The application witness
+
+The transaction and kernel phases prove the adapter, not the application. The
+application witness runs the Images workload itself on the same composition and
+Core pin, in its own non-required job, `lagrange-application-witness`. Its child is
+`real-lagrange-backend-process.js <dir> application`. It first authors the native Life
+release on a mock runtime, before any Core process starts. It then forms the same
+three processes and reports one phase per step, in this order:
+
+1. `transaction`: the lane's own public round trip, unchanged.
+2. `target-image`: a fresh Image with the standard WASM image and installation Shapes.
+3. `release-publication`: one guarded first install of the release at the observed
+   frontier, read back as installation state and as the exact release graph.
+4. `execution`: the installed live model stepped twice and read through its own
+   accessors, with recompilation forbidden.
+5. `project-test`: Life's native test authored in the installed Image and run through
+   the trusted `runProjectTests`.
+6. `recovery`: a fresh Images runtime and session over the same running application
+   node read the installation and the retained `nextState` source back, step the
+   model and run the test again. Nothing is recompiled.
+
+Recovery here means a closed and reopened Images runtime. No Core process stops. Core
+allows one embedded runtime per process lifetime, and the peers are children of the
+application process, so restarting the application node needs a different
+composition. It is not failover, distributed recovery or a multi-host result. The
+report adds an `application` section with the release identity, the authoring time
+and, per phase, the target frontier and what was read back.
+
+`test/real-lagrange-application.test.js` runs the same phases through the same suite
+runner and budgets over the SQLite stand-in, so the only new variable on CI is the
+backend. On a lab worker it counted the workload each phase puts on the session:
+target-image 1,871 transactions and about 16,500 reads; release-publication one
+transaction and about 6,900 reads; execution, project-test and recovery 64 to 130
+transactions and 4,400 to 16,700 reads each, mostly Images CPU. The lane's CI kernel
+phase (17 transactions in 1.97 s on Core 9a27240) bounds Core at about 116 ms per
+transaction. The budgets were fixed from these numbers before the first real run
+(`REAL_LAGRANGE_APPLICATION_BUDGETS`). Setup, transaction and cleanup keep the lane's
+bounds. target-image gets 340 s, the allowance M6's Life phase gave a comparable
+install. Each other phase gets 160 s. The child ceiling is 900 s, the parent 920 s
+and the job 35 minutes. A failed phase names its stage, and a timeout is
+inconclusive. A red result does not fail the workflow run. Report it against its
+stage; never raise a budget or add a retry to make it pass.
+
+The physical multi-host M6 witness is a separate, outstanding milestone. This job
+does not attempt it.
 
 Fresh-start/first-write reproductions remain available using the exact same scenario
 functions and the same three-process composition. Give each invocation a new empty

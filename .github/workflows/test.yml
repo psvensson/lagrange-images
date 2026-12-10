@@ -147,6 +147,43 @@ jobs:
         env:
           LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
 
+  # The application witness, a NON-REQUIRED diagnostic: native Life published through the guarded
+  # seam, run, tested through its own native Project test and read back by a reopened Images
+  # runtime, over the same three-process formation and Core pin as lagrange-backend-integration
+  # (test/lagrange-application-real.test.js keeps the pins equal). Its own runner, so it adds no
+  # time or failure mode to the required lane; continue-on-error keeps a red result from failing
+  # the workflow run. Proof scope as above: three processes on one physical host, source checkout;
+  # not physical multi-host, not an installed package, not distributed recovery.
+  lagrange-application-witness:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # 35 min: the required lane's 15-minute setup allowance plus the witness's 920 s parent bound
+    # (fixtures/real-lagrange-suite.js), so its own phase watchdogs always report first.
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: psvensson/lagrange
+          ref: 9a272404f4e28e8ec351aa35408d46fa40d2190d
+          path: .integration/lagrange
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts
+      - run: npm ci --omit=dev
+        working-directory: .integration/lagrange
+      - name: Link the public Lagrange package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p node_modules
+          ln -s ../.integration/lagrange node_modules/lagrange-server
+      - name: Publish, run, test and recover native Life on real Lagrange
+        run: node --test test/lagrange-application-real.test.js
+        env:
+          LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
+
   # The Cargo/rustc OCI boundary's only real proof (ADR 0077). Everything else about that provider
   # is tested through a fake runner, so without this job nothing in CI shows that a real compiler
   # accepts the graph the provider materializes, or that what comes back executes.

@@ -10,10 +10,11 @@ export const REQUIRED_CHECKS = Object.freeze([
   'cargo-rustc-oci-integration', 'common-lisp-integration', 'opensmalltalk-cuis-integration',
 ]);
 
-// These modules already have mandatory real lanes. Their native-environment module loading is
-// still checked on every head. Unknown files remain inputs to both native lanes.
+// These modules already have always-running real lanes, all required except the application
+// witness (lagrange-application-witness). Their native-environment module loading is still
+// checked on every head. Unknown files remain inputs to both native lanes.
 export const REAL_TEST_FILES = Object.freeze([
-  'test/lagrange-backend-real.test.js', 'test/cargo-rustc-oci-real.test.js',
+  'test/lagrange-backend-real.test.js', 'test/lagrange-application-real.test.js', 'test/cargo-rustc-oci-real.test.js',
   'test/common-lisp-sbcl-real.test.js', 'test/opensmalltalk-cuis-real.test.js',
   'test/opensmalltalk-cuis-toolchain-real.test.js', 'test/opensmalltalk-cuis-multipackage-real.test.js',
   'test/opensmalltalk-cuis-semantic-export-real.test.js', 'test/cuis-export-materialize-real.test.js',
