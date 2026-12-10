@@ -205,16 +205,20 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
         },
       ],
     });
-    // ADR 0104: a Project read grant discovers the test but neither inspects nor executes it.
+    // ADR 0104: the tests run image-native code only, so their execution authority is an explicit,
+    // issued context with no grants. It is required; it is never the caller's own context.
+    const testExecution = authority.issue({principal: 'collab-app-tests', grants: []});
+    // A Project read grant discovers the test but neither inspects nor executes it.
     await assert.rejects(
       () => authorizedRunProjectTests({
         authority,
         authorityContext: readGrant,
+        executionAuthority: testExecution,
         runtime,
         imageId,
         projectId: 'collab-app',
       }),
-      (error) => error?.name === 'AuthorityError',
+      (error) => error?.name === 'AuthorityError' && error.operation === OBJECT_READ_OPERATION,
     );
     const testBlockRef = objectRef(imageId, testBlock.block.id);
     const testerGrant = authority.issue({
@@ -244,6 +248,7 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
     const testReport = await authorizedRunProjectTests({
       authority,
       authorityContext: testerGrant,
+      executionAuthority: testExecution,
       runtime,
       imageId,
       projectId: 'collab-app',
@@ -302,6 +307,7 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
     const negativeReport = await authorizedRunProjectTests({
       authority,
       authorityContext: negativeGrant,
+      executionAuthority: testExecution,
       runtime,
       imageId,
       projectId: 'collab-app-negative',

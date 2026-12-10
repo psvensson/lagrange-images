@@ -76,7 +76,11 @@ test('installed native Life runs its own native Project test, and a broken nextS
     const expected = textValue(FROZEN_STATES.join(' '));
     assert.deepEqual(testCase.expected, expected);
     const projectResource = (imageId) => objectResource(imageId, projectObjectId(projectId));
+    // ADR 0104: the test runs image-native code only, so its execution authority is an explicit,
+    // issued context with no grants. It is required, and it is never the runner's own context.
+    const lifeTestExecution = runtime.authority.issue({principal: 'life-test-execution', grants: []});
     const runAs = (context, imageId, demands = []) => authorizedRunProjectTests({runtime, imageId, projectId,
+      executionAuthority: lifeTestExecution,
       require: (demand) => {
         demands.push(demand);
         runtime.authority.require(context, demand);
@@ -99,7 +103,8 @@ test('installed native Life runs its own native Project test, and a broken nextS
     });
     const beforeDenied = await images.frontier(TARGET);
     await assert.rejects(authorizedRunProjectTests({runtime, images: watched, imageId: TARGET, projectId,
-      authority: runtime.authority, authorityContext: stranger}), (error) => error instanceof AuthorityError);
+      authority: runtime.authority, authorityContext: stranger, executionAuthority: lifeTestExecution}),
+    (error) => error instanceof AuthorityError && error.resource === projectResource(TARGET));
     assert.deepEqual(touched, [], 'the denied run read and wrote nothing');
     assert.equal(await images.frontier(TARGET), beforeDenied);
 

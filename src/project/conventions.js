@@ -1,4 +1,4 @@
-import {AuthorityContext} from '../authority/authority-service.js';
+import {AuthorityContext, AuthorityError} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {ensureShape} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
@@ -1332,19 +1332,27 @@ function compareEntries(a, b) {
 // Nothing is inferred from Project membership, from object/read, or from a returned ref. A denial is
 // an AuthorityError for the whole run; it is never folded into a failed test result.
 //
-// Executed code runs under `executionAuthority`, passed explicitly to the executor: an authority
-// context the host issued for the tests, or null for no host capabilities (ADR 0037 decision 7). It
-// is never the caller's own context. That bounds host capabilities only. Image-native effects —
-// slot writes, sends to any reachable object, allocation — need no grant once the entry runs, which
-// is why the execute grant names one exact entry.
+// Executed code runs under `executionAuthority`, passed explicitly to the executor. It is REQUIRED:
+// an authority context the host issued for the tests. A context with no grants is a legitimate,
+// explicit choice for image-native tests. Absent, null or not an issued context, the run is refused
+// with an AuthorityError before any demand, read or execution, as the authority owner refuses a
+// missing context. The runner never inherits the caller's context, never selects an ambient one
+// and never falls back to the trusted runner. That bounds host capabilities only. Image-native
+// effects (slot writes, sends to any reachable object, allocation) need no grant once the entry
+// runs, which is why the execute grant names one exact entry. This is admission control, not a
+// sandbox for arbitrary code.
 //
-// The runner executes exactly the entries it authorized. A test that changes a later test's record
-// does not change what that later test runs, because every test is planned before any test runs.
+// Admission is the whole run: every test is planned and every entry admitted before the first
+// entry runs, and after admission the runner reads nothing and decides nothing again. It runs
+// exactly the admitted entries. A change made after admission to a Project member, a test
+// declaration or a binding does not change which entry runs. A send entry names a logical method
+// position (receiver, language, selector), not code: a send is late-bound, so a method replaced
+// after admission runs as replaced.
 async function authorizedRunProjectTests({
   authority,
   authorityContext,
   require,
-  executionAuthority = null,
+  executionAuthority,
   runtime = null,
   images: rawImages = null,
   invocations: rawInvocations = null,
@@ -1380,9 +1388,11 @@ async function authorizedRunProjectTests({
   requiredText(projectId, 'projectId');
   requiredText(languageId, 'languageId');
   requiredText(defaultSelector, 'defaultSelector');
-  if (executionAuthority !== null && !(executionAuthority instanceof AuthorityContext)) {
-    throw new TypeError(
-      'executionAuthority must be an issued authority context, or null for no host capabilities',
+  // Required, with no default (owner decision, ADR 0104). Refused like the authority owner refuses a
+  // missing context: an AuthorityError, before any demand or read.
+  if (!(executionAuthority instanceof AuthorityContext)) {
+    throw new AuthorityError(
+      'authorizedRunProjectTests requires an explicit executionAuthority: an issued authority context (it may hold no grants)',
     );
   }
   if (typeof require !== 'function' && !(authority && typeof authority.require === 'function')) {

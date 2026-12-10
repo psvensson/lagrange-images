@@ -28,6 +28,8 @@ import {
   projectTestCaseObjectId,
   projectTestEntryResource,
   publishSmalltalkClassGlobals,
+  readProjectDescriptor,
+  reconcileMethodsFromSource,
   textValue,
 } from '../src/runtime.js';
 
@@ -39,7 +41,8 @@ import {
 //              or a Block), demanded for EVERY planned entry before ANY entry runs
 //
 // None of these is inferred from Project membership or from object read access. Executed code runs
-// under an explicit execution authority (none by default), never the caller's own context.
+// under an explicit execution authority, which is required (an issued context, possibly with no
+// grants), never the caller's own context. This is admission control, not a sandbox.
 
 const IMAGE = 'project-test-authority';
 const PROJECT = 'suite';
@@ -57,6 +60,10 @@ const PROBE_METHODS = [
   {selector: 'touchOther', source: '[ other poke. ^true ]'},
   // Creates an object and makes it durable by storing it in the receiver.
   {selector: 'allocate', source: '[ made := self class new. ^true ]'},
+  // Plain answers, so a report shows which code ran.
+  {selector: 'one', source: '[ ^1 ]'},
+  {selector: 'two', source: '[ ^2 ]'},
+  {selector: 'answer', source: '[ ^1 ]'},
 ];
 
 const READ_TYPES = normalizeTypeDeclarations({
@@ -101,7 +108,7 @@ function sendEntry(receiver, selector) {
 // One timeline for the runner's own reads, its root sends/invocations and its demands, so ordering
 // is asserted between them rather than inferred. Reads and invocations made INSIDE an execution go
 // through the runtime's own services and are not logged: only what the runner itself does is.
-function instrument(runtime, log) {
+function instrument(runtime, log, hooks) {
   const images = new Proxy(runtime.images, {
     get(target, prop) {
       const value = Reflect.get(target, prop, target);
@@ -128,7 +135,26 @@ function instrument(runtime, log) {
       return value.bind(target);
     },
   });
-  return {images, invocations};
+  // After each execution has finished, a test may change the world (see the planning-versus-
+  // execution tests): that is after test 1 has run and before test 2 is read again or run.
+  let finished = 0;
+  const executor = new Proxy(runtime.executor, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      if (prop === 'execute') {
+        return async (...args) => {
+          const answer = await value.apply(target, args);
+          const index = finished;
+          finished += 1;
+          if (hooks.afterExecution) await hooks.afterExecution(index);
+          return answer;
+        };
+      }
+      return value.bind(target);
+    },
+  });
+  return {images, invocations, executor};
 }
 
 function isProjectStorage(objectId, projectIds) {
@@ -188,17 +214,22 @@ async function withWorld(body) {
       });
     const issue = (grants) => runtime.authority.issue({principal: 'principal:tool', grants});
     const log = [];
-    const spies = instrument(runtime, log);
+    const hooks = {afterExecution: null};
+    const spies = instrument(runtime, log, hooks);
+    // The tests run image-native code only, so their execution authority is an explicit, issued
+    // context with no grants. A test overrides it to examine the requirement itself.
+    const noHostCapabilities = runtime.authority.issue({principal: 'principal:tests', grants: []});
     const run = (options) => authorizedRunProjectTests({
       authority: runtime.authority,
       images: spies.images,
       invocations: spies.invocations,
-      executor: runtime.executor,
+      executor: spies.executor,
       imageId: IMAGE,
       projectId: PROJECT,
+      executionAuthority: noHostCapabilities,
       ...options,
     });
-    return await body({runtime, newProbe, addTest, issue, log, run});
+    return await body({runtime, classRef, newProbe, addTest, issue, log, hooks, run});
   } finally {
     await runtime.close();
   }
@@ -207,6 +238,55 @@ async function withWorld(body) {
 const executions = (log) => log.filter((entry) => entry.event === 'execute').length;
 const readsOf = (log, objectId) =>
   log.filter((entry) => entry.event === 'read' && entry.objectId === objectId).length;
+
+// A plain object `secret`, an object-read image binding over it, and a Smalltalk Block that calls
+// the binding. Running the Block is a host capability use: it needs object/read on the secret in
+// the execution authority.
+async function installSecretReader(runtime) {
+  const {images, compilation} = runtime;
+  // A plain object an image binding can read, and an object-read binding over it.
+  const shape = await images.putShape(IMAGE, {id: 'secret-shape', slots: [{id: 'slot-note', name: 'note'}]});
+  await images.putObject(IMAGE, {
+    id: 'secret',
+    shape: objectRef(IMAGE, shape.id),
+    behavior: null,
+    slots: {'slot-note': textValue('hidden')},
+  });
+  const secretRef = objectRef(IMAGE, 'secret');
+  const callableInterface = await installCallableInterfaceV2({
+    images,
+    imageId: IMAGE,
+    interfaceId: 'read-object',
+    functionName: 'read-object',
+    parameters: ['string'],
+    result: 'object-read-result',
+    types: READ_TYPES,
+  });
+  await installImageObjectReadBinding({
+    images,
+    callableInterface: objectRef(IMAGE, callableInterface.id),
+    bindingId: 'object-read',
+    blockId: 'object-read-block',
+  });
+  const environment = await images.putLexicalEnvironment(IMAGE, {
+    id: 'reader-environment',
+    bindings: {
+      'probe:reader': {name: 'reader', value: objectRef(IMAGE, 'object-read-block')},
+      'probe:oid': {name: 'oid', value: textValue('secret')},
+    },
+  });
+  const readerBlock = await installSymmetricSmalltalkBlock({
+    images,
+    compilation,
+    imageId: IMAGE,
+    id: 'suite/reads-secret',
+    source: '[ reader value: oid ]',
+    captures: {reader: 'probe:reader', oid: 'probe:oid'},
+    environment: objectRef(IMAGE, environment.id),
+  });
+  const readerRef = objectRef(IMAGE, readerBlock.block.id);
+  return {secretRef, readerRef};
+}
 
 // --- Negative witnesses: the hole the finding names ---
 
@@ -449,51 +529,11 @@ test('an execute grant names one entry: another selector on the same receiver is
 
 test('executed test code has image-native effects but only the explicit execution authority', async () => {
   await withWorld(async ({runtime, newProbe, addTest, issue, run}) => {
-    const {images, compilation} = runtime;
+    const {images} = runtime;
     const probe = await newProbe();
     const other = await send(runtime, probe, 'other');
 
-    // A plain object an image binding can read, and an object-read binding over it.
-    const shape = await images.putShape(IMAGE, {id: 'secret-shape', slots: [{id: 'slot-note', name: 'note'}]});
-    await images.putObject(IMAGE, {
-      id: 'secret',
-      shape: objectRef(IMAGE, shape.id),
-      behavior: null,
-      slots: {'slot-note': textValue('hidden')},
-    });
-    const secretRef = objectRef(IMAGE, 'secret');
-    const callableInterface = await installCallableInterfaceV2({
-      images,
-      imageId: IMAGE,
-      interfaceId: 'read-object',
-      functionName: 'read-object',
-      parameters: ['string'],
-      result: 'object-read-result',
-      types: READ_TYPES,
-    });
-    await installImageObjectReadBinding({
-      images,
-      callableInterface: objectRef(IMAGE, callableInterface.id),
-      bindingId: 'object-read',
-      blockId: 'object-read-block',
-    });
-    const environment = await images.putLexicalEnvironment(IMAGE, {
-      id: 'reader-environment',
-      bindings: {
-        'probe:reader': {name: 'reader', value: objectRef(IMAGE, 'object-read-block')},
-        'probe:oid': {name: 'oid', value: textValue('secret')},
-      },
-    });
-    const readerBlock = await installSymmetricSmalltalkBlock({
-      images,
-      compilation,
-      imageId: IMAGE,
-      id: 'suite/reads-secret',
-      source: '[ reader value: oid ]',
-      captures: {reader: 'probe:reader', oid: 'probe:oid'},
-      environment: objectRef(IMAGE, environment.id),
-    });
-    const readerRef = objectRef(IMAGE, readerBlock.block.id);
+    const {secretRef, readerRef} = await installSecretReader(runtime);
 
     await addTest('touch-self', probe, 'touchSelf');
     await addTest('touch-other', probe, 'touchOther');
@@ -531,9 +571,10 @@ test('executed test code has image-native effects but only the explicit executio
     const made = await send(runtime, probe, 'made');
     assert.ok(await images.getObject(made.imageId, made.objectId), 'creates a durable object');
 
-    // Host capabilities: none by default, and never the caller's own context.
+    // Host capabilities: only what the explicit execution authority holds. Here it is an issued
+    // context with no grants, so the binding is refused, although the CALLER may read the secret.
     assert.equal(byKey['test/binding'].status, 'failed');
-    assert.match(byKey['test/binding'].error, /no authority context was supplied/);
+    assert.match(byKey['test/binding'].error, /not authorized: object\/read/);
 
     // An explicit execution authority is what the executed code runs under.
     const forTests = issue([readDemand(secretRef)]);
@@ -548,14 +589,259 @@ test('executed test code has image-native effects but only the explicit executio
   });
 });
 
-test('the execution authority must be an issued authority context or null', async () => {
-  await withWorld(async ({issue, log, run}) => {
-    const caller = issue([readDemand(projectRef(PROJECT))]);
-    await assert.rejects(
-      () => run({authorityContext: caller, executionAuthority: {grants: ['everything']}}),
-      (error) => error instanceof TypeError && /executionAuthority/.test(error.message),
+test('an absent or forged execution authority refuses the run before any demand, read or execution', async () => {
+  await withWorld(async ({newProbe, addTest, issue, log, run}) => {
+    const probe = await newProbe();
+    await addTest('touch', probe, 'touchSelf');
+    // A permissive check that records every demand: nothing may be demanded at all.
+    const demands = [];
+    const require = (demand) => {
+      demands.push(demand);
+    };
+    // Absent, null, a look-alike object and an empty frozen object: none is an issued context.
+    for (const executionAuthority of [undefined, null, {grants: ['everything']}, Object.freeze({})]) {
+      await assert.rejects(
+        () => run({require, executionAuthority}),
+        (error) => error instanceof AuthorityError
+          && error.operation === null
+          && /requires an explicit executionAuthority/.test(error.message),
+      );
+    }
+    assert.deepEqual(demands, [], 'refused before any demand');
+    assert.equal(log.length, 0, 'refused before any read or execution');
+  });
+});
+
+// --- Planning versus execution: what an admitted run binds ---
+//
+// Admission is the whole run: every entry is admitted before the first one runs, and after that
+// the runner reads nothing and decides nothing again. Native code has no surface to rewrite a
+// Project member, a test declaration, a method or a binding, so each witness below makes the
+// change from the host in the window that test 1's own execution would have: after test 1 has
+// finished, before test 2 is read again or run. A runner that re-planned after admission would
+// see the change there.
+
+// A check that grants exactly `grants`, recording each demand in `demands` and in the timeline.
+function grantedCheck(runtime, log, grants) {
+  const context = runtime.authority.issue({principal: 'principal:tool', grants});
+  const demands = [];
+  return {context, demands, require: (demand) => {
+    demands.push(demand);
+    log.push({event: 'demand', ...demand});
+    runtime.authority.require(context, demand);
+  }};
+}
+
+const grantKey = ({operation, resource}) => JSON.stringify([operation, resource]);
+const byKeyOf = (report) => Object.fromEntries(report.results.map((result) => [result.key, result]));
+
+// After the first execution the runner neither reads nor demands anything.
+function assertNothingAfterAdmission(log) {
+  const first = log.findIndex((entry) => entry.event === 'execute');
+  assert.ok(first >= 0);
+  assert.deepEqual(log.slice(first).filter((entry) => entry.event !== 'execute'), [],
+    'no runner read and no demand after the first execution');
+}
+
+function assertDemandedExactly(demands, grants) {
+  assert.equal(demands.length, grants.length);
+  assert.deepEqual(new Set(demands.map(grantKey)), new Set(grants.map(grantKey)));
+}
+
+test('a Project member retargeted after admission does not change the entry that runs', async () => {
+  await withWorld(async ({runtime, newProbe, addTest, hooks, log, run}) => {
+    const {images} = runtime;
+    const first = await newProbe();
+    const probe = await newProbe();
+    await addTest('first', first, 'touchSelf', {memberKey: 'test/1-first'});
+    await addTest('second', probe, 'one', {memberKey: 'test/2-second', expected: integerValue(1)});
+    // A declaration elsewhere, which sends `two`. The member will be retargeted to it.
+    await createProject({images, imageId: IMAGE, projectId: 'elsewhere', name: 'Elsewhere'});
+    await addTest('other', probe, 'two', {projectId: 'elsewhere', expected: integerValue(2)});
+    const otherRef = testCaseRef('elsewhere', 'other');
+    const grants = [
+      readDemand(projectRef(PROJECT)),
+      readDemand(testCaseRef(PROJECT, 'first')),
+      readDemand(testCaseRef(PROJECT, 'second')),
+      executeDemand(sendEntry(first, 'touchSelf')),
+      executeDemand(sendEntry(probe, 'one')),
+    ];
+    const check = grantedCheck(runtime, log, grants);
+    hooks.afterExecution = async (index) => {
+      if (index !== 0) return;
+      await addProjectMember({images, imageId: IMAGE, projectId: PROJECT, key: 'test/2-second',
+        role: PROJECT_MEMBER_ROLES.TEST, target: otherRef});
+    };
+    const report = await run({require: check.require});
+
+    const retargeted = (await readProjectDescriptor({images, imageId: IMAGE, projectId: PROJECT}))
+      .members.find((member) => member.key === 'test/2-second');
+    assert.equal(retargeted.target.objectId, otherRef.objectId, 'the member was retargeted');
+    const second = byKeyOf(report)['test/2-second'];
+    assert.deepEqual(
+      {status: second.status, actual: second.actual, expected: second.expected},
+      {status: 'passed', actual: integerValue(1), expected: integerValue(1)},
+      'the admitted entry ran (`one`), judged against the admitted expectation',
     );
-    assert.equal(log.length, 0, 'refused before any demand or read');
+    assert.equal(readsOf(log, otherRef.objectId), 0, 'the new target is never read');
+    assert.equal(executions(log), 2);
+    assertNothingAfterAdmission(log);
+    assertDemandedExactly(check.demands, grants);
+  });
+});
+
+test('a test declaration rewritten after admission does not change the entry, the expectation or the name', async () => {
+  await withWorld(async ({runtime, newProbe, addTest, hooks, log, run}) => {
+    const {images} = runtime;
+    const first = await newProbe();
+    const probe = await newProbe();
+    await addTest('first', first, 'touchSelf', {memberKey: 'test/1-first'});
+    await addTest('second', probe, 'one', {memberKey: 'test/2-second', expected: integerValue(1)});
+    const secondRef = testCaseRef(PROJECT, 'second');
+    const grants = [
+      readDemand(projectRef(PROJECT)),
+      readDemand(testCaseRef(PROJECT, 'first')),
+      readDemand(secondRef),
+      executeDemand(sendEntry(first, 'touchSelf')),
+      executeDemand(sendEntry(probe, 'one')),
+    ];
+    const check = grantedCheck(runtime, log, grants);
+    hooks.afterExecution = async (index) => {
+      if (index !== 0) return;
+      await createProjectTestCase({images, imageId: IMAGE, projectId: PROJECT, testId: 'second', name: 'rewritten',
+        target: probe, languageId: LANG, selector: 'two', expected: integerValue(2), memberKey: 'test/2-second'});
+    };
+    const report = await run({require: check.require});
+
+    const rewritten = await images.getObject(IMAGE, secondRef.objectId);
+    assert.deepEqual(rewritten.slots['project-test-v2-selector'], textValue('two'), 'the declaration was rewritten');
+    const second = byKeyOf(report)['test/2-second'];
+    assert.deepEqual(
+      {name: second.name, status: second.status, actual: second.actual, expected: second.expected},
+      {name: 'second', status: 'passed', actual: integerValue(1), expected: integerValue(1)},
+    );
+    assert.equal(executions(log), 2);
+    assertNothingAfterAdmission(log);
+    assertDemandedExactly(check.demands, grants);
+  });
+});
+
+test('a send entry names a logical method position: a method replaced after admission runs as replaced', async () => {
+  await withWorld(async ({runtime, classRef, newProbe, addTest, hooks, log, run}) => {
+    const {images, compilation} = runtime;
+    const first = await newProbe();
+    const probe = await newProbe();
+    await addTest('first', first, 'touchSelf', {memberKey: 'test/1-first'});
+    await addTest('second', probe, 'answer', {memberKey: 'test/2-second', expected: integerValue(1)});
+    const grants = [
+      readDemand(projectRef(PROJECT)),
+      readDemand(testCaseRef(PROJECT, 'first')),
+      readDemand(testCaseRef(PROJECT, 'second')),
+      executeDemand(sendEntry(first, 'touchSelf')),
+      executeDemand(sendEntry(probe, 'answer')),
+    ];
+    const check = grantedCheck(runtime, log, grants);
+    hooks.afterExecution = async (index) => {
+      if (index !== 0) return;
+      await reconcileMethodsFromSource({images, compilation, imageId: IMAGE, lane: 'neutral', classRef,
+        methods: [{selector: 'answer', source: '[ ^2 ]'}]});
+    };
+    const report = await run({require: check.require});
+
+    // The admitted entry ran: `answer` sent to the admitted receiver. The code behind that position
+    // is whatever the method dictionary holds when the send is dispatched. That is NOT pinned.
+    const second = byKeyOf(report)['test/2-second'];
+    assert.deepEqual(
+      {status: second.status, actual: second.actual, expected: second.expected},
+      {status: 'failed', actual: integerValue(2), expected: integerValue(1)},
+    );
+    assert.equal(executions(log), 2);
+    assertNothingAfterAdmission(log);
+    assertDemandedExactly(check.demands, grants);
+  });
+});
+
+test('a binding rebound after admission does not change the Block that runs', async () => {
+  await withWorld(async ({runtime, newProbe, addTest, hooks, log, run}) => {
+    const {images, compilation} = runtime;
+    const first = await newProbe();
+    await addTest('first', first, 'touchSelf', {memberKey: 'test/1-first'});
+    const blockFor = async (id, source) => objectRef(IMAGE,
+      (await installSymmetricSmalltalkBlock({images, compilation, imageId: IMAGE, id, source})).block.id);
+    const answersOne = await blockFor('suite/answers-one', '[ 1 ]');
+    const answersTwo = await blockFor('suite/answers-two', '[ 2 ]');
+    // A binding-like record: the runner follows its `value` slot to the Block it holds.
+    await images.putShape(IMAGE, {id: 'witness-binding-shape', slots: [{id: 'value', name: 'value'}]});
+    const putBinding = (value) => images.putObject(IMAGE, {id: 'witness-binding',
+      shape: objectRef(IMAGE, 'witness-binding-shape'), behavior: null, slots: {value}, metadata: {}});
+    await putBinding(answersOne);
+    const bindingRef = objectRef(IMAGE, 'witness-binding');
+    await addProjectMember({images, imageId: IMAGE, projectId: PROJECT, key: 'test/2-second',
+      role: PROJECT_MEMBER_ROLES.TEST, target: bindingRef});
+    const grants = [
+      readDemand(projectRef(PROJECT)),
+      readDemand(testCaseRef(PROJECT, 'first')),
+      readDemand(bindingRef),
+      readDemand(answersOne),
+      executeDemand(sendEntry(first, 'touchSelf')),
+      executeDemand({kind: 'block', block: answersOne}),
+    ];
+    const check = grantedCheck(runtime, log, grants);
+    hooks.afterExecution = async (index) => {
+      if (index === 0) await putBinding(answersTwo);
+    };
+    const report = await run({require: check.require});
+
+    assert.equal((await images.getObject(IMAGE, 'witness-binding')).slots.value.objectId, answersTwo.objectId,
+      'the binding was rebound');
+    const second = byKeyOf(report)['test/2-second'];
+    assert.deepEqual({status: second.status, actual: second.actual}, {status: 'passed', actual: integerValue(1)},
+      'the admitted Block ran');
+    assert.equal(readsOf(log, answersTwo.objectId), 0, 'the newly bound Block is never read');
+    assert.equal(executions(log), 2);
+    assertNothingAfterAdmission(log);
+    assertDemandedExactly(check.demands, grants);
+  });
+});
+
+test('revocation after admission: the execution authority is checked at each use; the admission is not re-checked', async () => {
+  await withWorld(async ({runtime, newProbe, addTest, issue, hooks, log, run}) => {
+    const probe = await newProbe();
+    const {secretRef, readerRef} = await installSecretReader(runtime);
+    await addTest('read-before', readerRef, '', {memberKey: 'test/1-read'});
+    await addTest('read-after', readerRef, '', {memberKey: 'test/2-read'});
+    await addTest('touch', probe, 'touchSelf', {memberKey: 'test/3-touch'});
+    const grants = [
+      readDemand(projectRef(PROJECT)),
+      readDemand(testCaseRef(PROJECT, 'read-before')),
+      readDemand(testCaseRef(PROJECT, 'read-after')),
+      readDemand(testCaseRef(PROJECT, 'touch')),
+      readDemand(readerRef),
+      executeDemand({kind: 'block', block: readerRef}),
+      executeDemand(sendEntry(probe, 'touchSelf')),
+    ];
+    const check = grantedCheck(runtime, log, grants);
+    const forTests = issue([readDemand(secretRef)]);
+    hooks.afterExecution = async (index) => {
+      if (index !== 0) return;
+      // Both revoked after admission and after the first test has run, before the second.
+      runtime.authority.revoke(forTests);
+      runtime.authority.revoke(check.context);
+    };
+    const report = await run({require: check.require, executionAuthority: forTests});
+
+    const results = byKeyOf(report);
+    assert.equal(results['test/1-read'].status, 'passed', results['test/1-read'].error ?? '');
+    // The execution authority is checked by the authority owner at each host capability use.
+    assert.equal(results['test/2-read'].status, 'failed');
+    assert.match(results['test/2-read'].error, /authority revoked: object\/read/);
+    // The caller's revoked context does not stop an entry that was already admitted: admission is
+    // one decision, made before the first entry ran, and the runner has no cancellation.
+    assert.equal(results['test/3-touch'].status, 'passed');
+    assert.deepEqual(await send(runtime, probe, 'hits'), integerValue(1));
+    assert.equal(executions(log), 3);
+    assertNothingAfterAdmission(log);
+    assertDemandedExactly(check.demands, grants);
   });
 });
 

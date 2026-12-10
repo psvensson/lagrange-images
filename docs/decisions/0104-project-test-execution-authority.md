@@ -58,15 +58,15 @@ Image-native execution needs no grant. ADR 0046 decision 10 (allocation), ADR 00
 any object the code can reach needs no grant either.
 
 The effect test in `test/project-test-execution-authority.test.js` proves this through the runner.
-The caller holds every grant the run needs. Unless a row says otherwise, the run has no execution
-authority:
+The caller holds every grant the run needs. Unless a row says otherwise, the run's execution
+authority is an issued context with no grants:
 
 | executed code | result |
 | --- | --- |
 | writes its own instance variable | done |
 | sends to another object it reaches, which writes its own slot | done, with no grant on that object at all |
 | allocates an object and stores it in its receiver | done, the object is durable |
-| calls an object-read image binding on an object the CALLER may read | fails closed: `no authority context was supplied` |
+| calls an object-read image binding on an object the CALLER may read | fails closed: `not authorized: object/read` |
 | the same call with an explicit execution authority holding that grant | succeeds |
 | the same call with an execution authority that lacks that grant | fails: `not authorized: object/read` |
 
@@ -133,7 +133,8 @@ stopped sends.
 
 ### 3. Order
 
-1. Validate caller input. This reads nothing and demands nothing.
+1. Validate caller input, including the required execution authority. This reads nothing and
+   demands nothing.
 2. Discover: demand each Project, then read it. The root comes first. A subproject comes after its
    parent, in traversal order, because only the parent's authorized descriptor names it.
 3. Inspect, in rounds, until every test has an entry or a failure.
@@ -148,21 +149,72 @@ target refs. The inspect grant on a target discloses what it names. The execute 
 from inspected content and is demanded before the receiver or Block is touched. No step reads
 something its caller has not been authorized to read.
 
-### 4. Execution authority
+### 4. Execution authority is required
 
-`authorizedRunProjectTests({..., executionAuthority})` takes an issued `AuthorityContext` or `null`.
-`null`, the default, means no host capabilities. The runner always calls
-`executor.execute(activation, {authority: executionAuthority})`. It never forwards the caller's own
-`authorityContext` or `require`. Anything else is a `TypeError` before any demand.
+The owner decided: "No default execution authority. The authorized path must refuse when the
+required execution authority is absent. It must not inherit the caller's authority, select an
+ambient privileged context, or silently fall back to trusted execution. The explicitly trusted
+`runProjectTests` path remains separate."
+
+So `authorizedRunProjectTests({..., executionAuthority})` requires an issued `AuthorityContext`.
+
+- An issued context with no grants is a legitimate, explicit choice. It suits tests that run
+  image-native code only.
+- Absent, `undefined`, `null`, or any object that is not an `AuthorityContext`: the run is refused
+  with an `AuthorityError` (`operation` and `resource` are null). This happens before any demand,
+  any read and any execution.
+- Why `AuthorityError`: it is how the authority owner refuses a context that is missing or not
+  issued (`recordOf` in `src/authority/authority-service.js`). A missing execution authority is a
+  missing authority context, so it fails closed the same way.
+- The runner checks only that the value is an `AuthorityContext`. Whether it was issued by the
+  runtime's authority service, and whether it is revoked, is checked by the authority owner at each
+  use.
+- The runner always calls `executor.execute(activation, {authority: executionAuthority})`. It never
+  forwards the caller's own `authorityContext` or `require`, and never uses the trusted runner.
 
 The authorized runner needs `invocations.sendMessage`, `invocations.invokeBlock` and
 `executor.execute`. The older `executor.send` / `executor.executeBlock` shapes cannot carry an
 authority, so the authorized runner refuses them.
 
-### 5. Exactly what was authorized runs
+### 5. Admission: what an admitted run binds
 
-Every test is planned before any test runs. So a test that rewrites a later test's record does not
-change what the later test runs. This holds by construction; no separate witness exercises it.
+The owner required: "The entire authorized run must be admitted before the first test executes."
+
+Admission is the whole run. Every test is planned and every entry is admitted before the first
+entry runs. After admission the runner reads nothing and demands nothing. It runs exactly the
+admitted entries, and judges each answer against the name and expectation it read while planning.
+
+What an admitted entry binds:
+
+- a send entry binds the receiver ref, the language and the selector;
+- a Block entry binds the Block ref.
+
+A send entry names a logical method position, not code. A send is late-bound: the method
+dictionary is consulted when the send is dispatched. So the code behind an admitted send can
+change after admission. The receiver's state can change too. Neither changes which entry runs.
+
+Changes between planning and execution, each with its witness in
+`test/project-test-execution-authority.test.js`. Native code has no surface to make these changes,
+so each witness makes them from the host in the window test 1's own execution would have: after
+test 1 has finished, before test 2 is read again or run. A runner that re-planned after admission
+would see each change there:
+
+| change after admission | what runs | witness |
+| --- | --- | --- |
+| a later test's Project member is retargeted | the admitted entry; the new target is never read | `a Project member retargeted after admission does not change the entry that runs` |
+| a later test's declaration is rewritten (selector, expectation, name) | the admitted entry, judged against the admitted expectation and name | `a test declaration rewritten after admission does not change the entry, the expectation or the name` |
+| the method bound to the admitted selector is replaced | the admitted entry, which now runs the replaced method | `a send entry names a logical method position: a method replaced after admission runs as replaced` |
+| a binding the runner followed is rebound to another Block | the admitted Block; the newly bound Block is never read | `a binding rebound after admission does not change the Block that runs` |
+| the execution authority is revoked | the admitted entry; its host capability use fails with `authority revoked` | `revocation after admission: the execution authority is checked at each use; the admission is not re-checked` |
+| the caller's own context is revoked | the remaining admitted entries still run | the same witness |
+
+An early effectful test and a later unauthorized test: one missing execute grant is a denial at
+admission, so nothing runs and nothing changes (`one missing execute grant runs nothing at all`).
+
+So an admitted run never silently executes a different ENTRY. It does not pin the code behind a
+send. Whoever holds method replacement authority (ADR 0088) can change that code between
+admission and execution. The runner does not re-check admission while it runs, and it has no
+cancellation.
 
 ### 6. One classification, two drivers
 
@@ -173,7 +225,14 @@ authorizes, then runs. They cannot disagree about which entry a test runs.
 ### 7. The trusted runner is unchanged
 
 `runProjectTests` remains the trusted-host path. It demands nothing and runs with no authority
-context, as before.
+context, as before. The authorized runner never falls back to it.
+
+### 8. Scope: admission control, not a sandbox
+
+In the owner's words, this is admission control, not a sandbox for arbitrary code. It decides which
+entries may start and which host capabilities their code holds. It does not limit what image-native
+code does once it starts. Development tests keep running in isolated candidates (Image forks)
+without unnecessary external capabilities. Nothing here exposes autonomous untrusted execution.
 
 ## What a caller must grant
 
@@ -187,7 +246,8 @@ object/read            each target the runner follows (empty-selector test case 
 project-test/execute   projectTestEntryResource of the entry that runs
 ```
 
-Optionally, an `executionAuthority` for host capabilities the test code legitimately needs.
+And always an `executionAuthority`: an issued context holding exactly the host capabilities the
+test code legitimately needs. For image-native tests that is a context with no grants.
 
 ## What Project membership and object read do not grant
 
@@ -203,11 +263,11 @@ Optionally, an `executionAuthority` for host capabilities the test code legitima
 2. **Add `object/read` on member targets only.** Rejected: read is not execute, and tests have
    effects. The second witness pins this.
 3. **Execute grant on the logical test position `{Project image, projectId, member key}`**, the way
-   ADR 0087 names a method position. Defensible: it can be granted from the descriptor alone. Not
-   adopted: whoever can rewrite the Project's member or test record would decide what a granted
-   principal runs, so execution authority would follow membership. Revisit when a host needs "run
-   whatever this Project's tests are" and the same principal controls both Project writes and
-   execution grants. It could then be added as a further, conjunctive grant. **Owner decision.**
+   ADR 0087 names a method position. Rejected by the owner (2026-12-10): "No per-member execution
+   grant at this stage. A member can be retargeted. A stable member key alone is not necessarily
+   authority to execute whatever code happens to occupy that position later." Revisit when a host
+   needs "run whatever this Project's tests are" and the same principal controls both Project writes
+   and execution grants. It could then only be added as a further, conjunctive grant.
 4. **A general `object/execute` or send operation in `src/authority/`.** Rejected: image-native
    code never checks it. Revisit when an image-native effect policy exists (the coherent sandbox
    ADR 0046 decision 10 anticipates).
@@ -217,9 +277,17 @@ Optionally, an `executionAuthority` for host capabilities the test code legitima
    effects, before a later denial. The fourth mutation below proves the difference.
 7. **Execute grant on the current method Block.** Rejected: the Block is only known after
    resolution, the same circularity ADR 0087 corrected, and a send is late-bound anyway.
-8. **Require `executionAuthority` to be stated explicitly, with no default.** Not adopted: `null`
-   is already the narrowest host scope. An owner may still prefer the API to force the choice.
-   **Owner decision, minor.**
+8. **A default execution authority** (`null` meaning no host capabilities). Rejected by the owner
+   (2026-12-10): "No default execution authority." The authorized path refuses when it is absent
+   (decision 4). An issued context with no grants states the same scope explicitly.
+10. **Re-check admission before each entry**, so a revoked caller context stops the remaining
+    entries. Not adopted: a refusal in the middle of a run would leave the earlier entries' effects
+    with no defined report, and the owner asked for the whole run to be admitted first. Revisit when
+    runs are long enough that revocation must stop them; that needs cancellation and a defined
+    partial report together.
+11. **Pin the method a send resolves to at admission.** Not adopted: method lookup belongs to the
+    dispatch owner, and the runner would claim more than the runtime provides. Revisit when the
+    dispatch owner can execute an exact method revision.
 9. **Run tests in a forked image to confine effects** (`forkImageFromFrontier`). Not adopted: it
    changes identities and is a different contract. Revisit when autonomous tools need effect
    isolation rather than effect authorization.
@@ -227,7 +295,11 @@ Optionally, an `executionAuthority` for host capabilities the test code legitima
 ## Honest limits
 
 - The execute grant names an entry, not the method revisions the entry reaches. A send is
-  late-bound. Whoever may replace a method (ADR 0088) changes what an execute grant runs.
+  late-bound. Whoever may replace a method (ADR 0088) changes what an execute grant runs, also after
+  admission (witnessed).
+- Admission is not re-checked during the run. Revoking the caller's context after admission does
+  not stop the remaining admitted entries (witnessed). Revoking the execution authority stops its
+  next host capability use (witnessed).
 - After an entry starts, its image-native effects are unbounded.
 - A foreign-runtime binding that does not opt into call authority runs with no grant.
 - The runner passes no cancellation signal and sets no time bound.
@@ -254,6 +326,10 @@ Each mutation of `src/project/conventions.js` was applied alone, run on the lab 
 | inspect round not sorted | read-after-demand timeline (its canonical inspect order) |
 | execute demands not sorted | exact order |
 | caller's context forwarded to test code | effect test (binding passed under the caller's grant) |
-| execution authority dropped | effect test (explicitly granted binding failed) |
-| execution authority not validated | execution authority must be an issued context or null |
+| execution authority dropped | effect test (binding refused with `no authority context was supplied`); revocation after admission |
+| execution authority not validated | an absent or forged execution authority refuses the run |
 | subproject not demanded before its read | denied subproject stops the run; exact order |
+| v2 recognition removed from the one classification (after merging ADR 0103) | followed target; timeline; exact order; missing execute; effect test; malformed v2; expected ref |
+| v2 `hasExpected` read by truthiness | malformed v2 test case is reported failed and never runs |
+| a default `null` execution authority (the behavior before the owner decision) | an absent or forged execution authority refuses the run |
+| re-plan after admission (run the trusted runner once admitted) | rewritten declaration (a different entry ran); rebound binding (a different Block ran); retargeted member and replaced method (the runner read after the first execution); effect test; revocation |

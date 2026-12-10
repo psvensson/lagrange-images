@@ -91,12 +91,16 @@ test('the installed development tool inspects installed native Life and summariz
     const lifeTest = (imageId) => lifeBlinkerTestGrants(imageId, {projectId, testObject, testCase});
     assert.deepEqual(lifeTest(IMAGE)[0], lifeProject(IMAGE));
     const grants = [...lifeTest(IMAGE), ...methodPositionGrants(IMAGE, lifeModel, SELECTOR).reader, ...lifeTest(CANDIDATE)];
+    // Life's test runs image-native code only, so its execution authority is an explicit, issued
+    // context with no grants (ADR 0104). It is not the principal's authority.
+    const lifeTestExecution = runtime.authority.issue({principal: 'life-test-execution', grants: []});
     const clientFor = (principal, granted, demands = []) => {
       const context = runtime.authority.issue({principal, grants: granted});
-      return createDevToolClient({runtime, toolImageId: IMAGE, tool: toolClasses, require: (demand) => {
-        demands.push(demand);
-        runtime.authority.require(context, demand);
-      }});
+      return createDevToolClient({runtime, toolImageId: IMAGE, tool: toolClasses, testExecutionAuthority: lifeTestExecution,
+        require: (demand) => {
+          demands.push(demand);
+          runtime.authority.require(context, demand);
+        }});
     };
     const demands = [];
     const client = clientFor('dev-tool-user', grants, demands);
