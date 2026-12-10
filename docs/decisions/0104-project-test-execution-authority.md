@@ -93,8 +93,14 @@ That is why execution needs its own exact grant.
 
 How a test member becomes an entry (`classifyTestRecord`):
 
+- A test case is a v2 declaration or a legacy v1 one (ADR 0103). Each is read with its own rules,
+  by the same classification in both runners. A malformed v2 declaration is refused: the test is
+  reported failed after its record was inspected, no execute grant is demanded for it, and its
+  target never runs.
 - A test case with a selector runs `{kind: 'send', receiver, languageId, selector}`. The runner does
   not read the receiver, so the receiver needs no `object/read`.
+- A test case's expected Value is only compared with the answer. An expected ref is never inspected
+  or read.
 - A test case with an empty selector makes the runner read its target. A global binding makes the
   runner read its value. Each of these reads is inspected.
 - A Block that is reached runs `{kind: 'block', block}`.
@@ -160,8 +166,8 @@ change what the later test runs. This holds by construction; no separate witness
 
 ### 6. One classification, two drivers
 
-`classifyTestRecord` decides what a test record means. The trusted runner reads, classifies and
-runs one test at a time. The authorized runner plans all tests through the same function, then
+`classifyTestRecord` decides what a test record means, over both test-case declaration versions.
+The trusted runner reads, classifies and runs one test at a time. The authorized runner plans all tests through the same function, then
 authorizes, then runs. They cannot disagree about which entry a test runs.
 
 ### 7. The trusted runner is unchanged

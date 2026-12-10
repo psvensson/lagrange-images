@@ -5,7 +5,9 @@ import './ensure-node-crypto.test-helper.js';
 import {
   AuthorityError,
   OBJECT_READ_OPERATION,
+  PROJECT_MEMBER_ROLES,
   PROJECT_TEST_EXECUTE_OPERATION,
+  addProjectMember,
   addSubprojectMember,
   authorizedRunProjectTests,
   createProject,
@@ -171,7 +173,7 @@ async function withWorld(body) {
       source: '[ | p | p := Probe new. p other: Probe new. p ]',
     });
     await createProject({images, imageId: IMAGE, projectId: PROJECT, name: 'Suite'});
-    const addTest = (testId, target, selector, {projectId = PROJECT, memberKey = null} = {}) =>
+    const addTest = (testId, target, selector, {projectId = PROJECT, memberKey = null, expected = null} = {}) =>
       createProjectTestCase({
         images,
         imageId: IMAGE,
@@ -181,6 +183,7 @@ async function withWorld(body) {
         target,
         languageId: LANG,
         selector,
+        expected,
         memberKey,
       });
     const issue = (grants) => runtime.authority.issue({principal: 'principal:tool', grants});
@@ -553,6 +556,175 @@ test('the execution authority must be an issued authority context or null', asyn
       (error) => error instanceof TypeError && /executionAuthority/.test(error.message),
     );
     assert.equal(log.length, 0, 'refused before any demand or read');
+  });
+});
+
+// --- Both test-case declaration versions (ADR 0103), through the one classification ---
+
+// The durable slot ids, spelled out as fixed vectors: stored records depend on them.
+const V2_HAS_EXPECTED_SLOT = 'project-test-v2-has-expected';
+const V1 = Object.freeze({
+  shapeId: 'lagrange-project/test-case/v1',
+  noneId: 'lagrange-project/test-none/v1',
+  slot: Object.freeze({
+    testId: 'project-test-id',
+    name: 'project-test-name',
+    target: 'project-test-target',
+    languageId: 'project-test-language-id',
+    selector: 'project-test-selector',
+    expected: 'project-test-expected',
+  }),
+});
+
+test('a malformed v2 test case is inspected first, then reported failed; its target never runs', async () => {
+  await withWorld(async ({runtime, newProbe, addTest, issue, log, run}) => {
+    const {images} = runtime;
+    const good = await newProbe();
+    const broken = await newProbe();
+    await addTest('good', good, 'touchSelf');
+    await addTest('broken', broken, 'touchSelf');
+    // `hasExpected` must be a canonical Boolean. The Text 'true' makes the declaration malformed.
+    const brokenRef = testCaseRef(PROJECT, 'broken');
+    const record = await images.getObject(IMAGE, brokenRef.objectId);
+    await images.putObject(IMAGE, {
+      id: brokenRef.objectId,
+      shape: record.shape,
+      behavior: null,
+      slots: {...record.slots, [V2_HAS_EXPECTED_SLOT]: textValue('true')},
+      metadata: record.metadata,
+    });
+    const brokenBefore = await send(runtime, broken, 'hits');
+
+    // Without inspect on the malformed record, the caller learns nothing about it.
+    const noInspect = issue([
+      readDemand(projectRef(PROJECT)),
+      readDemand(testCaseRef(PROJECT, 'good')),
+      executeDemand(sendEntry(good, 'touchSelf')),
+    ]);
+    await assert.rejects(
+      () => run({authorityContext: noInspect}),
+      (error) => error instanceof AuthorityError
+        && error.resource === objectResource(brokenRef.imageId, brokenRef.objectId),
+    );
+    assert.equal(readsOf(log, brokenRef.objectId), 0);
+    assert.equal(executions(log), 0);
+
+    // Inspected, it is refused and reported failed. No execute grant is demanded for it and its
+    // target does not run. The good test runs.
+    const granted = issue([
+      readDemand(projectRef(PROJECT)),
+      readDemand(brokenRef),
+      readDemand(testCaseRef(PROJECT, 'good')),
+      executeDemand(sendEntry(good, 'touchSelf')),
+    ]);
+    const demands = [];
+    const report = await run({
+      require: (demand) => {
+        demands.push(demand);
+        runtime.authority.require(granted, demand);
+      },
+    });
+    assert.deepEqual(demands, [
+      readDemand(projectRef(PROJECT)),
+      readDemand(brokenRef),
+      readDemand(testCaseRef(PROJECT, 'good')),
+      executeDemand(sendEntry(good, 'touchSelf')),
+    ]);
+    const byKey = Object.fromEntries(report.results.map((result) => [result.key, result]));
+    assert.equal(byKey['test/broken'].status, 'failed');
+    assert.match(byKey['test/broken'].error, /^malformed Project test case v2 at .*hasExpected/);
+    assert.equal(byKey['test/good'].status, 'passed');
+    assert.equal(executions(log), 1);
+    assert.deepEqual(await send(runtime, broken, 'hits'), brokenBefore, 'the malformed test target never ran');
+    assert.deepEqual(await send(runtime, good, 'hits'), integerValue(1));
+  });
+});
+
+test('an expected ref is compared with the answer, never inspected or read by the runner', async () => {
+  await withWorld(async ({runtime, newProbe, addTest, issue, log, run}) => {
+    const probe = await newProbe();
+    const other = await send(runtime, probe, 'other');
+    // The test answers `other`, and expects exactly that ref.
+    await addTest('answers-other', probe, 'other', {expected: other});
+    const grants = [
+      readDemand(projectRef(PROJECT)),
+      readDemand(testCaseRef(PROJECT, 'answers-other')),
+      executeDemand(sendEntry(probe, 'other')),
+    ];
+    const context = issue(grants);
+    const demands = [];
+    const report = await run({
+      require: (demand) => {
+        demands.push(demand);
+        runtime.authority.require(context, demand);
+      },
+    });
+    assert.deepEqual(demands, grants, 'no grant on the expected object is demanded');
+    assert.equal(readsOf(log, other.objectId), 0, 'the runner never reads the expected object');
+    assert.equal(report.results[0].status, 'passed');
+    assert.deepEqual(report.results[0].expected, other);
+  });
+});
+
+test('a legacy v1 test case keeps its original reading under the authorized runner', async () => {
+  await withWorld(async ({runtime, newProbe, issue, log, run}) => {
+    const {images} = runtime;
+    const probe = await newProbe();
+    // Written as the v1 writer did. Its "no expectation" is a ref to the fixed marker id, which
+    // the runner recognizes by id and never reads, so the marker object need not exist here.
+    await images.putShape(IMAGE, {
+      id: V1.shapeId,
+      slots: Object.entries(V1.slot).map(([name, id]) => ({id, name})),
+    });
+    const v1Ref = testCaseRef(PROJECT, 'legacy');
+    await images.putObject(IMAGE, {
+      id: v1Ref.objectId,
+      shape: objectRef(IMAGE, V1.shapeId),
+      behavior: null,
+      slots: {
+        [V1.slot.testId]: textValue('legacy'),
+        [V1.slot.name]: textValue('legacy'),
+        [V1.slot.target]: probe,
+        [V1.slot.languageId]: textValue(LANG),
+        [V1.slot.selector]: textValue('touchSelf'),
+        [V1.slot.expected]: objectRef(IMAGE, V1.noneId),
+      },
+      metadata: {project: 'test-case'},
+    });
+    await addProjectMember({
+      images,
+      imageId: IMAGE,
+      projectId: PROJECT,
+      key: 'test/legacy',
+      role: PROJECT_MEMBER_ROLES.TEST,
+      target: v1Ref,
+    });
+
+    const grants = [
+      readDemand(projectRef(PROJECT)),
+      readDemand(v1Ref),
+      executeDemand(sendEntry(probe, 'touchSelf')),
+    ];
+    const context = issue(grants);
+    const demands = [];
+    const report = await run({
+      require: (demand) => {
+        demands.push(demand);
+        runtime.authority.require(context, demand);
+      },
+    });
+    assert.deepEqual(demands, grants);
+    assert.equal(readsOf(log, V1.noneId), 0);
+    const [legacy] = report.results;
+    assert.deepEqual(
+      {key: legacy.key, name: legacy.name, status: legacy.status, expected: legacy.expected, error: legacy.error},
+      {key: 'test/legacy', name: 'legacy', status: 'passed', expected: null, error: null},
+    );
+    assert.deepEqual(await send(runtime, probe, 'hits'), integerValue(1));
+
+    // Project read alone still runs nothing for a v1 test case.
+    const projectOnly = issue([readDemand(projectRef(PROJECT))]);
+    await assert.rejects(() => run({authorityContext: projectOnly}), (error) => error instanceof AuthorityError);
   });
 });
 

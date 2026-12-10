@@ -277,12 +277,25 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
       target: objectRef(imageId, testBlock.block.id),
       expected: integerValue(41),
     });
+    // It holds every grant the run needs (ADR 0104), so the outcome, not authority, decides it.
     const negativeGrant = authority.issue({
       principal: 'tester',
       grants: [
         {
           operation: OBJECT_READ_OPERATION,
           resource: objectResource(imageId, portable.projectObjectId('collab-app-negative')),
+        },
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, portable.projectTestCaseObjectId('collab-app-negative', 'math-mismatch')),
+        },
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, testBlockRef.objectId),
+        },
+        {
+          operation: portable.PROJECT_TEST_EXECUTE_OPERATION,
+          resource: portable.projectTestEntryResource({kind: 'block', block: testBlockRef}),
         },
       ],
     });

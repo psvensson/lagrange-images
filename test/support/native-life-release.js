@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
+  PROJECT_TEST_EXECUTE_OPERATION,
   SMALLTALK_METHOD_READ_OPERATION,
   SYMMETRIC_SMALLTALK_SOURCE_V0,
   addProjectMember,
@@ -23,6 +24,8 @@ import {
   methodSource,
   objectRef,
   objectResource,
+  projectObjectId,
+  projectTestEntryResource,
   readProjectDescriptor,
   reconcileMethodsFromSource,
   smalltalkMethodPositionResource,
@@ -214,6 +217,19 @@ async function declareLifeBlinkerTest({runtime, imageId, projectId, release, ins
   return {testClass, testObject, testCase};
 }
 
+// The exact grants the authorized Project test runner demands to run the Life blinker test in
+// `imageId`, in the order it demands them (ADR 0104): discover the Project, inspect the test case,
+// execute its one entry (LifeBlinkerTest>>run sent to the test object). A fork keeps object ids,
+// so the same ids name the forked copies.
+function lifeBlinkerTestGrants(imageId, {projectId, testObject, testCase}) {
+  return [
+    {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, projectObjectId(projectId))},
+    {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, testCase.testCaseRef.objectId)},
+    {operation: PROJECT_TEST_EXECUTE_OPERATION, resource: projectTestEntryResource({kind: 'send',
+      receiver: objectRef(imageId, testObject.objectId), languageId: 'symmetric-smalltalk', selector: 'run'})},
+  ];
+}
+
 // The grants for one native method position. Reading and replacing are kept
 // apart: a reader observes the method, a separate writer replaces it.
 function methodPositionGrants(imageId, classRef, selector) {
@@ -255,5 +271,6 @@ export {
   guardedApproval,
   infrastructureRoots,
   installGuardedRelease,
+  lifeBlinkerTestGrants,
   methodPositionGrants,
 };

@@ -38,6 +38,7 @@ import {
   authorRelease,
   declareLifeBlinkerTest,
   editMethodAtPosition,
+  lifeBlinkerTestGrants,
   methodPositionGrants,
 } from './support/native-life-release.js';
 import {DEV_TOOL_GLOBALS, authorDevToolRelease, devToolClassKey} from './support/native-dev-tool.js';
@@ -79,13 +80,17 @@ test('the installed development tool inspects installed native Life and summariz
     const lifeModel = lifeInstallation.members.find(({key}) => key === 'app/class/LifeModel').target;
 
     // Life's working Project and its native test, exactly as slice S1 declares them.
-    await declareLifeBlinkerTest({runtime, imageId: IMAGE, projectId, release: life.release, installation: lifeInstallation});
+    const {testObject, testCase} = await declareLifeBlinkerTest({runtime, imageId: IMAGE, projectId,
+      release: life.release, installation: lifeInstallation});
 
     // One principal with exactly the grants the seams demand: the Life Project object (reading it
-    // and running its tests demand the same grant), the LifeModel class and its nextState
-    // position, and the Life Project object in the fork made below.
+    // demands it, and so does running its tests), the LifeModel class and its nextState position,
+    // and what running Life's test demands besides the Project (ADR 0104): reading its test case
+    // and executing its one entry, here and in the fork made below.
     const lifeProject = (imageId) => ({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, projectObjectId(projectId))});
-    const grants = [lifeProject(IMAGE), ...methodPositionGrants(IMAGE, lifeModel, SELECTOR).reader, lifeProject(CANDIDATE)];
+    const lifeTest = (imageId) => lifeBlinkerTestGrants(imageId, {projectId, testObject, testCase});
+    assert.deepEqual(lifeTest(IMAGE)[0], lifeProject(IMAGE));
+    const grants = [...lifeTest(IMAGE), ...methodPositionGrants(IMAGE, lifeModel, SELECTOR).reader, ...lifeTest(CANDIDATE)];
     const clientFor = (principal, granted, demands = []) => {
       const context = runtime.authority.issue({principal, grants: granted});
       return createDevToolClient({runtime, toolImageId: IMAGE, tool: toolClasses, require: (demand) => {

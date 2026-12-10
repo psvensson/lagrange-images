@@ -70,7 +70,9 @@ function createDevToolClient({runtime, toolImageId, tool, require}) {
     return {selected, display: await send(view, 'display')};
   }
 
-  // authorizedRunProjectTests -> a new DevTestSummary, fed one record per result.
+  // authorizedRunProjectTests -> a new DevTestSummary, fed one record per result. The principal
+  // must hold the discover, inspect and execute grants of ADR 0104. No execution authority is
+  // passed, so the test code runs with no host capabilities.
   async function runTests({imageId, projectId}) {
     const report = await authorizedRunProjectTests({runtime, imageId, projectId, require});
     const summary = await send(tool.DevTestSummary, 'new');
