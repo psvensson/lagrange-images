@@ -95,6 +95,7 @@ test('portable-runtime exposes identical collaborative owner functions as runtim
     'createProjectTestCase',
     'runProjectTests',
     'authorizedRunProjectTests',
+    'projectTestEntryResource',
     'resolveNestedProjectGraph',
     'upgradeManagedProjectRelease',
     'authorizedUpgradeManagedProjectRelease',
@@ -114,6 +115,10 @@ test('portable-runtime exposes identical collaborative owner functions as runtim
       `${fnName} must be the exact same owner function on both roots`,
     );
   }
+  // ADR 0104: a portable host names Project test execution grants with the owner's vocabulary.
+  assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, 'project-test/execute');
+  assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, nodeRuntime.PROJECT_TEST_EXECUTE_OPERATION);
+  assert.equal(portable.PROJECT_TEST_ENTRY_RESOURCE_V0, nodeRuntime.PROJECT_TEST_ENTRY_RESOURCE_V0);
 });
 
 test('END-TO-END: portable runtime supports Project notes, work items, in-image tests, branching, three-way merging, release upgrades, shape migration, GC, and package archives', async () => {
@@ -200,9 +205,45 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
         },
       ],
     });
+    // ADR 0104: a Project read grant discovers the test but neither inspects nor executes it.
+    await assert.rejects(
+      () => authorizedRunProjectTests({
+        authority,
+        authorityContext: readGrant,
+        runtime,
+        imageId,
+        projectId: 'collab-app',
+      }),
+      (error) => error?.name === 'AuthorityError',
+    );
+    const testBlockRef = objectRef(imageId, testBlock.block.id);
+    const testerGrant = authority.issue({
+      principal: 'tester',
+      grants: [
+        // discover
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, portable.projectObjectId('collab-app')),
+        },
+        // inspect: the test-case record, then the Block its empty selector makes the runner read
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, portable.projectTestCaseObjectId('collab-app', 'math-check')),
+        },
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, testBlockRef.objectId),
+        },
+        // execute: exactly that Block
+        {
+          operation: portable.PROJECT_TEST_EXECUTE_OPERATION,
+          resource: portable.projectTestEntryResource({kind: 'block', block: testBlockRef}),
+        },
+      ],
+    });
     const testReport = await authorizedRunProjectTests({
       authority,
-      authorityContext: readGrant,
+      authorityContext: testerGrant,
       runtime,
       imageId,
       projectId: 'collab-app',
