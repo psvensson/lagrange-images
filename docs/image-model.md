@@ -111,7 +111,7 @@ Known limits:
 
 - The Project test runner authorizes the Project object alone and runs test targets with no authority context (bug `lagrange-images-rmty`). Until that contract is resolved, test execution stays inside an explicitly trusted host and isolated candidates.
 - A test case declared without an expected Value fails after a release install (bug `lagrange-images-dcsi`). Declare an explicit one.
-- The runner's report has no outcome kind. A target that raised is a failed result with no actual answer, named by its member key instead of its test name.
+- The runner's report has no outcome kind. A target that raised is a failed result with no actual answer, named by its member key instead of its test name. The host client tells an error from a wrong answer only by that structural fact (`status` failed and `actual` null), never by the wording of the error text, which it only displays. The same fact also holds when no target ran, for example for a refused test declaration. A declared outcome kind is the report owner's open decision (bead `lagrange-images-uafi`).
 - A managed install publishes no application globals. New source in an installed Image reaches an installed class by an ordinary send or an explicit capture.
 - An installation is not a working Project. The host builds one from the installed members and the roles the release gives them.
 

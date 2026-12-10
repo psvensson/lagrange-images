@@ -19,6 +19,10 @@
 // over as its error Text instead; the successor release (R2, test/native-dev-tool-self-edit.test.js)
 // understands that. Which hand-over to use is the host's choice, made from the release it
 // selected; the client passes the report's fact through and decides nothing about it.
+// The fact is structural: `status` failed and `actual` null. The error text is never parsed, only
+// handed over for display. That fact is implicit in report v1, not a declared discriminator, and it
+// also holds when no target ran (a refused test declaration). A declared outcome kind is the
+// report owner's open decision (bead lagrange-images-uafi).
 //
 // Evidence label: host-mediated observation over local backends. Not self-hosting, and not a
 // managed service.
