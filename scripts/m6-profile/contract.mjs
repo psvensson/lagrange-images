@@ -90,7 +90,10 @@ export function fingerprintSources(options) {
       'aa6113b648af4e765d6439957838d625a339f4c4f285b7678c071ccb8fb5c68d')) {
     throw new Error('Missing extracted Life scenario; only the frozen original monolithic cold fixture is supported without it');
   }
-  const fixtureInputs = [...(extractedScenario ? ['fixtures/real-lagrange-m6-scenario.js'] : []),
+  // Both current entrypoints form their Core peers through the one composition helper; the frozen
+  // monolithic cold fixture predates it and imports neither module.
+  const fixtureInputs = [...(extractedScenario ? ['fixtures/real-lagrange-m6-scenario.js',
+    'fixtures/real-lagrange-core-peer.js'] : []),
     ...(warm ? ['fixtures/real-lagrange-suite.js', 'fixtures/real-lagrange-backend-scenarios.js',
       'fixtures/real-lagrange-m6-shared-server-process.js'] : [])];
   const paths = [fixture, ...[...fixtureInputs, 'src/runtime.js', 'src/backend/lagrange-backend.js',
