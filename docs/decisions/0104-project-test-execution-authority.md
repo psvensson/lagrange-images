@@ -233,6 +233,9 @@ In the owner's words, this is admission control, not a sandbox for arbitrary cod
 entries may start and which host capabilities their code holds. It does not limit what image-native
 code does once it starts. Development tests keep running in isolated candidates (Image forks)
 without unnecessary external capabilities. Nothing here exposes autonomous untrusted execution.
+The development tool's host client (`test/support/dev-tool-client.js`) passes through the
+execution authority its host chose. It decides nothing about it, and never uses its principal's
+authority. Its principals are issued after the tests they run exist, with exact grants.
 
 ## What a caller must grant
 

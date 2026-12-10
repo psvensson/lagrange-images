@@ -11,6 +11,8 @@
 // builds every summary and display Text. Nothing here computes an answer in JavaScript.
 import assert from 'node:assert/strict';
 import {
+  OBJECT_READ_OPERATION,
+  PROJECT_TEST_EXECUTE_OPERATION,
   addProjectMember,
   captureCurrentGraphProjectRelease,
   createDeploymentProfile,
@@ -22,6 +24,9 @@ import {
   ensureClassFromDeclaration,
   installSymmetricSmalltalkStandardImage,
   objectRef,
+  objectResource,
+  projectObjectId,
+  projectTestEntryResource,
   publishSmalltalkClassGlobals,
   readProjectDescriptor,
   runProjectTests,
@@ -248,6 +253,33 @@ async function declareDevToolTests({runtime, imageId, projectId, testsClass}) {
   return receiver;
 }
 
+// The slot in which a v2 Project test case declares its receiver (ADR 0103).
+const TEST_CASE_V2_TARGET_SLOT = 'project-test-v2-target';
+
+// The exact grants the authorized Project test runner demands to run the tool tests `tests`
+// ({testId, selector}) of Project `projectId` in `imageId` (ADR 0104): discover the Project,
+// inspect each test case, and execute each entry, its selector sent to the receiver its test case
+// declares. A release remints the test cases and their receiver, so the host finds each test case
+// through the Project's member and reads the receiver from that record. The selector comes from
+// the declaration in `tests`, not from the record.
+async function devToolTestGrants({images, imageId, projectId, tests}) {
+  const {members} = await readProjectDescriptor({images, imageId, projectId});
+  const targets = new Map(members.map(({key, target}) => [key, target]));
+  const grants = [{operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, projectObjectId(projectId))}];
+  for (const {testId, selector} of tests) {
+    const testCase = targets.get(devToolTestKey(testId));
+    assert.ok(testCase, `the Project names the test ${testId}`);
+    const receiver = (await images.getObject(imageId, testCase.objectId))?.slots?.[TEST_CASE_V2_TARGET_SLOT];
+    assert.equal(typeof receiver?.objectId, 'string', `the test case ${testId} declares a receiver`);
+    grants.push(
+      {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, testCase.objectId)},
+      {operation: PROJECT_TEST_EXECUTE_OPERATION, resource: projectTestEntryResource({kind: 'send',
+        receiver: objectRef(imageId, receiver.objectId), languageId: 'symmetric-smalltalk', selector})},
+    );
+  }
+  return grants;
+}
+
 const DEV_TOOL_AUTHOR = 'dev-tool-authoring';
 const DEV_TOOL_PROJECT = 'native-dev-tool';
 const DEV_TOOL_TEST_KEYS = Object.freeze(DEV_TOOL_TEST_CASES.map(({testId}) => devToolTestKey(testId)).sort());
@@ -302,6 +334,7 @@ export {
   declareDevToolTests,
   devToolClassKey,
   devToolClassesIn,
+  devToolTestGrants,
   devToolTestKey,
   projectTestOutcomes,
 };

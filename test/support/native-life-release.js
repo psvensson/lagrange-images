@@ -27,6 +27,7 @@ import {
   objectRef,
   objectResource,
   projectObjectId,
+  projectTestCaseObjectId,
   projectTestEntryResource,
   readProjectDescriptor,
   reconcileMethodsFromSource,
@@ -247,6 +248,8 @@ const LIFE_POPULATION_SOURCE = `[ | row pattern model |
   model set: pattern at: (Point x: 2 y: 2).
   ^ model nextState ]`;
 
+const LIFE_POPULATION_TEST_ID = 'life-population';
+
 // Author LifeBlinkerTest>>population in `imageId` (the class and test object
 // come from declareLifeBlinkerTest, possibly through an Image fork) and declare
 // it as a second test of the working Project, with an explicit expected Value.
@@ -254,8 +257,20 @@ async function declareLifePopulationTest({runtime, imageId, projectId, testClass
   const {images, compilation} = runtime;
   await defineMethodsFromSource({images, compilation, imageId, classRef: testClass, lane: 'wasm',
     methods: [{selector: 'population', source: LIFE_POPULATION_SOURCE, retainMethodDefinition: true}]});
-  return await createProjectTestCase({images, imageId, projectId, testId: 'life-population',
+  return await createProjectTestCase({images, imageId, projectId, testId: LIFE_POPULATION_TEST_ID,
     name: 'LifeBlinkerTest>>population', target: testObject, selector: 'population', expected: integerValue(3)});
+}
+
+// The exact grants the authorized runner demands for the population test that
+// declareLifePopulationTest declares in `imageId` (ADR 0104): inspect its test
+// case and execute LifeBlinkerTest>>population sent to the test object. The
+// Project grant is in lifeBlinkerTestGrants and is not repeated here.
+function lifePopulationTestGrants(imageId, {projectId, testObject}) {
+  return [
+    {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, projectTestCaseObjectId(projectId, LIFE_POPULATION_TEST_ID))},
+    {operation: PROJECT_TEST_EXECUTE_OPERATION, resource: projectTestEntryResource({kind: 'send',
+      receiver: objectRef(imageId, testObject.objectId), languageId: 'symmetric-smalltalk', selector: 'population'})},
+  ];
 }
 
 function replaceOnce(text, from, to) {
@@ -322,6 +337,7 @@ export {
   infrastructureRoots,
   installGuardedRelease,
   lifeBlinkerTestGrants,
+  lifePopulationTestGrants,
   methodPositionGrants,
   populationAnsweringSource,
   replaceOnce,
