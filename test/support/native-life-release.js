@@ -1,7 +1,8 @@
 // The native Life release helpers, as ONE shared path (ADR 0101). The witnesses in
-// test/native-life-serialized-state.test.js and test/native-life-project-test.test.js author,
-// install and edit the SAME native Life release through these helpers; neither file re-spells
-// them. They compose existing owners only: no second Life implementation, serializer or installer.
+// test/native-life-serialized-state.test.js, test/native-life-project-test.test.js and
+// test/native-dev-tool-inspects-life.test.js author, install, test and edit the SAME native Life
+// release through these helpers; none of them re-spells them. They compose existing owners only:
+// no second Life implementation, serializer or installer.
 import assert from 'node:assert/strict';
 import {
   OBJECT_READ_OPERATION,
@@ -14,11 +15,10 @@ import {
   captureCurrentGraphProjectRelease,
   createDeploymentProfile,
   createProject,
+  createProjectTestCase,
   createRuntime,
-  ensureInstallationShapes,
-  findSmalltalkGlobalNamespace,
-  installManagedProjectReleaseAtFrontier,
-  installSymmetricSmalltalkStandardImage,
+  defineMethodsFromSource,
+  ensureClassFromDeclaration,
   methodBlockRef,
   methodSource,
   objectRef,
@@ -26,6 +26,7 @@ import {
   readProjectDescriptor,
   reconcileMethodsFromSource,
   smalltalkMethodPositionResource,
+  textValue,
 } from '../../src/runtime.js';
 import {
   FROZEN_STATES,
@@ -35,27 +36,23 @@ import {
   nativeGlobalsFor,
   senderFor,
 } from './life-m5-witness.js';
+import {
+  installGuardedNativeRelease,
+  nativeGuardedApproval,
+  nativeInfrastructureRoots,
+  prepareGuardedTarget,
+} from './native-guarded-install.js';
 
 const SOURCE = 'life-native-authoring';
 const TARGET = 'life-native-consumer';
 const PROJECT = 'life-native-release-probe';
 const CANDIDATE = 'life-native-candidate';
 
-// Diagnostic role selection: only the already-installed standard globals,
-// canonical kernel, and compiler slot primitives. Application globals are
-// intentionally excluded. No matching by arbitrary object contents or IDs.
-async function infrastructureRoots(images, imageId, standard) {
-  const namespace = await findSmalltalkGlobalNamespace({images, imageId});
-  assert.ok(namespace);
-  const roots = new Map([
-    ['infra/kernel', standard.kernel.ref],
-    ...Object.entries(standard.protocols.instanceVariables)
-      .map(([name, ref]) => [`infra/primitive/${name}`, ref]),
-  ]);
-  for (const [name, ref] of namespace.entries) {
-    if (name !== 'LifeArray' && name !== 'LifeModel') roots.set(`infra/global/${name}`, ref);
-  }
-  return roots;
+// Life's own globals. Every other global, the kernel and the slot primitives are infrastructure.
+const LIFE_GLOBALS = Object.freeze(['LifeArray', 'LifeModel']);
+
+function infrastructureRoots(images, imageId, standard) {
+  return nativeInfrastructureRoots({images, imageId, standard, applicationGlobals: LIFE_GLOBALS});
 }
 
 async function authorRelease(fixture, {editableNextState = false} = {}) {
@@ -128,25 +125,16 @@ async function authorRelease(fixture, {editableNextState = false} = {}) {
   }
 }
 
-// The trusted local approval for a guarded first install: the exact release,
-// the target's current frontier and its standard infrastructure roots.
-async function guardedApproval({images, imageId, standard, release}) {
-  const roots = await infrastructureRoots(images, imageId, standard);
-  return {projectId: release.projectId, releaseId: release.releaseId, targetImageId: imageId,
-    expectedFrontier: await images.frontier(imageId),
-    requiredRootKeys: [...roots.keys()], infrastructureRoots: Object.fromEntries(roots)};
+// The trusted local approval for a guarded first install of the Life release.
+function guardedApproval({images, imageId, standard, release}) {
+  return nativeGuardedApproval({images, imageId, standard, release, applicationGlobals: LIFE_GLOBALS});
 }
 
 // A fresh Image with the standard WASM image and the installation Shapes, then
 // one guarded first install of the release. Answers the installation.
 async function installGuardedRelease({images, compilation, imageId, release, material}) {
-  await images.createImage({id: imageId});
-  const standard = await installSymmetricSmalltalkStandardImage({images, compilation, imageId, lane: 'wasm'});
-  await ensureInstallationShapes({images, targetImageId: imageId});
-  return await installManagedProjectReleaseAtFrontier({
-    images, targetImageId: imageId, release, material,
-    approval: await guardedApproval({images, imageId, standard, release}),
-  });
+  const standard = await prepareGuardedTarget({images, compilation, imageId});
+  return await installGuardedNativeRelease({images, imageId, standard, release, material, applicationGlobals: LIFE_GLOBALS});
 }
 
 // A working Project in `imageId` that names every installed member with the
@@ -160,6 +148,70 @@ async function createWorkingProject({images, imageId, projectId, name, release, 
       target: objectRef(imageId, target.objectId)});
   }
   return await readProjectDescriptor({images, imageId, projectId});
+}
+
+// Slice S1's native Project test of installed Life. The test builds its OWN model from the
+// frozen 4x5 blinker fixture, steps it twice and renders the three generations. It names Array,
+// Point and Text as globals. LifeModel is not a global in the installed Image, so the test
+// object holds that class in `lifeModel`.
+const LIFE_BLINKER_RUN_SOURCE = `[ | row pattern model |
+  row := Array new: 3.
+  row at: 1 put: 1.
+  row at: 2 put: 1.
+  row at: 3 put: 1.
+  pattern := Array new: 1.
+  pattern at: 1 put: row.
+  model := lifeModel new.
+  model shape: (Point x: 4 y: 5).
+  model set: pattern at: (Point x: 2 y: 2).
+  ^ Text streamContents: [ :stream |
+    self render: model on: stream.
+    model nextState.
+    stream nextPutAll: ' '.
+    self render: model on: stream.
+    model nextState.
+    stream nextPutAll: ' '.
+    self render: model on: stream ] ]`;
+
+// One generation, read through the model's own accessors exactly as readBlinkerState reads it.
+const RENDER_SOURCE = `[ :model :stream | | cells |
+  cells := model cells.
+  stream nextPutAll: '|'.
+  1 to: 4 do: [ :r |
+    1 to: 5 do: [ :c |
+      (cells at: (Point x: r y: c)) = 1
+        ifTrue: [ stream nextPutAll: '1' ]
+        ifFalse: [ stream nextPutAll: '0' ] ].
+    stream nextPutAll: '|' ].
+  ^ self ]`;
+
+const LIFE_BLINKER_TEST_METHODS = [
+  {selector: 'lifeModel:', source: '[ :aClass | lifeModel := aClass. ^ self ]'},
+  {selector: 'render:on:', source: RENDER_SOURCE},
+  {selector: 'run', source: LIFE_BLINKER_RUN_SOURCE},
+].map((method) => ({...method, retainMethodDefinition: true}));
+
+// Author the test class from source in `imageId` (WASM lane, typed declarations), hand the
+// installed LifeModel class to a test object by an ordinary send, then declare that object as
+// the one test of a working Project of the installation. The expected Value is explicit: a test
+// case without one fails after a release install (bead lagrange-images-dcsi).
+async function declareLifeBlinkerTest({runtime, imageId, projectId, release, installation}) {
+  const {images, compilation} = runtime;
+  const lifeModelMember = installation.members.find(({key}) => key === 'app/class/LifeModel');
+  assert.ok(lifeModelMember, 'the installation names LifeModel');
+  const lifeModel = objectRef(imageId, lifeModelMember.target.objectId);
+  const {classRef: testClass} = await ensureClassFromDeclaration({
+    images, imageId, name: 'LifeBlinkerTest', instanceVariables: ['lifeModel'],
+  });
+  await defineMethodsFromSource({images, compilation, imageId, classRef: testClass, lane: 'wasm',
+    methods: LIFE_BLINKER_TEST_METHODS});
+  const send = senderFor(runtime, imageId);
+  const testObject = await send(testClass, 'new');
+  assert.deepEqual(await send(testObject, 'lifeModel:', [lifeModel]), testObject);
+  await createWorkingProject({images, imageId, projectId, name: 'Installed native Life', release, installation});
+  const testCase = await createProjectTestCase({images, imageId, projectId, testId: 'life-blinker',
+    name: 'LifeBlinkerTest>>run', target: testObject, selector: 'run', expected: textValue(FROZEN_STATES.join(' '))});
+  return {testClass, testObject, testCase};
 }
 
 // The grants for one native method position. Reading and replacing are kept
@@ -193,9 +245,12 @@ async function editMethodAtPosition({runtime, imageId, classRef, selector, sourc
 
 export {
   CANDIDATE,
+  LIFE_BLINKER_RUN_SOURCE,
+  LIFE_GLOBALS,
   TARGET,
   authorRelease,
   createWorkingProject,
+  declareLifeBlinkerTest,
   editMethodAtPosition,
   guardedApproval,
   infrastructureRoots,

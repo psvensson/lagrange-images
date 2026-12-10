@@ -12,10 +12,8 @@ import {
   OBJECT_READ_OPERATION,
   PROJECT_TEST_REPORT_V1,
   authorizedRunProjectTests,
-  createProjectTestCase,
   createRuntime,
   defineMethodsFromSource,
-  ensureClassFromDeclaration,
   forkImageFromFrontier,
   integerValue,
   methodBlockRef,
@@ -34,52 +32,16 @@ import {
 } from './support/life-m5-witness.js';
 import {
   CANDIDATE,
+  LIFE_BLINKER_RUN_SOURCE,
   TARGET,
   authorRelease,
-  createWorkingProject,
+  declareLifeBlinkerTest,
   editMethodAtPosition,
   installGuardedRelease,
 } from './support/native-life-release.js';
 
-// The test builds its OWN model from the frozen 4x5 blinker fixture, steps it twice and
-// renders the three generations. It names Array, Point and Text as globals. LifeModel is
-// not a global in the installed Image, so the test object holds that class in `lifeModel`.
-const RUN_SOURCE = `[ | row pattern model |
-  row := Array new: 3.
-  row at: 1 put: 1.
-  row at: 2 put: 1.
-  row at: 3 put: 1.
-  pattern := Array new: 1.
-  pattern at: 1 put: row.
-  model := lifeModel new.
-  model shape: (Point x: 4 y: 5).
-  model set: pattern at: (Point x: 2 y: 2).
-  ^ Text streamContents: [ :stream |
-    self render: model on: stream.
-    model nextState.
-    stream nextPutAll: ' '.
-    self render: model on: stream.
-    model nextState.
-    stream nextPutAll: ' '.
-    self render: model on: stream ] ]`;
-
-// One generation, read through the model's own accessors exactly as readBlinkerState reads it.
-const RENDER_SOURCE = `[ :model :stream | | cells |
-  cells := model cells.
-  stream nextPutAll: '|'.
-  1 to: 4 do: [ :r |
-    1 to: 5 do: [ :c |
-      (cells at: (Point x: r y: c)) = 1
-        ifTrue: [ stream nextPutAll: '1' ]
-        ifFalse: [ stream nextPutAll: '0' ] ].
-    stream nextPutAll: '|' ].
-  ^ self ]`;
-
-const TEST_METHODS = [
-  {selector: 'lifeModel:', source: '[ :aClass | lifeModel := aClass. ^ self ]'},
-  {selector: 'render:on:', source: RENDER_SOURCE},
-  {selector: 'run', source: RUN_SOURCE},
-].map((method) => ({...method, retainMethodDefinition: true}));
+// The test class (LifeBlinkerTest) and its source live in test/support/native-life-release.js,
+// so the development tool witness declares the SAME test.
 
 test('installed native Life runs its own native Project test, and a broken nextState fails it', {timeout: 240_000}, async () => {
   const fixture = JSON.parse(await readFile(new URL('./fixtures/life-m5-release.json', import.meta.url), 'utf8'));
@@ -96,32 +58,22 @@ test('installed native Life runs its own native Project test, and a broken nextS
     const liveModel = installedRoots['app/state/blinker'];
 
     // The test class, authored from source in the installed Image, WASM lane, typed declarations.
-    const {classRef: testClass} = await ensureClassFromDeclaration({
-      images, imageId: TARGET, name: 'LifeBlinkerTest', instanceVariables: ['lifeModel'],
-    });
-    const authoring = {images, compilation, imageId: TARGET, classRef: testClass, lane: 'wasm'};
+    // The test object gets the installed LifeModel class through an ordinary send, and a working
+    // Project of the installation declares it under the existing conventions (shared helper).
+    const {testClass, testCase} = await declareLifeBlinkerTest({runtime, imageId: TARGET, projectId, release, installation});
     // The managed install publishes no application global: source cannot name LifeModel here.
+    const authoring = {images, compilation, imageId: TARGET, classRef: testClass, lane: 'wasm'};
     const unchanged = await images.frontier(TARGET);
     await assert.rejects(defineMethodsFromSource({...authoring, methods: [{selector: 'probe', source: '[ ^ LifeModel ]'}]}),
       /unbound Symmetric Smalltalk name: LifeModel/);
     assert.equal(await images.frontier(TARGET), unchanged);
-    await defineMethodsFromSource({...authoring, methods: TEST_METHODS});
     const runMethod = await methodBlockRef({images, imageId: TARGET, classRef: testClass, selector: 'run'});
-    assert.equal(await methodSource({images, imageId: TARGET, blockRef: runMethod, selector: 'run'}), RUN_SOURCE);
+    assert.equal(await methodSource({images, imageId: TARGET, blockRef: runMethod, selector: 'run'}), LIFE_BLINKER_RUN_SOURCE);
     const runBlock = await images.getBlock(TARGET, runMethod.objectId);
     assert.equal((await images.getCodeArtifact(TARGET, runBlock.code.objectId)).representation, 'wasm-function/v2');
-
-    // The test object gets the installed LifeModel class through an ordinary send.
     const send = senderFor(runtime, TARGET);
-    const testObject = await send(testClass, 'new');
-    assert.deepEqual(await send(testObject, 'lifeModel:', [lifeModel]), testObject);
-
-    // A working Project of the installation, with the test declared under the existing conventions.
-    await createWorkingProject({images, imageId: TARGET, projectId, name: 'Installed native Life',
-      release, installation});
     const expected = textValue(FROZEN_STATES.join(' '));
-    const testCase = await createProjectTestCase({images, imageId: TARGET, projectId, testId: 'life-blinker',
-      name: 'LifeBlinkerTest>>run', target: testObject, selector: 'run', expected});
+    assert.deepEqual(testCase.expected, expected);
     const projectResource = (imageId) => objectResource(imageId, projectObjectId(projectId));
     const runAs = (context, imageId, demands = []) => authorizedRunProjectTests({runtime, imageId, projectId,
       require: (demand) => {

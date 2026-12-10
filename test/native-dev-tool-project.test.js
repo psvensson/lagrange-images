@@ -20,10 +20,7 @@ import {
   authorizedReadSmalltalkMethodForUpdate,
   authorizedReplaceSmalltalkMethod,
   booleanValue,
-  captureCurrentGraphProjectRelease,
-  createDeploymentProfile,
   createProject,
-  createRuntime,
   ensureInstallationShapes,
   forkImageFromFrontier,
   installManagedProjectReleaseAtFrontier,
@@ -32,7 +29,6 @@ import {
   objectRef,
   objectResource,
   readManagedProjectInstallation,
-  readProjectDescriptor,
   runProjectTests,
   smalltalkMethodPositionResource,
   textValue,
@@ -41,18 +37,16 @@ import {LIFE_METHOD_SCOPE, composeFreshRuntime, senderFor} from './support/life-
 import {
   DEV_TOOL_CLASSES,
   DEV_TOOL_GLOBALS,
-  DEV_TOOL_TEST_CASES,
-  authorDevTool,
-  declareDevToolTests,
+  DEV_TOOL_TEST_KEYS as TEST_KEYS,
+  authorDevToolRelease,
   devToolClassKey,
   devToolTestKey,
-  nativeInfrastructureRoots,
+  projectTestOutcomes as testOutcomes,
 } from './support/native-dev-tool.js';
+import {nativeInfrastructureRoots} from './support/native-guarded-install.js';
 
-const AUTHOR = 'dev-tool-authoring';
 const TARGET = 'dev-tool-consumer';
 const CANDIDATE = 'dev-tool-candidate';
-const PROJECT = 'native-dev-tool';
 
 // Fixture observations of native Life, shaped like what the host seams answer.
 const LIFE_PROJECT_NAME = 'Native Life release';
@@ -65,7 +59,6 @@ const LIFE_MODEL_SELECTORS = LIFE_METHOD_SCOPE
 const LIFE_CELLS_SOURCE = '[ ^ cells ]';
 
 const SUMMARY_SOURCE = DEV_TOOL_CLASSES.DevTestSummary.methods.find(({selector}) => selector === 'summary').source;
-const TEST_KEYS = DEV_TOOL_TEST_CASES.map(({testId}) => devToolTestKey(testId)).sort();
 
 function forbidRecompilation(compilation) {
   const {compileArtifact, compileGroup} = compilation;
@@ -74,52 +67,16 @@ function forbidRecompilation(compilation) {
   return () => Object.assign(compilation, {compileArtifact, compileGroup});
 }
 
-function testOutcomes(report) {
-  return Object.fromEntries(report.results.map(({key, status}) => [key, status]));
-}
-
 async function expectAnswers(send, receiver, cases) {
   for (const [selector, args, expected] of cases) {
     assert.deepEqual(await send(receiver, selector, args), expected, selector);
   }
 }
 
-// The authoring Image: author the tool, run its own tests there, then capture the Project.
-async function authorToolRelease() {
-  const runtime = await createRuntime({backend: {mode: 'mock'}});
-  try {
-    const {images, compilation} = runtime;
-    await images.createImage({id: AUTHOR});
-    const standard = await installSymmetricSmalltalkStandardImage({images, compilation, imageId: AUTHOR, lane: 'wasm'});
-    const classes = await authorDevTool({runtime, imageId: AUTHOR});
-    await createProject({images, imageId: AUTHOR, projectId: PROJECT, name: 'Native development tool'});
-    for (const [name, target] of classes) {
-      await addProjectMember({images, imageId: AUTHOR, projectId: PROJECT, key: devToolClassKey(name), role: 'code', target});
-    }
-    await declareDevToolTests({runtime, imageId: AUTHOR, projectId: PROJECT, testsClass: classes.get('DevToolTests')});
-    const report = await runProjectTests({runtime, imageId: AUTHOR, projectId: PROJECT});
-    assert.deepEqual(testOutcomes(report), Object.fromEntries(TEST_KEYS.map((key) => [key, 'passed'])));
-
-    const infrastructure = await nativeInfrastructureRoots({images, imageId: AUTHOR, standard, applicationGlobals: DEV_TOOL_GLOBALS});
-    for (const [key, target] of infrastructure) {
-      await addProjectMember({images, imageId: AUTHOR, projectId: PROJECT, key, role: 'code', target});
-    }
-    const descriptor = await readProjectDescriptor({images, imageId: AUTHOR, projectId: PROJECT});
-    const {release, material} = await captureCurrentGraphProjectRelease({
-      images, projectImageId: AUTHOR, projectId: PROJECT,
-      profile: createDeploymentProfile({project: descriptor, profileId: 'native', members: descriptor.members.map(({key}) => key)}),
-    });
-    assert.deepEqual(material.bundle.externals, {});
-    // The test cases and their receiver travel as ordinary release members.
-    assert.deepEqual(release.members.filter(({role}) => role === 'test').map(({key}) => key).sort(), TEST_KEYS);
-    return JSON.stringify({release, material});
-  } finally {
-    await runtime.close();
-  }
-}
-
+// The authoring Image (author the tool, run its own tests there, capture the Project) lives in
+// test/support/native-dev-tool.js, so every tool witness installs the SAME release.
 test('native development tool: authored, self-tested, released, installed, reopened and used', {timeout: 300_000}, async () => {
-  const payload = JSON.parse(await authorToolRelease());
+  const payload = JSON.parse(await authorDevToolRelease());
   const {projectId, releaseId} = payload.release;
   const directory = await mkdtemp(join(tmpdir(), 'native-dev-tool-'));
   const filename = join(directory, 'target.sqlite');
