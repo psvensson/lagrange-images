@@ -1,11 +1,13 @@
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
-import {ensureObject, ensureShape} from '../graph/ensure-records.js';
+import {ensureShape} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
 import {
+  VALUE_KIND,
   booleanValue,
   canonicalizeValue,
   integerValue,
   isObjectRef,
+  isValue,
   objectRef,
   textValue,
 } from '../value/index.js';
@@ -20,9 +22,13 @@ const PROJECT_GRAPH_V1 = 'lagrange-project-graph/v1';
 const PROJECT_TEST_REPORT_V1 = 'lagrange-project-test-report/v1';
 const PROJECT_NOTE_SHAPE_ID = 'lagrange-project/note/v1';
 const PROJECT_WORK_ITEM_SHAPE_ID = 'lagrange-project/work-item/v1';
-const PROJECT_TEST_CASE_SHAPE_ID = 'lagrange-project/test-case/v1';
-const PROJECT_TEST_NONE_SHAPE_ID = 'lagrange-project/test-none-shape/v1';
-const PROJECT_TEST_NONE_ID = 'lagrange-project/test-none/v1';
+// New test cases are written as v2 (ADR 0103).
+const PROJECT_TEST_CASE_SHAPE_ID = 'lagrange-project/test-case/v2';
+// Legacy v1 test cases are read, never written (ADR 0103). A v1 test case without an
+// expectation names a marker object at this fixed id. Only the authoring Image still holds
+// that exact id. A release remints it, and the reminted copy stays an ordinary expected ref.
+const PROJECT_TEST_CASE_V1_SHAPE_ID = 'lagrange-project/test-case/v1';
+const PROJECT_TEST_NONE_V1_ID = 'lagrange-project/test-none/v1';
 const GLOBAL_BINDING_SHAPE_ID = 'smalltalk/global-binding-shape/v1';
 
 const PROJECT_MEMBER_ROLES = Object.freeze({
@@ -62,7 +68,7 @@ const WORK_ITEM_SLOT = Object.freeze({
   assignee: 'project-work-item-assignee',
 });
 
-const TEST_CASE_SLOT = Object.freeze({
+const TEST_CASE_V1_SLOT = Object.freeze({
   testId: 'project-test-id',
   name: 'project-test-name',
   target: 'project-test-target',
@@ -70,6 +76,24 @@ const TEST_CASE_SLOT = Object.freeze({
   selector: 'project-test-selector',
   expected: 'project-test-expected',
 });
+
+// The v2 test case (ADR 0103). Its slot layout is its identity: a release remints the Shape
+// and drops metadata, but keeps slot ids. Every slot id is specific to v2. An older runner
+// recognizes a test case by the v1 target slot, so it never mistakes a v2 record for v1.
+const TEST_CASE_SLOT = Object.freeze({
+  testId: 'project-test-v2-test-id',
+  name: 'project-test-v2-name',
+  target: 'project-test-v2-target',
+  languageId: 'project-test-v2-language-id',
+  selector: 'project-test-v2-selector',
+  hasExpected: 'project-test-v2-has-expected',
+  expected: 'project-test-v2-expected',
+});
+const TEST_CASE_SLOT_IDS = Object.freeze(Object.values(TEST_CASE_SLOT));
+const TEST_CASE_SLOT_ID_SET = new Set(TEST_CASE_SLOT_IDS);
+// `hasExpected` says whether a declaration has an expectation. When it is false, the
+// expected slot holds exactly this Value. The filler is not a ref, so it names no object.
+const NO_EXPECTATION_FILLER = booleanValue(false);
 
 function requiredText(value, label) {
   if (typeof value !== 'string' || value.length === 0) {
@@ -142,19 +166,6 @@ async function ensureConventionShapes(images, imageId) {
     indexed: SHAPE_INDEXED.VALUES,
   });
 
-  const testNoneShapeRef = objectRef(imageId, PROJECT_TEST_NONE_SHAPE_ID);
-  await ensureShape(images, imageId, {
-    id: PROJECT_TEST_NONE_SHAPE_ID,
-    slots: [],
-  });
-  await ensureObject(images, imageId, {
-    id: PROJECT_TEST_NONE_ID,
-    shape: testNoneShapeRef,
-    behavior: null,
-    slots: {},
-    metadata: {project: 'test-none'},
-  });
-
   const testCaseShapeRef = objectRef(imageId, PROJECT_TEST_CASE_SHAPE_ID);
   await ensureShape(images, imageId, {
     id: PROJECT_TEST_CASE_SHAPE_ID,
@@ -164,6 +175,7 @@ async function ensureConventionShapes(images, imageId) {
       {id: TEST_CASE_SLOT.target, name: 'target'},
       {id: TEST_CASE_SLOT.languageId, name: 'languageId'},
       {id: TEST_CASE_SLOT.selector, name: 'selector'},
+      {id: TEST_CASE_SLOT.hasExpected, name: 'hasExpected'},
       {id: TEST_CASE_SLOT.expected, name: 'expected'},
     ],
   });
@@ -710,15 +722,17 @@ async function createProjectTestCase({
   }
   const normalizedLang = optionalText(languageId, 'languageId', 'symmetric-smalltalk');
   const normalizedSelector = optionalText(selector, 'selector', '');
-  const expectedSlotValue =
-    expected === null || expected === undefined
-      ? objectRef(imageId, PROJECT_TEST_NONE_ID)
-      : canonicalizeValue(expected);
+  // `null`/`undefined` is the caller saying "no expectation". Any Value, including `false`
+  // or a ref to any object, is an expectation.
+  const hasExpected = expected !== null && expected !== undefined;
+  const expectedValue = hasExpected ? canonicalizeValue(expected) : NO_EXPECTATION_FILLER;
 
   const {testCaseShapeRef} = await ensureConventionShapes(images, imageId);
   const id = projectTestCaseObjectId(projectId, testId);
   const existing = await images.getObject(imageId, id);
 
+  // A re-declaration replaces the whole record, a legacy v1 record included. It reads nothing
+  // from the old record except its version, so no stored v1 value is reinterpreted (ADR 0103).
   await images.putObject(
     imageId,
     {
@@ -731,7 +745,8 @@ async function createProjectTestCase({
         [TEST_CASE_SLOT.target]: target,
         [TEST_CASE_SLOT.languageId]: textValue(normalizedLang),
         [TEST_CASE_SLOT.selector]: textValue(normalizedSelector),
-        [TEST_CASE_SLOT.expected]: expectedSlotValue,
+        [TEST_CASE_SLOT.hasExpected]: booleanValue(hasExpected),
+        [TEST_CASE_SLOT.expected]: expectedValue,
       },
       metadata: {project: 'test-case'},
     },
@@ -756,7 +771,7 @@ async function createProjectTestCase({
     target,
     languageId: normalizedLang,
     selector: normalizedSelector,
-    expected: expected === null || expected === undefined ? null : canonicalizeValue(expected),
+    expected: hasExpected ? expectedValue : null,
     memberKey: key,
     testCaseRef,
   });
@@ -811,6 +826,124 @@ async function invokeTestBlock({invocations, executor, blockRef}) {
   throw new TypeError('runProjectTests requires invocations.invokeBlock + executor.execute or executor.executeBlock');
 }
 
+// A record claims to be a v2 test case when it carries any v2 slot id. The claim is decided by
+// slot layout alone, never by Shape id or metadata, because a release remints the one and
+// drops the other (ADR 0074, ADR 0103).
+function claimsTestCaseV2(record) {
+  return record.kind === 'object'
+    && Object.keys(record.slots ?? {}).some((slotId) => TEST_CASE_SLOT_ID_SET.has(slotId));
+}
+
+// Reads a v2 declaration, or refuses it. A malformed or contradictory declaration is never
+// guessed at: the runner reports it failed and never runs its target.
+function readTestCaseV2Declaration(record, targetRef, defaultLanguageId) {
+  const malformed = (reason) => new TypeError(
+    `malformed Project test case v2 at ${targetRef.imageId}/${targetRef.objectId}: ${reason}`,
+  );
+  const slots = record.slots ?? {};
+  const missing = TEST_CASE_SLOT_IDS.filter((slotId) => !Object.hasOwn(slots, slotId));
+  const extra = Object.keys(slots).filter((slotId) => !TEST_CASE_SLOT_ID_SET.has(slotId));
+  if (missing.length > 0 || extra.length > 0) {
+    throw malformed(
+      `slot layout is not v2; missing: ${missing.join(', ') || '-'}; extra: ${extra.join(', ') || '-'}`,
+    );
+  }
+  if (Object.hasOwn(record, 'indexed')) {
+    throw malformed('a test case has no indexed part');
+  }
+  const slotValue = (key, kind) => {
+    const value = slots[TEST_CASE_SLOT[key]];
+    if (!isValue(value) || value.kind !== kind) {
+      throw malformed(`${key} must be a canonical ${kind} Value`);
+    }
+    return canonicalizeValue(value);
+  };
+  const testId = slotValue('testId', VALUE_KIND.TEXT).value;
+  if (testId.length === 0) throw malformed('testId must not be empty');
+  const name = slotValue('name', VALUE_KIND.TEXT).value;
+  const languageId = slotValue('languageId', VALUE_KIND.TEXT).value;
+  const selector = slotValue('selector', VALUE_KIND.TEXT).value;
+  const target = slotValue('target', VALUE_KIND.REF);
+  // A canonical Boolean, never truthiness: the Text 'true' or the Integer 1 is malformed.
+  const hasExpected = slotValue('hasExpected', VALUE_KIND.BOOLEAN);
+  const expected = slots[TEST_CASE_SLOT.expected];
+  if (!isValue(expected)) throw malformed('expected must be a canonical Value');
+  if (hasExpected.value === false && !valueEquals(expected, NO_EXPECTATION_FILLER)) {
+    throw malformed('hasExpected is false, so expected must hold the filler Boolean false');
+  }
+  return {
+    name: name.length > 0 ? name : testId,
+    target,
+    languageId: languageId.length > 0 ? languageId : defaultLanguageId,
+    selector,
+    expected: hasExpected.value === true ? canonicalizeValue(expected) : null,
+  };
+}
+
+// Reads a legacy v1 declaration with its original rules, unchanged. Only the exact fixed
+// marker id means "no expectation". Any other ref, a reminted marker included, is an
+// expectation: its original intent cannot be recovered from its structure (ADR 0103).
+function readTestCaseV1Declaration(record, targetRef, defaultLanguageId) {
+  const rawExpected = record.slots[TEST_CASE_V1_SLOT.expected];
+  const hasExpected =
+    rawExpected
+    && !(isObjectRef(rawExpected) && rawExpected.objectId === PROJECT_TEST_NONE_V1_ID);
+  return {
+    name: record.slots[TEST_CASE_V1_SLOT.name]?.value
+      || record.slots[TEST_CASE_V1_SLOT.testId]?.value
+      || targetRef.objectId,
+    target: record.slots[TEST_CASE_V1_SLOT.target],
+    languageId: record.slots[TEST_CASE_V1_SLOT.languageId]?.value || defaultLanguageId,
+    selector: record.slots[TEST_CASE_V1_SLOT.selector]?.value || '',
+    expected: hasExpected ? rawExpected : null,
+  };
+}
+
+// Runs one read declaration and decides its outcome. `expected === null` means the declaration
+// has no expectation; the declaration reader alone decides that.
+async function runTestDeclaration({images, invocations, executor, declaration, defaultSelector}) {
+  const {name, target, languageId, selector, expected} = declaration;
+  let actual;
+  if (selector.length > 0) {
+    actual = await sendTestMessage({
+      invocations,
+      executor,
+      languageId,
+      receiver: target,
+      selector,
+    });
+  } else {
+    const subExec = await executeSingleTestTarget({
+      images,
+      invocations,
+      executor,
+      targetRef: target,
+      defaultLanguageId: languageId,
+      defaultSelector,
+    });
+    actual = subExec.actual;
+  }
+
+  if (expected !== null) {
+    const passed = valueEquals(actual, expected);
+    return {
+      name,
+      passed,
+      actual,
+      expected,
+      error: passed ? null : `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+    };
+  }
+  const passed = !isFalsyTestOutcome(actual);
+  return {
+    name,
+    passed,
+    actual,
+    expected: null,
+    error: passed ? null : 'test returned falsy outcome',
+  };
+}
+
 async function executeSingleTestTarget({
   images,
   invocations = null,
@@ -824,59 +957,29 @@ async function executeSingleTestTarget({
     throw new TypeError(`test target record not found: ${targetRef.imageId}/${targetRef.objectId}`);
   }
 
-  // Case 1: Durable ProjectTestCase descriptor object
+  // Case 1a: a v2 Project test case, recognized by its slot layout.
+  if (claimsTestCaseV2(record)) {
+    return runTestDeclaration({
+      images,
+      invocations,
+      executor,
+      declaration: readTestCaseV2Declaration(record, targetRef, defaultLanguageId),
+      defaultSelector,
+    });
+  }
+
+  // Case 1b: a legacy v1 Project test case, recognized as it always was.
   if (
     record.kind === 'object'
-    && (record.shape?.objectId === PROJECT_TEST_CASE_SHAPE_ID || record.slots?.[TEST_CASE_SLOT.target] !== undefined)
+    && (record.shape?.objectId === PROJECT_TEST_CASE_V1_SHAPE_ID || record.slots?.[TEST_CASE_V1_SLOT.target] !== undefined)
   ) {
-    const innerTarget = record.slots[TEST_CASE_SLOT.target];
-    const lang = record.slots[TEST_CASE_SLOT.languageId]?.value || defaultLanguageId;
-    const selector = record.slots[TEST_CASE_SLOT.selector]?.value || '';
-    const rawExpected = record.slots[TEST_CASE_SLOT.expected];
-    const hasExpected =
-      rawExpected
-      && !(isObjectRef(rawExpected) && rawExpected.objectId === PROJECT_TEST_NONE_ID);
-    const name = record.slots[TEST_CASE_SLOT.name]?.value || record.slots[TEST_CASE_SLOT.testId]?.value || targetRef.objectId;
-
-    let actual;
-    if (selector.length > 0) {
-      actual = await sendTestMessage({
-        invocations,
-        executor,
-        languageId: lang,
-        receiver: innerTarget,
-        selector,
-      });
-    } else {
-      const subExec = await executeSingleTestTarget({
-        images,
-        invocations,
-        executor,
-        targetRef: innerTarget,
-        defaultLanguageId: lang,
-        defaultSelector,
-      });
-      actual = subExec.actual;
-    }
-
-    if (hasExpected) {
-      const passed = valueEquals(actual, rawExpected);
-      return {
-        name,
-        passed,
-        actual,
-        expected: rawExpected,
-        error: passed ? null : `expected ${JSON.stringify(rawExpected)}, got ${JSON.stringify(actual)}`,
-      };
-    }
-    const passed = !isFalsyTestOutcome(actual);
-    return {
-      name,
-      passed,
-      actual,
-      expected: null,
-      error: passed ? null : 'test returned falsy outcome',
-    };
+    return runTestDeclaration({
+      images,
+      invocations,
+      executor,
+      declaration: readTestCaseV1Declaration(record, targetRef, defaultLanguageId),
+      defaultSelector,
+    });
   }
 
   // Case 2: Direct executable Block record
