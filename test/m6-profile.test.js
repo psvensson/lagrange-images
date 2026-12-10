@@ -363,6 +363,7 @@ test('warm binding changes when any suite scenario or support input changes', as
   t.after(() => rm(root, {recursive: true, force: true}));
   const paths = ['fixtures/real-lagrange-backend-process.js', 'fixtures/real-lagrange-suite.js',
     'fixtures/real-lagrange-backend-scenarios.js', 'fixtures/real-lagrange-m6-scenario.js',
+    'fixtures/real-lagrange-core-peer.js',
     'fixtures/real-lagrange-m6-shared-server-process.js', 'src/runtime.js',
     'src/backend/lagrange-backend.js', 'src/backend/lagrange-schema.js',
     'src/image/graph-image-service.js', 'src/compilation/compilation-service.js',
@@ -383,6 +384,9 @@ test('warm binding changes when any suite scenario or support input changes', as
   const coldBefore = fingerprintSources(coldOptions);
   await writeFile(join(root, 'fixtures/real-lagrange-m6-scenario.js'), 'changed cold body');
   assert.notDeepEqual(fingerprintSources(coldOptions), coldBefore, 'cold entry binds its delegated Life module too');
+  const coldWithScenario = fingerprintSources(coldOptions);
+  await writeFile(join(root, 'fixtures/real-lagrange-core-peer.js'), 'changed composition');
+  assert.notDeepEqual(fingerprintSources(coldOptions), coldWithScenario, 'cold entry binds its Core composition helper too');
   await rm(join(root, 'fixtures/real-lagrange-m6-scenario.js'));
   assert.throws(() => fingerprintSources(coldOptions), /frozen original monolithic/);
 });

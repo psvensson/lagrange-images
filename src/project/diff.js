@@ -1,7 +1,8 @@
-import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
+import {OBJECT_READ_OPERATION} from '../authority/object-resource.js';
 import {diffImageFrontiers, reconstructImageRecordsAtFrontier} from '../graph/diff.js';
 import {isObjectRef} from '../value/index.js';
 import {normalizeProjectDescriptor, normalizeProjectReleaseManifest} from './model.js';
+import {requireObjectsInCanonicalOrder} from './object-demands.js';
 import {PROJECT_SHAPE_ID, projectObjectId, readProjectDescriptor} from './working-state.js';
 
 const PROJECT_DESCRIPTOR_DIFF_V1 = 'lagrange-project-descriptor-diff/v1';
@@ -179,18 +180,10 @@ async function authorizedDiffProjects({
     throw new TypeError('authorizedDiffProjects requires a require(demand) authority-check function');
   }
 
-  const fromResource = objectResource(fromImageId, projectObjectId(fromProjectId));
-  const toResource = objectResource(toImageId, projectObjectId(toProjectId));
-  const resources =
-    fromResource.imageId === toResource.imageId && fromResource.objectId === toResource.objectId
-      ? [fromResource]
-      : [fromResource, toResource].sort(
-          (a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId),
-        );
-
-  for (const resource of resources) {
-    require({operation: OBJECT_READ_OPERATION, resource});
-  }
+  requireObjectsInCanonicalOrder(require, OBJECT_READ_OPERATION, [
+    {imageId: fromImageId, objectId: projectObjectId(fromProjectId)},
+    {imageId: toImageId, objectId: projectObjectId(toProjectId)},
+  ]);
 
   const fromDescriptor = await readProjectDescriptor({
     images,
