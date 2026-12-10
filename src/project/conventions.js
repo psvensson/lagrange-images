@@ -1,6 +1,9 @@
+import {AuthorityContext, AuthorityError} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {ensureShape} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
+import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {
   VALUE_KIND,
   booleanValue,
@@ -30,6 +33,20 @@ const PROJECT_TEST_CASE_SHAPE_ID = 'lagrange-project/test-case/v2';
 const PROJECT_TEST_CASE_V1_SHAPE_ID = 'lagrange-project/test-case/v1';
 const PROJECT_TEST_NONE_V1_ID = 'lagrange-project/test-none/v1';
 const GLOBAL_BINDING_SHAPE_ID = 'smalltalk/global-binding-shape/v1';
+
+// ADR 0104: the authority to START a Project test entry through the authorized runner.
+//
+// It is not `object/read`, not Project membership and not a general "send" capability. Image-native
+// code never checks it: once an entry runs, its sends, slot writes and allocations need no grant
+// (ADR 0046 decision 10, ADR 0048 decision 10). So the grant is the effect boundary, and it names
+// exactly one entry: a receiver with the language and selector it is sent, or a Block to invoke.
+// The resource is a pure, injective function of that entry. Each part is base64url-encoded, which
+// excludes the `.` separator, and the first part names the entry kind.
+const PROJECT_TEST_EXECUTE_OPERATION = 'project-test/execute';
+const PROJECT_TEST_ENTRY_RESOURCE_V0 = 'project-test-entry-resource/v0';
+const ENTRY_RESOURCE_SEPARATOR = '.';
+const SEND_ENTRY_KEYS = Object.freeze(['kind', 'languageId', 'receiver', 'selector']);
+const BLOCK_ENTRY_KEYS = Object.freeze(['block', 'kind']);
 
 const PROJECT_MEMBER_ROLES = Object.freeze({
   CODE: 'code',
@@ -788,7 +805,10 @@ function isFalsyTestOutcome(actual) {
   return false;
 }
 
-async function sendTestMessage({invocations, executor, languageId, receiver, selector}) {
+// `execution` is the executor's execution context. The trusted runner passes none, which is the
+// executor's own default (no authority context). The authorized runner always passes
+// `{authority: executionAuthority}`, so what the test code runs under is stated, never inherited.
+async function sendTestMessage({invocations, executor, languageId, receiver, selector, execution = undefined}) {
   if (invocations && typeof invocations.sendMessage === 'function' && typeof executor.execute === 'function') {
     const activation = await invocations.sendMessage(
       {
@@ -799,7 +819,7 @@ async function sendTestMessage({invocations, executor, languageId, receiver, sel
       },
       {dispatchImage: receiver.imageId},
     );
-    return executor.execute(activation);
+    return executor.execute(activation, execution);
   }
   if (typeof executor.send === 'function') {
     return executor.send({
@@ -812,10 +832,10 @@ async function sendTestMessage({invocations, executor, languageId, receiver, sel
   throw new TypeError('runProjectTests requires invocations.sendMessage + executor.execute or executor.send');
 }
 
-async function invokeTestBlock({invocations, executor, blockRef}) {
+async function invokeTestBlock({invocations, executor, blockRef, execution = undefined}) {
   if (invocations && typeof invocations.invokeBlock === 'function' && typeof executor.execute === 'function') {
     const activation = await invocations.invokeBlock(blockRef, []);
-    return executor.execute(activation);
+    return executor.execute(activation, execution);
   }
   if (typeof executor.executeBlock === 'function') {
     return executor.executeBlock({
@@ -899,73 +919,67 @@ function readTestCaseV1Declaration(record, targetRef, defaultLanguageId) {
   };
 }
 
-// Runs one read declaration and decides its outcome. `expected === null` means the declaration
-// has no expectation; the declaration reader alone decides that.
-async function runTestDeclaration({images, invocations, executor, declaration, defaultSelector}) {
+// What a read test-case declaration (v2 or legacy v1) means, as one classification step. It reads
+// nothing and runs nothing. A declaration with a selector sends it to the target. A declaration
+// with an empty selector makes the runner follow its target. The expected Value is only compared
+// with the answer: an expected ref is never read or followed. `expected === null` means the
+// declaration has no expectation; the declaration reader alone decides that (ADR 0103).
+function classifyTestDeclaration(declaration, defaultSelector) {
   const {name, target, languageId, selector, expected} = declaration;
-  let actual;
-  if (selector.length > 0) {
-    actual = await sendTestMessage({
-      invocations,
-      executor,
-      languageId,
-      receiver: target,
-      selector,
-    });
-  } else {
-    const subExec = await executeSingleTestTarget({
-      images,
-      invocations,
-      executor,
-      targetRef: target,
-      defaultLanguageId: languageId,
-      defaultSelector,
-    });
-    actual = subExec.actual;
-  }
-
-  if (expected !== null) {
-    const passed = valueEquals(actual, expected);
+  const evaluate = (actual) => {
+    if (expected !== null) {
+      const passed = valueEquals(actual, expected);
+      return {
+        name,
+        passed,
+        actual,
+        expected,
+        error: passed ? null : `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+      };
+    }
+    const passed = !isFalsyTestOutcome(actual);
     return {
       name,
       passed,
       actual,
-      expected,
-      error: passed ? null : `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+      expected: null,
+      error: passed ? null : 'test returned falsy outcome',
     };
+  };
+  if (selector.length > 0) {
+    return {kind: 'send', receiver: target, languageId, selector, finish: evaluate};
   }
-  const passed = !isFalsyTestOutcome(actual);
   return {
-    name,
-    passed,
-    actual,
-    expected: null,
-    error: passed ? null : 'test returned falsy outcome',
+    kind: 'follow',
+    ref: target,
+    defaultLanguageId: languageId,
+    defaultSelector,
+    wrap: (inner) => evaluate(inner.actual),
   };
 }
 
-async function executeSingleTestTarget({
-  images,
-  invocations = null,
-  executor,
-  targetRef,
-  defaultLanguageId = 'symmetric-smalltalk',
-  defaultSelector = 'run',
-}) {
-  const record = await images.getRecord(targetRef.imageId, targetRef.objectId);
+// THE classification of a test target: given the record a test reaches, what does running it mean?
+// Both runners step through this one function, so the trusted and the authorized runner cannot
+// disagree about which entry a test member runs. It reads nothing and runs nothing. It answers one
+// step, or throws for a missing record or an unsupported kind:
+//
+//   {kind: 'send',   receiver, languageId, selector, finish(actual) -> outcome}
+//   {kind: 'block',  block, finish(actual) -> outcome}
+//   {kind: 'follow', ref, defaultLanguageId, defaultSelector, wrap(innerOutcome) -> outcome}
+//
+// A `follow` step means the runner must read another record (`ref`) before it knows what runs.
+function classifyTestRecord(record, targetRef, {defaultLanguageId, defaultSelector}) {
   if (!record) {
     throw new TypeError(`test target record not found: ${targetRef.imageId}/${targetRef.objectId}`);
   }
 
-  // Case 1a: a v2 Project test case, recognized by its slot layout.
+  // Case 1a: a v2 Project test case, recognized by its slot layout. A malformed v2 declaration
+  // throws here, so it is reported failed and its target is never run (ADR 0103).
   if (claimsTestCaseV2(record)) {
-    return runTestDeclaration({
-      images,
-      invocations,
-      executor,
-      declaration: readTestCaseV2Declaration(record, targetRef, defaultLanguageId),
+    return classifyTestDeclaration(
+      readTestCaseV2Declaration(record, targetRef, defaultLanguageId),
       defaultSelector,
-    });
+    );
   }
 
   // Case 1b: a legacy v1 Project test case, recognized as it always was.
@@ -973,29 +987,27 @@ async function executeSingleTestTarget({
     record.kind === 'object'
     && (record.shape?.objectId === PROJECT_TEST_CASE_V1_SHAPE_ID || record.slots?.[TEST_CASE_V1_SLOT.target] !== undefined)
   ) {
-    return runTestDeclaration({
-      images,
-      invocations,
-      executor,
-      declaration: readTestCaseV1Declaration(record, targetRef, defaultLanguageId),
+    return classifyTestDeclaration(
+      readTestCaseV1Declaration(record, targetRef, defaultLanguageId),
       defaultSelector,
-    });
+    );
   }
 
   // Case 2: Direct executable Block record
   if (record.kind === 'block') {
-    const actual = await invokeTestBlock({
-      invocations,
-      executor,
-      blockRef: targetRef,
-    });
-    const passed = !isFalsyTestOutcome(actual);
     return {
-      name: targetRef.objectId,
-      passed,
-      actual,
-      expected: null,
-      error: passed ? null : 'test block returned falsy outcome',
+      kind: 'block',
+      block: targetRef,
+      finish: (actual) => {
+        const passed = !isFalsyTestOutcome(actual);
+        return {
+          name: targetRef.objectId,
+          passed,
+          actual,
+          expected: null,
+          error: passed ? null : 'test block returned falsy outcome',
+        };
+      },
     };
   }
 
@@ -1006,43 +1018,116 @@ async function executeSingleTestTarget({
     && isObjectRef(boundRef)
     && (record.shape?.objectId === GLOBAL_BINDING_SHAPE_ID || isObjectRef(boundRef))
   ) {
-    const sub = await executeSingleTestTarget({
-      images,
-      invocations,
-      executor,
-      targetRef: boundRef,
+    const name =
+      record.slots?.['global-binding-name']?.value
+      || record.slots?.name?.value
+      || targetRef.objectId;
+    return {
+      kind: 'follow',
+      ref: boundRef,
       defaultLanguageId,
       defaultSelector,
-    });
-    return {
-      ...sub,
-      name:
-        record.slots?.['global-binding-name']?.value
-        || record.slots?.name?.value
-        || targetRef.objectId,
+      wrap: (inner) => ({...inner, name}),
     };
   }
 
   // Case 4: Ordinary Object receiver -> send defaultSelector (e.g. `run` or `value`)
   if (record.kind === 'object') {
-    const actual = await sendTestMessage({
-      invocations,
-      executor,
-      languageId: defaultLanguageId,
-      receiver: targetRef,
-      selector: defaultSelector,
-    });
-    const passed = !isFalsyTestOutcome(actual);
     return {
-      name: targetRef.objectId,
-      passed,
-      actual,
-      expected: null,
-      error: passed ? null : `test receiver #${defaultSelector} returned falsy outcome`,
+      kind: 'send',
+      receiver: targetRef,
+      languageId: defaultLanguageId,
+      selector: defaultSelector,
+      finish: (actual) => {
+        const passed = !isFalsyTestOutcome(actual);
+        return {
+          name: targetRef.objectId,
+          passed,
+          actual,
+          expected: null,
+          error: passed ? null : `test receiver #${defaultSelector} returned falsy outcome`,
+        };
+      },
     };
   }
 
   throw new TypeError(`unsupported test target kind ${JSON.stringify(record.kind)} at ${targetRef.objectId}`);
+}
+
+// The trusted runner's driver: read, classify, and run each test as soon as it is classified.
+async function executeSingleTestTarget({
+  images,
+  invocations = null,
+  executor,
+  targetRef,
+  defaultLanguageId = 'symmetric-smalltalk',
+  defaultSelector = 'run',
+}) {
+  const record = await images.getRecord(targetRef.imageId, targetRef.objectId);
+  const step = classifyTestRecord(record, targetRef, {defaultLanguageId, defaultSelector});
+  if (step.kind === 'follow') {
+    const inner = await executeSingleTestTarget({
+      images,
+      invocations,
+      executor,
+      targetRef: step.ref,
+      defaultLanguageId: step.defaultLanguageId,
+      defaultSelector: step.defaultSelector,
+    });
+    return step.wrap(inner);
+  }
+  const actual = step.kind === 'send'
+    ? await sendTestMessage({
+      invocations,
+      executor,
+      languageId: step.languageId,
+      receiver: step.receiver,
+      selector: step.selector,
+    })
+    : await invokeTestBlock({invocations, executor, blockRef: step.block});
+  return step.finish(actual);
+}
+
+function testResult(projEntry, key, outcome) {
+  return {
+    projectId: projEntry.projectId,
+    imageId: projEntry.imageId,
+    key,
+    name: outcome.name,
+    status: outcome.passed ? 'passed' : 'failed',
+    actual: outcome.actual,
+    expected: outcome.expected,
+    error: outcome.error,
+  };
+}
+
+function failedTestResult(projEntry, key, message) {
+  return {
+    projectId: projEntry.projectId,
+    imageId: projEntry.imageId,
+    key,
+    name: key,
+    status: 'failed',
+    actual: null,
+    expected: null,
+    error: message,
+  };
+}
+
+function projectTestReport({projectId, imageId, results}) {
+  const passedCount = results.filter((r) => r.status === 'passed').length;
+  const failedCount = results.length - passedCount;
+
+  return deepFreeze({
+    format: PROJECT_TEST_REPORT_V1,
+    projectId,
+    imageId,
+    passed: failedCount === 0,
+    totalCount: results.length,
+    passedCount,
+    failedCount,
+    results,
+  });
 }
 
 async function runProjectTests({
@@ -1109,44 +1194,14 @@ async function runProjectTests({
           defaultLanguageId: languageId,
           defaultSelector,
         });
-        results.push({
-          projectId: projEntry.projectId,
-          imageId: projEntry.imageId,
-          key: member.key,
-          name: outcome.name,
-          status: outcome.passed ? 'passed' : 'failed',
-          actual: outcome.actual,
-          expected: outcome.expected,
-          error: outcome.error,
-        });
+        results.push(testResult(projEntry, member.key, outcome));
       } catch (error) {
-        results.push({
-          projectId: projEntry.projectId,
-          imageId: projEntry.imageId,
-          key: member.key,
-          name: member.key,
-          status: 'failed',
-          actual: null,
-          expected: null,
-          error: error?.message ?? String(error),
-        });
+        results.push(failedTestResult(projEntry, member.key, error?.message ?? String(error)));
       }
     }
   }
 
-  const passedCount = results.filter((r) => r.status === 'passed').length;
-  const failedCount = results.length - passedCount;
-
-  return deepFreeze({
-    format: PROJECT_TEST_REPORT_V1,
-    projectId,
-    imageId,
-    passed: failedCount === 0,
-    totalCount: results.length,
-    passedCount,
-    failedCount,
-    results,
-  });
+  return projectTestReport({projectId, imageId, results});
 }
 
 // --- Authorized Seams ---
@@ -1196,14 +1251,112 @@ async function authorizedResolveNestedProjectGraph({
   });
 }
 
+function encodeEntryPart(value, label) {
+  return base64urlEncode(utf8Encode(requiredText(value, label)));
+}
+
+function assertExactEntryKeys(entry, keys) {
+  const actual = Object.keys(entry).sort();
+  if (actual.length !== keys.length || actual.some((key, index) => key !== keys[index])) {
+    throw new TypeError(`Project test entry must contain exactly ${keys.join(', ')}`);
+  }
+}
+
+// The canonical `project-test-entry-resource/v0` name of one test entry (ADR 0104). Pure: naming
+// an entry reads nothing and says nothing about whether the receiver, the method or the Block
+// exists.
+//
+//   {kind: 'send', receiver, languageId, selector}   send `selector` to `receiver` in `languageId`
+//   {kind: 'block', block}                            invoke `block` with no arguments
+function projectTestEntryResource(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new TypeError('Project test entry must be an object');
+  }
+  if (entry.kind === 'send') {
+    assertExactEntryKeys(entry, SEND_ENTRY_KEYS);
+    if (!isObjectRef(entry.receiver)) {
+      throw new TypeError('Project test entry receiver must be an unpinned ObjectRef');
+    }
+    return [
+      encodeEntryPart('send', 'Project test entry kind'),
+      encodeEntryPart(entry.receiver.imageId, 'Project test entry receiver imageId'),
+      encodeEntryPart(entry.receiver.objectId, 'Project test entry receiver objectId'),
+      encodeEntryPart(entry.languageId, 'Project test entry languageId'),
+      encodeEntryPart(entry.selector, 'Project test entry selector'),
+    ].join(ENTRY_RESOURCE_SEPARATOR);
+  }
+  if (entry.kind === 'block') {
+    assertExactEntryKeys(entry, BLOCK_ENTRY_KEYS);
+    if (!isObjectRef(entry.block)) {
+      throw new TypeError('Project test entry block must be an unpinned ObjectRef');
+    }
+    return [
+      encodeEntryPart('block', 'Project test entry kind'),
+      encodeEntryPart(entry.block.imageId, 'Project test entry block imageId'),
+      encodeEntryPart(entry.block.objectId, 'Project test entry block objectId'),
+    ].join(ENTRY_RESOURCE_SEPARATOR);
+  }
+  throw new TypeError('Project test entry kind must be send or block');
+}
+
+function compareRefs(a, b) {
+  return compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId);
+}
+
+function entryRef(entry) {
+  return entry.kind === 'send' ? entry.receiver : entry.block;
+}
+
+// Canonical order: the entry's (imageId, objectId), then kind, language and selector.
+function compareEntries(a, b) {
+  return compareRefs(entryRef(a), entryRef(b))
+    || compareText(a.kind, b.kind)
+    || compareText(a.languageId ?? '', b.languageId ?? '')
+    || compareText(a.selector ?? '', b.selector ?? '');
+}
+
+// The AUTHORIZED Project test runner (ADR 0104). It runs the same tests the trusted runner runs,
+// classified by the same `classifyTestRecord`, under three distinct permissions:
+//
+//   discover  object/read on each Project object, demanded immediately before that Project's
+//             descriptor is read. The root first, then each subproject in traversal order: a
+//             subproject is only named by its parent's (authorized) descriptor.
+//   inspect   object/read on every record the runner reads to decide what a test runs: each test
+//             member's target, then every target it follows (an empty-selector test case's inner
+//             target, a global binding's value). Demanded in rounds; within a round every demand is
+//             issued in canonical (imageId, objectId) order before any record of that round is read.
+//   execute   project-test/execute on the exact entry that runs: the receiver with the language and
+//             selector it is sent, or the Block that is invoked. Every planned entry is demanded,
+//             in canonical order, before ANY entry runs. One missing grant runs nothing.
+//
+// Nothing is inferred from Project membership, from object/read, or from a returned ref. A denial is
+// an AuthorityError for the whole run; it is never folded into a failed test result.
+//
+// Executed code runs under `executionAuthority`, passed explicitly to the executor. It is REQUIRED:
+// an authority context the host issued for the tests. A context with no grants is a legitimate,
+// explicit choice for image-native tests. Absent, null or not an issued context, the run is refused
+// with an AuthorityError before any demand, read or execution, as the authority owner refuses a
+// missing context. The runner never inherits the caller's context, never selects an ambient one
+// and never falls back to the trusted runner. That bounds host capabilities only. Image-native
+// effects (slot writes, sends to any reachable object, allocation) need no grant once the entry
+// runs, which is why the execute grant names one exact entry. This is admission control, not a
+// sandbox for arbitrary code.
+//
+// Admission is the whole run: every test is planned and every entry admitted before the first
+// entry runs, and after admission the runner reads nothing and decides nothing again. It runs
+// exactly the admitted entries. A change made after admission to a Project member, a test
+// declaration or a binding does not change which entry runs. A send entry names a logical method
+// position (receiver, language, selector), not code: a send is late-bound, so a method replaced
+// after admission runs as replaced.
 async function authorizedRunProjectTests({
   authority,
   authorityContext,
   require,
+  executionAuthority,
   runtime = null,
-  images = null,
-  invocations = null,
-  executor = null,
+  images: rawImages = null,
+  invocations: rawInvocations = null,
+  executor: rawExecutor = null,
   imageId,
   projectId,
   includeSubprojects = false,
@@ -1211,30 +1364,201 @@ async function authorizedRunProjectTests({
   languageId = 'symmetric-smalltalk',
   defaultSelector = 'run',
 } = {}) {
+  // 1. Caller input. Nothing here reads the image or demands anything.
+  const images = rawImages ?? runtime?.images;
+  const invocations = rawInvocations ?? runtime?.invocations ?? null;
+  const executor = rawExecutor ?? runtime?.executor;
+  if (!images || typeof images.getRecord !== 'function' || typeof images.getObject !== 'function') {
+    throw new TypeError('authorizedRunProjectTests requires an ImageService');
+  }
+  // The execution authority reaches test code only through `executor.execute(activation, options)`,
+  // so the legacy `executor.send` / `executor.executeBlock` shapes are refused here.
+  if (
+    !invocations
+    || typeof invocations.sendMessage !== 'function'
+    || typeof invocations.invokeBlock !== 'function'
+    || !executor
+    || typeof executor.execute !== 'function'
+  ) {
+    throw new TypeError(
+      'authorizedRunProjectTests requires invocations.sendMessage/invokeBlock and executor.execute',
+    );
+  }
   requiredText(imageId, 'imageId');
   requiredText(projectId, 'projectId');
-  const onReadProject = (targetImageId, targetProjectId) => {
-    invokeRequire(
-      require,
-      authority,
-      authorityContext,
-      OBJECT_READ_OPERATION,
-      objectResource(targetImageId, projectObjectId(targetProjectId)),
+  requiredText(languageId, 'languageId');
+  requiredText(defaultSelector, 'defaultSelector');
+  // Required, with no default (owner decision, ADR 0104). Refused like the authority owner refuses a
+  // missing context: an AuthorityError, before any demand or read.
+  if (!(executionAuthority instanceof AuthorityContext)) {
+    throw new AuthorityError(
+      'authorizedRunProjectTests requires an explicit executionAuthority: an issued authority context (it may hold no grants)',
     );
-  };
-  return runProjectTests({
-    runtime,
-    images,
-    invocations,
-    executor,
-    imageId,
-    projectId,
-    includeSubprojects,
-    filterKeys,
-    languageId,
-    defaultSelector,
-    onReadProject,
-  });
+  }
+  if (typeof require !== 'function' && !(authority && typeof authority.require === 'function')) {
+    throw new TypeError(
+      'authorizedRunProjectTests requires a require function or {authority, authorityContext}',
+    );
+  }
+  const demand = (operation, resource) => invokeRequire(require, authority, authorityContext, operation, resource);
+  const filterSet = Array.isArray(filterKeys) ? new Set(filterKeys) : null;
+
+  // 2. Discover.
+  let projectEntries;
+  if (includeSubprojects) {
+    const graph = await resolveNestedProjectGraph({
+      images,
+      imageId,
+      projectId,
+      includeRelated: false,
+      onReadProject: (targetImageId, targetProjectId) => demand(
+        OBJECT_READ_OPERATION,
+        objectResource(targetImageId, projectObjectId(targetProjectId)),
+      ),
+    });
+    projectEntries = graph.projects;
+  } else {
+    demand(OBJECT_READ_OPERATION, objectResource(imageId, projectObjectId(projectId)));
+    const descriptor = await readProjectDescriptor({images, imageId, projectId});
+    projectEntries = [{imageId, projectId, descriptor}];
+  }
+
+  const plans = [];
+  for (const projEntry of projectEntries) {
+    for (const member of projEntry.descriptor.members) {
+      if (member.role !== PROJECT_MEMBER_ROLES.TEST) continue;
+      if (filterSet !== null && !filterSet.has(member.key)) continue;
+      plans.push({
+        projEntry,
+        key: member.key,
+        ref: member.target,
+        languageId,
+        selector: defaultSelector,
+        visited: new TupleSet(2),
+        wraps: [],
+        entry: null,
+        finish: null,
+        error: null,
+      });
+    }
+  }
+
+  // 3. Inspect, in rounds, until every test has an entry or a failure. A failure here is the
+  // inspected record's own answer (missing, unsupported, a cycle) and is disclosed only after the
+  // caller's object/read on that record succeeded.
+  const records = new TupleMap(2);
+  let pending = plans;
+  while (pending.length > 0) {
+    const toRead = new TupleMap(2);
+    for (const plan of pending) {
+      if (!isObjectRef(plan.ref)) {
+        plan.error = 'test target must be an unpinned ObjectRef';
+        continue;
+      }
+      const parts = [plan.ref.imageId, plan.ref.objectId];
+      if (plan.visited.has(parts)) {
+        plan.error = `test target cycle at ${plan.ref.imageId}/${plan.ref.objectId}`;
+        continue;
+      }
+      plan.visited.add(parts);
+      if (!records.has(parts)) toRead.set(parts, plan.ref);
+    }
+    const round = [...toRead.values()].sort(compareRefs);
+    for (const ref of round) {
+      demand(OBJECT_READ_OPERATION, objectResource(ref.imageId, ref.objectId));
+    }
+    for (const ref of round) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        records.set([ref.imageId, ref.objectId], {record: await images.getRecord(ref.imageId, ref.objectId)});
+      } catch (error) {
+        records.set([ref.imageId, ref.objectId], {error: error?.message ?? String(error)});
+      }
+    }
+
+    const next = [];
+    for (const plan of pending) {
+      if (plan.error !== null) continue;
+      const read = records.get([plan.ref.imageId, plan.ref.objectId]);
+      if (read.error !== undefined) {
+        plan.error = read.error;
+        continue;
+      }
+      let step;
+      try {
+        step = classifyTestRecord(read.record, plan.ref, {
+          defaultLanguageId: plan.languageId,
+          defaultSelector: plan.selector,
+        });
+      } catch (error) {
+        plan.error = error?.message ?? String(error);
+        continue;
+      }
+      if (step.kind === 'follow') {
+        plan.wraps.push(step.wrap);
+        plan.ref = step.ref;
+        plan.languageId = step.defaultLanguageId;
+        plan.selector = step.defaultSelector;
+        next.push(plan);
+      } else {
+        plan.entry = step.kind === 'send'
+          ? {kind: 'send', receiver: step.receiver, languageId: step.languageId, selector: step.selector}
+          : {kind: 'block', block: step.block};
+        plan.finish = step.finish;
+      }
+    }
+    pending = next;
+  }
+
+  // 4. Authorize execution: every planned entry, canonical order, before anything runs.
+  const executeDemands = new Map();
+  for (const plan of plans) {
+    if (plan.error !== null) continue;
+    let resource;
+    try {
+      resource = projectTestEntryResource(plan.entry);
+    } catch (error) {
+      plan.error = error?.message ?? String(error);
+      continue;
+    }
+    if (!executeDemands.has(resource)) executeDemands.set(resource, plan.entry);
+  }
+  const orderedExecuteDemands = [...executeDemands.entries()].sort(([, a], [, b]) => compareEntries(a, b));
+  for (const [resource] of orderedExecuteDemands) {
+    demand(PROJECT_TEST_EXECUTE_OPERATION, resource);
+  }
+
+  // 5. Execute exactly the authorized entries, each under the explicit execution authority.
+  const execution = {authority: executionAuthority};
+  const results = [];
+  for (const plan of plans) {
+    if (plan.error !== null) {
+      results.push(failedTestResult(plan.projEntry, plan.key, plan.error));
+      continue;
+    }
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const actual = plan.entry.kind === 'send'
+        ? await sendTestMessage({
+          invocations,
+          executor,
+          languageId: plan.entry.languageId,
+          receiver: plan.entry.receiver,
+          selector: plan.entry.selector,
+          execution,
+        })
+        : await invokeTestBlock({invocations, executor, blockRef: plan.entry.block, execution});
+      let outcome = plan.finish(actual);
+      for (let index = plan.wraps.length - 1; index >= 0; index -= 1) {
+        outcome = plan.wraps[index](outcome);
+      }
+      results.push(testResult(plan.projEntry, plan.key, outcome));
+    } catch (error) {
+      results.push(failedTestResult(plan.projEntry, plan.key, error?.message ?? String(error)));
+    }
+  }
+
+  return projectTestReport({projectId, imageId, results});
 }
 
 export {
@@ -1242,6 +1566,8 @@ export {
   PROJECT_MEMBER_ROLES,
   PROJECT_NOTE_SHAPE_ID,
   PROJECT_TEST_CASE_SHAPE_ID,
+  PROJECT_TEST_ENTRY_RESOURCE_V0,
+  PROJECT_TEST_EXECUTE_OPERATION,
   PROJECT_TEST_REPORT_V1,
   PROJECT_WORK_ITEM_SHAPE_ID,
   WORK_ITEM_STATUSES,
@@ -1257,6 +1583,7 @@ export {
   listProjectWorkItems,
   projectNoteObjectId,
   projectTestCaseObjectId,
+  projectTestEntryResource,
   projectWorkItemObjectId,
   readProjectNote,
   readProjectWorkItem,

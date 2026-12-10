@@ -38,6 +38,7 @@ import {
   declareLifeBlinkerTest,
   editMethodAtPosition,
   installGuardedRelease,
+  lifeBlinkerTestGrants,
 } from './support/native-life-release.js';
 
 // The test class (LifeBlinkerTest) and its source live in test/support/native-life-release.js,
@@ -60,7 +61,7 @@ test('installed native Life runs its own native Project test, and a broken nextS
     // The test class, authored from source in the installed Image, WASM lane, typed declarations.
     // The test object gets the installed LifeModel class through an ordinary send, and a working
     // Project of the installation declares it under the existing conventions (shared helper).
-    const {testClass, testCase} = await declareLifeBlinkerTest({runtime, imageId: TARGET, projectId, release, installation});
+    const {testClass, testObject, testCase} = await declareLifeBlinkerTest({runtime, imageId: TARGET, projectId, release, installation});
     // The managed install publishes no application global: source cannot name LifeModel here.
     const authoring = {images, compilation, imageId: TARGET, classRef: testClass, lane: 'wasm'};
     const unchanged = await images.frontier(TARGET);
@@ -75,7 +76,11 @@ test('installed native Life runs its own native Project test, and a broken nextS
     const expected = textValue(FROZEN_STATES.join(' '));
     assert.deepEqual(testCase.expected, expected);
     const projectResource = (imageId) => objectResource(imageId, projectObjectId(projectId));
+    // ADR 0104: the test runs image-native code only, so its execution authority is an explicit,
+    // issued context with no grants. It is required, and it is never the runner's own context.
+    const lifeTestExecution = runtime.authority.issue({principal: 'life-test-execution', grants: []});
     const runAs = (context, imageId, demands = []) => authorizedRunProjectTests({runtime, imageId, projectId,
+      executionAuthority: lifeTestExecution,
       require: (demand) => {
         demands.push(demand);
         runtime.authority.require(context, demand);
@@ -98,7 +103,8 @@ test('installed native Life runs its own native Project test, and a broken nextS
     });
     const beforeDenied = await images.frontier(TARGET);
     await assert.rejects(authorizedRunProjectTests({runtime, images: watched, imageId: TARGET, projectId,
-      authority: runtime.authority, authorityContext: stranger}), (error) => error instanceof AuthorityError);
+      authority: runtime.authority, authorityContext: stranger, executionAuthority: lifeTestExecution}),
+    (error) => error instanceof AuthorityError && error.resource === projectResource(TARGET));
     assert.deepEqual(touched, [], 'the denied run read and wrote nothing');
     assert.equal(await images.frontier(TARGET), beforeDenied);
 
@@ -109,13 +115,26 @@ test('installed native Life runs its own native Project test, and a broken nextS
     assert.equal(await liveState(), FROZEN_STATES[1], 'the released live state');
     const recordsBefore = new Map((await images.listRecords(TARGET)).map((record) => [record.id, record]));
 
-    // The authorized run. The runner holds exactly the one grant the seam demands.
-    const runner = runtime.authority.issue({principal: 'life-test-runner', grants: [
+    // ADR 0104: the Project grant discovers the test but neither inspects nor runs it. The run
+    // passes the Project demand and is refused at the test-case demand, before the test case is
+    // read, and nothing is written.
+    const discoverOnly = runtime.authority.issue({principal: 'life-test-discoverer', grants: [
       {operation: OBJECT_READ_OPERATION, resource: projectResource(TARGET)},
     ]});
+    const refusedDemands = [];
+    const beforeRefused = await images.frontier(TARGET);
+    await assert.rejects(runAs(discoverOnly, TARGET, refusedDemands), (error) => error instanceof AuthorityError);
+    assert.deepEqual(refusedDemands, lifeBlinkerTestGrants(TARGET, {projectId, testObject, testCase}).slice(0, 2));
+    assert.equal(await images.frontier(TARGET), beforeRefused);
+
+    // The authorized run. The runner holds exactly the grants the seam demands, and the seam
+    // demands exactly those, in order: discover the Project, inspect the test case, execute its
+    // one entry. The test code itself runs with no host capabilities.
+    const runnerGrants = lifeBlinkerTestGrants(TARGET, {projectId, testObject, testCase});
+    const runner = runtime.authority.issue({principal: 'life-test-runner', grants: runnerGrants});
     const demands = [];
     const report = await runAs(runner, TARGET, demands);
-    assert.deepEqual(demands, [{operation: OBJECT_READ_OPERATION, resource: projectResource(TARGET)}]);
+    assert.deepEqual(demands, runnerGrants);
     const passing = {projectId, imageId: TARGET, key: testCase.memberKey, name: 'LifeBlinkerTest>>run',
       status: 'passed', actual: expected, expected, error: null};
     assert.deepEqual(report, {...summary(TARGET, true), results: [passing]});
@@ -135,10 +154,12 @@ test('installed native Life runs its own native Project test, and a broken nextS
     assert.equal(edit.observed.descriptor.source, authored.expectedSource);
     assert.deepEqual(edit.outcome, {replaced: true});
     assert.equal((await edit.read()).descriptor.source, broken);
-    const forkRunner = runtime.authority.issue({principal: 'life-fork-runner', grants: [
-      {operation: OBJECT_READ_OPERATION, resource: projectResource(CANDIDATE)},
-    ]});
-    const failed = await runAs(forkRunner, CANDIDATE);
+    // The fork runner holds the same three grants for the forked copies, and no grant in TARGET.
+    const forkGrants = lifeBlinkerTestGrants(CANDIDATE, {projectId, testObject, testCase});
+    const forkRunner = runtime.authority.issue({principal: 'life-fork-runner', grants: forkGrants});
+    const forkDemands = [];
+    const failed = await runAs(forkRunner, CANDIDATE, forkDemands);
+    assert.deepEqual(forkDemands, forkGrants);
     const stuck = textValue([FROZEN_STATES[0], FROZEN_STATES[0], FROZEN_STATES[0]].join(' '));
     const [failure] = failed.results;
     assert.deepEqual({...failed, results: undefined}, {...summary(CANDIDATE, false), results: undefined});

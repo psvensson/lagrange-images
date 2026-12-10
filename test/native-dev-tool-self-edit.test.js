@@ -29,11 +29,14 @@
 // capture, the new test method DevToolTests>>testSummaryWithError (a NEW selector, through the
 // class-builder owner) with its Project test case, and Life's test class and test cases.
 //
-// Trust. The Project test runner authorizes the Project object alone and executes test targets with
-// no authority context (bug lagrange-images-rmty). Until that contract is resolved, test execution
-// here stays inside an explicitly trusted host and isolated candidates. The tool never holds
-// authority over its own installation: every principal below is granted only what it uses, and the
-// demands the seams made are asserted to equal the grants.
+// Trust. To run a Project's tests a principal holds exactly what ADR 0104 demands: the Project, each
+// test case, and execution of each exact entry (a selector sent to a receiver). So each principal
+// is issued after the tests it runs exist. Test code runs under an explicit execution authority
+// with no grants, never under the principal's authority. That is admission control, not a sandbox:
+// an admitted test's image-native effects are not bounded, so test execution here stays inside an
+// explicitly trusted host and isolated candidates. The tool never holds authority over its own
+// installation: every principal below is granted only what it uses, and the demands the seams made
+// are asserted to equal the grants.
 //
 // Evidence label: host-mediated observation over local backends (mock for the development runtime,
 // SQLite for the recovered one). Not self-hosting, not a managed service, not distributed. A first
@@ -46,7 +49,6 @@ import {join} from 'node:path';
 import './ensure-node-crypto.test-helper.js';
 import {
   AuthorityError,
-  OBJECT_READ_OPERATION,
   authorizedReadSmalltalkMethodForUpdate,
   authorizedReplaceSmalltalkMethod,
   authorizedRunProjectTests,
@@ -59,8 +61,6 @@ import {
   forkImageFromFrontier,
   integerValue,
   objectRef,
-  objectResource,
-  projectObjectId,
   readManagedProjectInstallation,
   readProjectDescriptor,
   textValue,
@@ -74,6 +74,8 @@ import {
   declareLifeBlinkerTest,
   declareLifePopulationTest,
   editMethodAtPosition,
+  lifeBlinkerTestGrants,
+  lifePopulationTestGrants,
   methodPositionGrants,
   populationAnsweringSource,
   replaceOnce,
@@ -85,6 +87,7 @@ import {
   DEV_TOOL_TEST_KEYS,
   authorDevToolRelease,
   devToolClassesIn,
+  devToolTestGrants,
   devToolTestKey,
   projectTestOutcomes,
 } from './support/native-dev-tool.js';
@@ -146,7 +149,6 @@ const nilPlusIn = (imageId) => `Symmetric Smalltalk message not understood: + se
 
 const isAuthorityError = (error) => error instanceof AuthorityError;
 const grantKey = ({operation, resource}) => JSON.stringify([operation, resource]);
-const projectGrant = (imageId, projectId) => ({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, projectObjectId(projectId))});
 const membersOf = (installation) => Object.fromEntries(installation.members.map(({key, target}) => [key, target]));
 const resultFor = (report, key) => report.results.find((result) => result.key === key);
 const allPassed = (keys) => Object.fromEntries(keys.map((key) => [key, 'passed']));
@@ -196,17 +198,25 @@ test('the development tool improves itself from real use on Life, and the recove
       release: life.release, material: life.material, applicationGlobals: LIFE_GLOBALS});
     const toolInstallation = await installGuardedNativeRelease({images, imageId: DEV, standard,
       release: r1.release, material: r1.material, applicationGlobals: DEV_TOOL_GLOBALS});
-    await declareLifeBlinkerTest({runtime: development, imageId: DEV, projectId: lifeProjectId,
+    const devLifeTest = await declareLifeBlinkerTest({runtime: development, imageId: DEV, projectId: lifeProjectId,
       release: life.release, installation: lifeInstallation});
     await createWorkingProject({images, imageId: DEV, projectId: toolProjectId, name: 'Native development tool',
       release: r1.release, installation: toolInstallation});
     const lifeAt = membersOf(lifeInstallation);
     const tool = devToolClassesIn(toolInstallation);
+    // Running Life's test in DEV or in an Image fork of it (a fork keeps object ids). Each test
+    // grant list starts with its Project grant.
+    const lifeTestIn = (imageId) => lifeBlinkerTestGrants(imageId, {projectId: lifeProjectId, ...devLifeTest});
     const developer = principal(development, 'developer', [
-      projectGrant(DEV, lifeProjectId), projectGrant(DEV, toolProjectId), projectGrant(LIFE_CANDIDATE, lifeProjectId),
+      ...lifeTestIn(DEV),
+      ...await devToolTestGrants({images, imageId: DEV, projectId: toolProjectId, tests: DEV_TOOL_TEST_CASES}),
+      ...lifeTestIn(LIFE_CANDIDATE),
       ...methodPositionGrants(DEV, tool.DevTestSummary, 'summary').reader,
     ]);
-    const r1Client = createDevToolClient({runtime: development, toolImageId: DEV, tool, require: developer.require});
+    // Test code runs image-native code only: an explicit execution authority with no grants.
+    const testExecution = development.authority.issue({principal: 'dev-tool-test-execution', grants: []});
+    const r1Client = createDevToolClient({runtime: development, toolImageId: DEV, tool, require: developer.require,
+      testExecutionAuthority: testExecution});
     assert.deepEqual((await r1Client.inspectProject({imageId: DEV, projectId: lifeProjectId})).overview,
       textValue('Project Installed native Life: 40 members; code 38, data 1, test 1'));
     assert.deepEqual((await r1Client.runTests({imageId: DEV, projectId: lifeProjectId})).text, textValue('1 of 1 passed'));
@@ -224,7 +234,7 @@ test('the development tool improves itself from real use on Life, and the recove
       classRef: objectRef(LIFE_CANDIDATE, lifeAt['app/class/LifeModel'].objectId), selector: 'nextState', source,
       principals: {reader: `life-candidate-reader-${attempt}`, writer: `life-candidate-editor-${attempt}`}});
     const runLifeCandidate = () => authorizedRunProjectTests({runtime: development, imageId: LIFE_CANDIDATE,
-      projectId: lifeProjectId, require: developer.require});
+      projectId: lifeProjectId, require: developer.require, executionAuthority: testExecution});
     assertExactEdit(await editLife('[ ^ self ]', 1), 'wrong-answer edit');
     const wrongAnswer = await r1Client.runTests({imageId: LIFE_CANDIDATE, projectId: lifeProjectId});
     assert.deepEqual(wrongAnswer.text, textValue('0 of 1 passed; failed: LifeBlinkerTest>>run'));
@@ -259,14 +269,6 @@ test('the development tool improves itself from real use on Life, and the recove
     await forkImageFromFrontier({images, sourceImageId: DEV, targetImageId: TOOL_CANDIDATE});
     const originalRecords = await recordsOf(images, DEV);
     const candidateTool = devToolClassesIn(toolInstallation, TOOL_CANDIDATE);
-    const candidateUser = principal(development, 'tool-candidate-user', [
-      projectGrant(TOOL_CANDIDATE, toolProjectId), projectGrant(TOOL_CANDIDATE, lifeProjectId), projectGrant(LIFE_CANDIDATE, lifeProjectId),
-      ...methodPositionGrants(TOOL_CANDIDATE, candidateTool.DevTestSummary, 'summary').reader,
-    ]);
-    const candidateClient = (handOverErrors) => createDevToolClient({runtime: development, toolImageId: TOOL_CANDIDATE,
-      tool: candidateTool, require: candidateUser.require, handOverErrors});
-    const runCandidateTools = () => authorizedRunProjectTests({runtime: development, imageId: TOOL_CANDIDATE,
-      projectId: toolProjectId, require: candidateUser.require});
 
     // The NEW test first, by trusted host authoring: a new selector on the installed DevToolTests
     // through the class-builder owner, and a new Project test case with an explicit expected Value.
@@ -276,6 +278,18 @@ test('the development tool improves itself from real use on Life, and the recove
     await createProjectTestCase({images, imageId: TOOL_CANDIDATE, projectId: toolProjectId, testId: SUMMARY_ERROR_TEST.testId,
       name: SUMMARY_ERROR_TEST.testId, target: await senderFor(development, TOOL_CANDIDATE)(candidateTool.DevToolTests, 'new'),
       selector: SUMMARY_ERROR_TEST.selector, expected: SUMMARY_ERROR_TEST.expected, memberKey: summaryErrorKey});
+    // The candidate's user, issued now that every test it runs exists: the seven tool tests here,
+    // and Life's test here and in the Life candidate.
+    const candidateUser = principal(development, 'tool-candidate-user', [
+      ...await devToolTestGrants({images, imageId: TOOL_CANDIDATE, projectId: toolProjectId,
+        tests: [...DEV_TOOL_TEST_CASES, SUMMARY_ERROR_TEST]}),
+      ...lifeTestIn(TOOL_CANDIDATE), ...lifeTestIn(LIFE_CANDIDATE),
+      ...methodPositionGrants(TOOL_CANDIDATE, candidateTool.DevTestSummary, 'summary').reader,
+    ]);
+    const candidateClient = (handOverErrors) => createDevToolClient({runtime: development, toolImageId: TOOL_CANDIDATE,
+      tool: candidateTool, require: candidateUser.require, handOverErrors, testExecutionAuthority: testExecution});
+    const runCandidateTools = () => authorizedRunProjectTests({runtime: development, imageId: TOOL_CANDIDATE,
+      projectId: toolProjectId, require: candidateUser.require, executionAuthority: testExecution});
     // Falsifier: against R1's methods the new test raises, because R1 cannot hold an error outcome.
     assert.deepEqual((await candidateClient(false).runTests({imageId: TOOL_CANDIDATE, projectId: toolProjectId})).text,
       textValue('6 of 7 passed; failed: tool/test/summary-error'));
@@ -416,7 +430,7 @@ test('the development tool improves itself from real use on Life, and the recove
     runtime = null;
     runtime = await composeFreshRuntime(filename);
     ({images, compilation} = runtime);
-    const allowRecompilation = forbidRecompilation(compilation);
+    let allowRecompilation = forbidRecompilation(compilation);
     const recover = async (imageId, {release}) => {
       const recovered = await readManagedProjectInstallation({images, targetImageId: imageId, projectId: release.projectId});
       assert.deepEqual(recovered, installs.get(release.releaseId));
@@ -435,20 +449,38 @@ test('the development tool improves itself from real use on Life, and the recove
     const recoveredTool = devToolClassesIn(recoveredR2);
     const lifeModel = membersOf(recoveredLife)['app/class/LifeModel'];
     const nextLifeModel = objectRef(NEXT_CANDIDATE, lifeModel.objectId);
+    // Life's test in the recovered Image, by trusted host authoring (step 10 uses it). It is
+    // declared before the principals are issued, because each is granted the exact entries it runs
+    // (ADR 0104). It compiles LifeBlinkerTest, so the ban on recompilation is lifted for this step
+    // alone; the recovered tools below still run under the ban.
+    allowRecompilation();
+    const lifeTest = await declareLifeBlinkerTest({runtime, imageId: RECOVERED, projectId: lifeProjectId,
+      release: life.release, installation: recoveredLife});
+    allowRecompilation = forbidRecompilation(compilation);
+    const lifeTestIn = (imageId) => lifeBlinkerTestGrants(imageId, {projectId: lifeProjectId, ...lifeTest});
+    const populationTestIn = (imageId) => lifePopulationTestGrants(imageId, {projectId: lifeProjectId, testObject: lifeTest.testObject});
     const maintainer = principal(runtime, 'recovered-developer', [
-      projectGrant(RECOVERED, toolProjectId), projectGrant(RECOVERED, lifeProjectId), projectGrant(NEXT_CANDIDATE, lifeProjectId),
+      ...await devToolTestGrants({images, imageId: RECOVERED, projectId: toolProjectId, tests: [...DEV_TOOL_TEST_CASES, SUMMARY_ERROR_TEST]}),
+      ...lifeTestIn(RECOVERED), ...lifeTestIn(NEXT_CANDIDATE), ...populationTestIn(NEXT_CANDIDATE),
       ...methodPositionGrants(RECOVERED, recoveredTool.DevTestSummary, 'summary').reader,
       ...methodPositionGrants(RECOVERED, lifeModel, 'nextState').reader,
       ...methodPositionGrants(NEXT_CANDIDATE, nextLifeModel, 'nextState').reader,
     ]);
-    const keeper = principal(runtime, 'known-good-keeper', [projectGrant(KNOWN_GOOD, toolProjectId), projectGrant(NEXT_CANDIDATE, lifeProjectId)]);
+    const keeper = principal(runtime, 'known-good-keeper', [
+      ...await devToolTestGrants({images, imageId: KNOWN_GOOD, projectId: toolProjectId, tests: DEV_TOOL_TEST_CASES}),
+      ...lifeTestIn(NEXT_CANDIDATE), ...populationTestIn(NEXT_CANDIDATE),
+    ]);
+    const recoveredTestExecution = runtime.authority.issue({principal: 'recovered-test-execution', grants: []});
     // ONE external client for both releases. The host selected each release, so it chooses the
     // hand-over that release understands.
-    const r2Client = createDevToolClient({runtime, toolImageId: RECOVERED, tool: recoveredTool, require: maintainer.require, handOverErrors: true});
-    const r1Client = createDevToolClient({runtime, toolImageId: KNOWN_GOOD, tool: devToolClassesIn(knownGoodR1), require: keeper.require});
+    const r2Client = createDevToolClient({runtime, toolImageId: RECOVERED, tool: recoveredTool, require: maintainer.require, handOverErrors: true,
+      testExecutionAuthority: recoveredTestExecution});
+    const r1Client = createDevToolClient({runtime, toolImageId: KNOWN_GOOD, tool: devToolClassesIn(knownGoodR1), require: keeper.require,
+      testExecutionAuthority: recoveredTestExecution});
     assert.deepEqual((await r2Client.runTests({imageId: RECOVERED, projectId: toolProjectId})).text, textValue('7 of 7 passed'));
     assert.deepEqual((await r1Client.runTests({imageId: KNOWN_GOOD, projectId: toolProjectId})).text, textValue('6 of 6 passed'));
-    const recoveredReport = await authorizedRunProjectTests({runtime, imageId: RECOVERED, projectId: toolProjectId, require: maintainer.require});
+    const recoveredReport = await authorizedRunProjectTests({runtime, imageId: RECOVERED, projectId: toolProjectId, require: maintainer.require,
+      executionAuthority: recoveredTestExecution});
     assert.deepEqual(projectTestOutcomes(recoveredReport), allPassed(r2TestKeys));
     assert.deepEqual(resultFor(recoveredReport, summaryErrorKey).expected, SUMMARY_ERROR_TEST.expected);
     const {view: recoveredSelf} = await r2Client.browseClass({imageId: RECOVERED, classRef: recoveredTool.DevTestSummary});
@@ -456,9 +488,8 @@ test('the development tool improves itself from real use on Life, and the recove
       selector: 'summary'})).display, textValue(`DevTestSummary>>summary\n${R2_SOURCES.summary}`));
     allowRecompilation();
 
-    // (10) The next development change, on Life, carried by the recovered R2.
-    const lifeTest = await declareLifeBlinkerTest({runtime, imageId: RECOVERED, projectId: lifeProjectId,
-      release: life.release, installation: recoveredLife});
+    // (10) The next development change, on Life, carried by the recovered R2 (Life's test was
+    // declared above).
     assert.deepEqual((await r2Client.inspectProject({imageId: RECOVERED, projectId: lifeProjectId})).overview,
       textValue('Project Installed native Life: 40 members; code 38, data 1, test 1'));
     const {view: lifeView} = await r2Client.browseClass({imageId: RECOVERED, classRef: lifeModel});
