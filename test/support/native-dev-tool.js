@@ -195,8 +195,8 @@ const DEV_TOOL_CLASSES = Object.freeze({
 
 const DEV_TOOL_GLOBALS = Object.freeze(Object.keys(DEV_TOOL_CLASSES));
 
-// Expected answers are Values, never the runner's "no expectation" sentinel: that sentinel is
-// a ref to a fixed object id, and a release remints every application record id.
+// Every tool test declares an explicit expected Value. (A declaration without one is stored with
+// an explicit flag since ADR 0103 and also survives a release.)
 const DEV_TOOL_TEST_CASES = Object.freeze([
   {testId: 'project-overview', selector: 'testProjectOverview',
     expected: textValue('Project demo: 3 members; code 2, data 1')},

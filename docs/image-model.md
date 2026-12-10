@@ -110,7 +110,7 @@ Native code has no reflection or authority surface. A headless host client (`tes
 Known limits:
 
 - The authorized Project test runner admits a whole run before any test executes (ADR 0104). A principal needs the Project, each test case the runner inspects, and execution of each exact entry. Test code runs under an explicit execution authority, never under the principal's. This is admission control, not a sandbox: an admitted test's image-native effects are not bounded, so test execution stays inside an explicitly trusted host and isolated candidates.
-- A test case declared without an expected Value fails after a release install (bug `lagrange-images-dcsi`). Declare an explicit one.
+- A test case declared without an expected Value is stored with an explicit expectation flag (ADR 0103) and survives a release install. A legacy v1 test case that was installed before that still fails until it is declared again and released again.
 - The runner's report has no outcome kind. A target that raised is a failed result with no actual answer, named by its member key instead of its test name. The host client tells an error from a wrong answer only by that structural fact (`status` failed and `actual` null), never by the wording of the error text, which it only displays. The same fact also holds when no target ran, for example for a refused test declaration. A declared outcome kind is the report owner's open decision (bead `lagrange-images-uafi`).
 - A managed install publishes no application globals. New source in an installed Image reaches an installed class by an ordinary send or an explicit capture.
 - An installation is not a working Project. The host builds one from the installed members and the roles the release gives them.
