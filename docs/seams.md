@@ -354,12 +354,16 @@ then resolves the selector or reads any graph record. A denied caller therefore 
 existing, missing or dangling method position, or which revision is current — all are
 `AuthorityError`.
 
-`source` and `provenance` are `null` today, and that is a truthful answer rather than a placeholder:
-the class builder installs a method's semantic program without retaining the text it was compiled
-from, and `importCuisNativePackage` returns transient associations and writes no durable side table,
-so Images owns neither a native method source nor a Cuis provenance association to report. Cuis
-provenance is optional metadata on a native result; a Cuis-imported class browses through this same
-seam with the same result shape, and its origin selects no second lane.
+`source` and `provenance` are optional, and `null` is a truthful answer rather than a placeholder
+(ADR 0096). `source` is the native source text the class builder retained with a method revision;
+its `methodSource` reader follows that revision's explicit derivation edges.
+`provenance` is normalized metadata retained on the Class/Metaclass record or on the method's
+revision Block. Retention is opt-in, so a class or revision installed without it answers `null`, and
+a replacement revision never reports an earlier revision's source or provenance.
+`importCuisNativePackage` returns transient associations and writes no durable side table; it
+retains source and provenance through the class builder only when asked. Cuis provenance is optional
+metadata on a native result; a Cuis-imported class browses through this same seam with the same
+result shape, and its origin selects no second lane.
 
 ## Authorized in-image Common Lisp browsing
 
