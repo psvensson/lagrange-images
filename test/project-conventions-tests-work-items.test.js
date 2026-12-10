@@ -1210,13 +1210,15 @@ test('Authorized Project graph and test runner enforce no-existence-oracle autho
         authorizedRunProjectTests({
           authority: runtime.authority,
           authorityContext: emptyCtx,
+          // ADR 0104: required. Supplied, so the refusal below is the Project demand's.
+          executionAuthority: emptyCtx,
           images: spyImages,
           invocations: runtime.invocations,
           executor: runtime.executor,
           imageId,
           projectId: 'non-existent-project',
         }),
-      (err) => err instanceof AuthorityError,
+      (err) => err instanceof AuthorityError && err.operation === OBJECT_READ_OPERATION,
     );
     assert.equal(readCalls, 0, 'must not probe image store before authority check');
 

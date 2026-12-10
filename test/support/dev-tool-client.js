@@ -42,8 +42,11 @@ const PASSED = new Map([['passed', true], ['failed', false]]);
 
 // `runtime` is the composed runtime; `toolImageId` holds the installed tool; `tool` names its
 // installed classes {DevProjectView, DevClassView, DevTestSummary}; `require` is the authority
-// check of ONE principal; `handOverErrors` is the host's hand-over choice (above).
-function createDevToolClient({runtime, toolImageId, tool, require, handOverErrors = false}) {
+// check of ONE principal; `handOverErrors` is the host's hand-over choice (above);
+// `testExecutionAuthority` is the issued authority context the host chose for the test code that
+// runTests executes (ADR 0104). The client passes it through and decides nothing about it: if it is
+// absent, the runner refuses the run.
+function createDevToolClient({runtime, toolImageId, tool, require, handOverErrors = false, testExecutionAuthority}) {
   if (typeof require !== 'function') throw new TypeError('the development tool client requires require(demand)');
   if (typeof handOverErrors !== 'boolean') throw new TypeError('handOverErrors must be a boolean');
   const {images} = runtime;
@@ -94,9 +97,12 @@ function createDevToolClient({runtime, toolImageId, tool, require, handOverError
   }
 
   // authorizedRunProjectTests -> a new DevTestSummary, fed one record per result. Every outcome is
-  // checked before the tool hears anything.
+  // checked before the tool hears anything. The principal must hold the discover, inspect and
+  // execute grants of ADR 0104; the test code runs under `testExecutionAuthority`, never under the
+  // principal's own authority.
   async function runTests({imageId, projectId}) {
-    const report = await authorizedRunProjectTests({runtime, imageId, projectId, require});
+    const report = await authorizedRunProjectTests({runtime, imageId, projectId, require,
+      executionAuthority: testExecutionAuthority});
     const records = report.results.map((result) => [textValue(result.name), outcomeOf(result)]);
     const summary = await send(tool.DevTestSummary, 'new');
     for (const record of records) await send(summary, 'record:passed:', record);

@@ -95,6 +95,7 @@ test('portable-runtime exposes identical collaborative owner functions as runtim
     'createProjectTestCase',
     'runProjectTests',
     'authorizedRunProjectTests',
+    'projectTestEntryResource',
     'resolveNestedProjectGraph',
     'upgradeManagedProjectRelease',
     'authorizedUpgradeManagedProjectRelease',
@@ -114,6 +115,10 @@ test('portable-runtime exposes identical collaborative owner functions as runtim
       `${fnName} must be the exact same owner function on both roots`,
     );
   }
+  // ADR 0104: a portable host names Project test execution grants with the owner's vocabulary.
+  assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, 'project-test/execute');
+  assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, nodeRuntime.PROJECT_TEST_EXECUTE_OPERATION);
+  assert.equal(portable.PROJECT_TEST_ENTRY_RESOURCE_V0, nodeRuntime.PROJECT_TEST_ENTRY_RESOURCE_V0);
 });
 
 test('END-TO-END: portable runtime supports Project notes, work items, in-image tests, branching, three-way merging, release upgrades, shape migration, GC, and package archives', async () => {
@@ -200,9 +205,50 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
         },
       ],
     });
+    // ADR 0104: the tests run image-native code only, so their execution authority is an explicit,
+    // issued context with no grants. It is required; it is never the caller's own context.
+    const testExecution = authority.issue({principal: 'collab-app-tests', grants: []});
+    // A Project read grant discovers the test but neither inspects nor executes it.
+    await assert.rejects(
+      () => authorizedRunProjectTests({
+        authority,
+        authorityContext: readGrant,
+        executionAuthority: testExecution,
+        runtime,
+        imageId,
+        projectId: 'collab-app',
+      }),
+      (error) => error?.name === 'AuthorityError' && error.operation === OBJECT_READ_OPERATION,
+    );
+    const testBlockRef = objectRef(imageId, testBlock.block.id);
+    const testerGrant = authority.issue({
+      principal: 'tester',
+      grants: [
+        // discover
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, portable.projectObjectId('collab-app')),
+        },
+        // inspect: the test-case record, then the Block its empty selector makes the runner read
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, portable.projectTestCaseObjectId('collab-app', 'math-check')),
+        },
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, testBlockRef.objectId),
+        },
+        // execute: exactly that Block
+        {
+          operation: portable.PROJECT_TEST_EXECUTE_OPERATION,
+          resource: portable.projectTestEntryResource({kind: 'block', block: testBlockRef}),
+        },
+      ],
+    });
     const testReport = await authorizedRunProjectTests({
       authority,
-      authorityContext: readGrant,
+      authorityContext: testerGrant,
+      executionAuthority: testExecution,
       runtime,
       imageId,
       projectId: 'collab-app',
@@ -236,6 +282,7 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
       target: objectRef(imageId, testBlock.block.id),
       expected: integerValue(41),
     });
+    // It holds every grant the run needs (ADR 0104), so the outcome, not authority, decides it.
     const negativeGrant = authority.issue({
       principal: 'tester',
       grants: [
@@ -243,11 +290,24 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
           operation: OBJECT_READ_OPERATION,
           resource: objectResource(imageId, portable.projectObjectId('collab-app-negative')),
         },
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, portable.projectTestCaseObjectId('collab-app-negative', 'math-mismatch')),
+        },
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, testBlockRef.objectId),
+        },
+        {
+          operation: portable.PROJECT_TEST_EXECUTE_OPERATION,
+          resource: portable.projectTestEntryResource({kind: 'block', block: testBlockRef}),
+        },
       ],
     });
     const negativeReport = await authorizedRunProjectTests({
       authority,
       authorityContext: negativeGrant,
+      executionAuthority: testExecution,
       runtime,
       imageId,
       projectId: 'collab-app-negative',

@@ -189,3 +189,18 @@ native code has no reflection or authority surface. Releases exist only inside a
 test run; nothing persists them between runs. No managed service (section 3 is
 not implemented), no distributed evidence, and no upgrade, activation or migration
 of a running tool. It is not self-hosting. The status stays `accepted`.
+
+## Amendment, 2026-12-10 (bead `lagrange-images-rmty`, ADR 0104)
+
+The evidence section above says the Project test runner authorized only the Project
+object and ran targets with no authority context. That was true when it was written.
+ADR 0104 repairs it. The authorized runner now admits a whole run before any test
+executes: it demands read on each Project, read on each record it inspects, and
+`project-test/execute` on each exact entry, and it runs test code under an explicit
+execution authority that the caller must supply. The witnesses named above now hold
+those exact grants.
+
+This is admission control, not a sandbox. An admitted test's image-native effects are
+not bounded by any grant. Development tests therefore still run inside a trusted host
+and isolated candidates, without external capabilities they do not need. The status
+stays `accepted`.
