@@ -5,7 +5,7 @@ The top-level README is the quick overview. These docs describe the current mode
 ## Start here
 
 1. [Architecture](architecture.md) — the image/project/language/execution layers and boundaries
-2. [Image model](image-model.md) — durable graph records, identity and image-level Project convention
+2. [Image model](image-model.md) — durable graph records, identity, image-level Project convention and the native development tool Project
 3. [Object-environment boundary](object-environment-boundary.md) — what the higher-level human environment owns
 4. [Language platform](language-platform.md) — how Smalltalk, Rust, Java, Lisp and foreign code fit
 5. [Progressive native import](native-import.md) — how existing applications converge onto native Lagrange classes, methods, objects and storage
