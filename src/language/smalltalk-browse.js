@@ -64,13 +64,16 @@ import {smalltalkMethodPositionToken} from './smalltalk-method-position-token.js
 // discloses nothing), then requires, then reads. A denied caller cannot tell an existing class from
 // a missing one, or an existing method from a missing one: both are AuthorityError.
 //
-// PROVENANCE IS OPTIONAL METADATA, and today it is absent. Images owns no durable association from a
-// native class or method back to a Cuis package, source or protocol/category: `importCuisNativePackage`
-// returns transient associations and writes no side table, and the class builder installs a method's
-// semantic program without retaining the text it was compiled from. So `provenance` and a method's
-// `source` are reported as `null` rather than reconstructed from the importer or guessed from a
-// deterministic id. That is the truthful answer, and it is exactly why a Cuis-imported class browses
-// through this one seam like any other: there is no second lane for it to take.
+// SOURCE AND PROVENANCE ARE OPTIONAL, and the class builder owns both answers (ADR 0096). `source` is
+// the native source text the class builder retained with a method revision: `methodSource` follows
+// that revision's explicit derivation edges and answers `null` when they lead to no retained text.
+// `provenance` is normalized metadata retained on the Class/Metaclass record (`classProvenance`) or
+// on the method's revision Block (`methodProvenance`). Retention is opt-in, so a class or method
+// revision installed without it answers `null`, and a replacement revision never reports an earlier
+// revision's source or provenance. Nothing is reconstructed from the importer or guessed from a
+// deterministic id: `importCuisNativePackage` returns transient associations and writes no side
+// table. That is exactly why a Cuis-imported class browses through this one seam like any other:
+// there is no second lane for it to take.
 //
 // BROWSING ONLY. No edit, rename, recompile or removal semantics live here: a write lane needs its
 // own consumer, its own owner decision and its own ADR.
@@ -265,7 +268,7 @@ async function authorizedMethodPosition({images, imageId, classRef, selector, re
     );
   }
 
-  const source = await methodSource({images, imageId, blockRef: binding.method, block});
+  const source = await methodSource({images, imageId, blockRef: binding.method, block, selector});
   const provenance = await methodProvenance({images, imageId, blockRef: binding.method, block});
 
   return Object.freeze({
@@ -308,8 +311,9 @@ async function authorizedDescribeSmalltalkMethod({images, imageId, classRef, sel
 //
 // It demands exactly what ADR 0087's corrected method read demands and nothing more. Reading in
 // order to write is still only reading, so this grants no write authority and asserts none; the replacement
-// operation authorizes its own write when it is called. `descriptor.source` stays `null` — this
-// seam is not a source editor and E3 is replacement from explicitly supplied source.
+// operation authorizes its own write when it is called. `descriptor.source` is the same retained text
+// or `null` that the describe read answers. This seam is not a source editor, and E3 is replacement
+// from explicitly supplied source.
 async function authorizedReadSmalltalkMethodForUpdate({images, imageId, classRef, selector, require} = {}) {
   const {descriptor, binding} = await authorizedMethodPosition({
     images, imageId, classRef, selector, require, operation: 'authorizedReadSmalltalkMethodForUpdate',

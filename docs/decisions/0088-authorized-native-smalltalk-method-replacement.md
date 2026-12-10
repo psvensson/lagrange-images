@@ -1,7 +1,7 @@
 # ADR 0088: Authorized native Smalltalk method replacement
 
 Status: implemented
-Proven by: test/smalltalk-authorized-method-replacement.test.js, test/smalltalk-method-position-authority.test.js, test/portable-runtime-environment-api.test.js, test/smalltalk-expected-current-binding.test.js, test/smalltalk-replacement-lane.test.js, test/cuis-json-native-import-real.test.js
+Proven by: test/smalltalk-authorized-method-replacement.test.js, test/smalltalk-method-position-authority.test.js, test/portable-runtime-environment-api.test.js, test/smalltalk-expected-current-binding.test.js, test/smalltalk-replacement-lane.test.js, test/cuis-json-native-import-real.test.js, test/native-life-serialized-state.test.js
 
 ## Problem
 
@@ -424,3 +424,30 @@ protocol/category, a durable Cuis provenance association, a public compiler or a
 reconciliation API. Real Cuis-origin E3 acceptance over the pinned upstream import path has landed as
 slice D of bead `lagrange-images-qax` and is described in the Proof section; the handback on GitHub
 #218 is a separate step and no decision here depends on it.
+
+## Amendment — replacement of a typed method declaration (ADR 0096)
+
+Nothing in this seam changes: the grant, its order before every graph read, the token
+scope, the admission of the caller's exact observation and the frozen `{replaced: true}`
+receipt are as decided above, and the module still names no lane, reads no Block or
+CodeArtifact and requests no retention.
+
+What changes is at the class builder, and is decided in the ADR 0096 amendment "typed
+native method declaration". Two statements above are narrowed by it:
+
+- Decision 6 as amended (bead `lagrange-images-it3`) reads the observed revision's lane
+  from the Block metadata the class builder published. That remains the rule for a
+  legacy revision. A revision authored with `retainMethodDefinition: true` states its
+  selector and lane in its retained declaration, and the class builder admits it from
+  that declaration and the existing executable/semantic artifact owners, so it stays
+  replaceable after a portable installation has dropped the metadata.
+- "Source is not persisted" remains true of this seam and of every legacy revision.
+  When the OBSERVED revision is a typed declaration, the class builder publishes the
+  replacement as a typed declaration carrying the supplied source, so a fresh authorized
+  read after such a replacement reports the new source instead of `null`.
+
+An identical replacement of a typed revision is still a write-free success, including
+over reminted identities; the comparison is defined in the ADR 0096 amendment. Proven
+for this seam by `test/native-life-serialized-state.test.js` (authorization, stale
+token, replay and retained source through the public operations on installed native
+Life) and for the owner by `test/smalltalk-replacement-lane.test.js`.
