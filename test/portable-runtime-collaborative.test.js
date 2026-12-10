@@ -191,9 +191,9 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
       imageId,
       projectId: 'collab-app',
       testId: 'math-check',
-      title: '20 + 22 == 42',
+      name: '20 + 22 == 42',
       target: objectRef(imageId, testBlock.block.id),
-      expectedValue: integerValue(42),
+      expected: integerValue(42),
     });
 
     const readGrant = authority.issue({
@@ -250,6 +250,57 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
     });
     assert.equal(testReport.passedCount, 1);
     assert.equal(testReport.failedCount, 0);
+    // The explicit expectation, not the not-false/nil fallback, decided this pass: the report
+    // carries the stored name and expected Value (bead lagrange-images-x9ml).
+    const mathResult = testReport.results.find((r) => r.key === 'test/math-check');
+    assert.equal(mathResult.status, 'passed');
+    assert.equal(mathResult.name, '20 + 22 == 42');
+    assert.deepEqual(mathResult.expected, integerValue(42));
+    assert.deepEqual(mathResult.actual, integerValue(42));
+    assert.equal(mathResult.error, null);
+
+    // Negative control, in its own Project so `collab-app` stays as the rest of this test uses it:
+    // the same Block (42, which the fallback rule would pass) against an explicit expectation it
+    // does not meet must be reported failed.
+    await createProject({
+      images,
+      imageId,
+      projectId: 'collab-app-negative',
+      name: 'Collaborative App negative control',
+    });
+    await createProjectTestCase({
+      images,
+      imageId,
+      projectId: 'collab-app-negative',
+      testId: 'math-mismatch',
+      name: '20 + 22 == 41',
+      target: objectRef(imageId, testBlock.block.id),
+      expected: integerValue(41),
+    });
+    const negativeGrant = authority.issue({
+      principal: 'tester',
+      grants: [
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(imageId, portable.projectObjectId('collab-app-negative')),
+        },
+      ],
+    });
+    const negativeReport = await authorizedRunProjectTests({
+      authority,
+      authorityContext: negativeGrant,
+      runtime,
+      imageId,
+      projectId: 'collab-app-negative',
+    });
+    assert.equal(negativeReport.passedCount, 0);
+    assert.equal(negativeReport.failedCount, 1);
+    const mismatchResult = negativeReport.results.find((r) => r.key === 'test/math-mismatch');
+    assert.equal(mismatchResult.status, 'failed');
+    assert.equal(mismatchResult.name, '20 + 22 == 41');
+    assert.deepEqual(mismatchResult.expected, integerValue(41));
+    assert.deepEqual(mismatchResult.actual, integerValue(42));
+    assert.match(mismatchResult.error, /^expected /);
 
     // 2. Named branches and three-way merge.
     const baseBranch = await createBranch({
