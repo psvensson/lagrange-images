@@ -11,15 +11,23 @@
 // builds every summary and display Text. Nothing here computes an answer in JavaScript.
 import assert from 'node:assert/strict';
 import {
+  addProjectMember,
+  captureCurrentGraphProjectRelease,
+  createDeploymentProfile,
+  createProject,
   createProjectTestCase,
+  createRuntime,
   booleanValue,
   defineMethodsFromSource,
   ensureClassFromDeclaration,
-  findSmalltalkGlobalNamespace,
+  installSymmetricSmalltalkStandardImage,
   publishSmalltalkClassGlobals,
+  readProjectDescriptor,
+  runProjectTests,
   textValue,
 } from '../../src/runtime.js';
 import {senderFor} from './life-m5-witness.js';
+import {nativeInfrastructureRoots} from './native-guarded-install.js';
 
 // A Project and its members, one observation at a time.
 const DEV_PROJECT_VIEW = Object.freeze({
@@ -228,29 +236,59 @@ async function declareDevToolTests({runtime, imageId, projectId, testsClass}) {
   return receiver;
 }
 
-// Infrastructure roots of a native release: the kernel, the slot primitives and every global
-// except the application's own. Selected by role, never by object contents or ids.
-async function nativeInfrastructureRoots({images, imageId, standard, applicationGlobals}) {
-  const namespace = await findSmalltalkGlobalNamespace({images, imageId});
-  assert.ok(namespace, `${imageId} has a global namespace`);
-  const application = new Set(applicationGlobals);
-  const roots = new Map([
-    ['infra/kernel', standard.kernel.ref],
-    ...Object.entries(standard.protocols.instanceVariables).map(([name, ref]) => [`infra/primitive/${name}`, ref]),
-  ]);
-  for (const [name, ref] of namespace.entries) {
-    if (!application.has(name)) roots.set(`infra/global/${name}`, ref);
+const DEV_TOOL_AUTHOR = 'dev-tool-authoring';
+const DEV_TOOL_PROJECT = 'native-dev-tool';
+const DEV_TOOL_TEST_KEYS = Object.freeze(DEV_TOOL_TEST_CASES.map(({testId}) => devToolTestKey(testId)).sort());
+
+// A Project test report as {member key: status}.
+function projectTestOutcomes(report) {
+  return Object.fromEntries(report.results.map(({key, status}) => [key, status]));
+}
+
+// The authoring Image: author the tool, run its own tests there, then capture the Project as a
+// closed release. Answers the release and its material as one JSON wire string.
+async function authorDevToolRelease() {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images, compilation} = runtime;
+    await images.createImage({id: DEV_TOOL_AUTHOR});
+    const standard = await installSymmetricSmalltalkStandardImage({images, compilation, imageId: DEV_TOOL_AUTHOR, lane: 'wasm'});
+    const classes = await authorDevTool({runtime, imageId: DEV_TOOL_AUTHOR});
+    await createProject({images, imageId: DEV_TOOL_AUTHOR, projectId: DEV_TOOL_PROJECT, name: 'Native development tool'});
+    for (const [name, target] of classes) {
+      await addProjectMember({images, imageId: DEV_TOOL_AUTHOR, projectId: DEV_TOOL_PROJECT, key: devToolClassKey(name), role: 'code', target});
+    }
+    await declareDevToolTests({runtime, imageId: DEV_TOOL_AUTHOR, projectId: DEV_TOOL_PROJECT, testsClass: classes.get('DevToolTests')});
+    const report = await runProjectTests({runtime, imageId: DEV_TOOL_AUTHOR, projectId: DEV_TOOL_PROJECT});
+    assert.deepEqual(projectTestOutcomes(report), Object.fromEntries(DEV_TOOL_TEST_KEYS.map((key) => [key, 'passed'])));
+
+    const infrastructure = await nativeInfrastructureRoots({images, imageId: DEV_TOOL_AUTHOR, standard, applicationGlobals: DEV_TOOL_GLOBALS});
+    for (const [key, target] of infrastructure) {
+      await addProjectMember({images, imageId: DEV_TOOL_AUTHOR, projectId: DEV_TOOL_PROJECT, key, role: 'code', target});
+    }
+    const descriptor = await readProjectDescriptor({images, imageId: DEV_TOOL_AUTHOR, projectId: DEV_TOOL_PROJECT});
+    const {release, material} = await captureCurrentGraphProjectRelease({
+      images, projectImageId: DEV_TOOL_AUTHOR, projectId: DEV_TOOL_PROJECT,
+      profile: createDeploymentProfile({project: descriptor, profileId: 'native', members: descriptor.members.map(({key}) => key)}),
+    });
+    assert.deepEqual(material.bundle.externals, {});
+    // The test cases and their receiver travel as ordinary release members.
+    assert.deepEqual(release.members.filter(({role}) => role === 'test').map(({key}) => key).sort(), DEV_TOOL_TEST_KEYS);
+    return JSON.stringify({release, material});
+  } finally {
+    await runtime.close();
   }
-  return roots;
 }
 
 export {
   DEV_TOOL_CLASSES,
   DEV_TOOL_GLOBALS,
   DEV_TOOL_TEST_CASES,
+  DEV_TOOL_TEST_KEYS,
   authorDevTool,
+  authorDevToolRelease,
   declareDevToolTests,
   devToolClassKey,
   devToolTestKey,
-  nativeInfrastructureRoots,
+  projectTestOutcomes,
 };
