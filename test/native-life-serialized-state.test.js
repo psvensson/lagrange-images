@@ -13,14 +13,11 @@ import {
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
   SMALLTALK_METHOD_READ_OPERATION,
-  SYMMETRIC_SMALLTALK_SOURCE_V0,
-  addProjectMember,
   authorizedReadSmalltalkMethodForUpdate,
   authorizedReplaceSmalltalkMethod,
   captureCurrentGraphProjectRelease,
   createDeploymentProfile,
   createLocalReleaseLibrary,
-  createProject,
   createProjectDescriptor,
   createProjectReleaseManifest,
   createProjectReleaseMaterial,
@@ -28,7 +25,6 @@ import {
   ensureInstallationShapes,
   exportGraphBundleWithSourceMap,
   extractSubBundleFromBundle,
-  findSmalltalkGlobalNamespace,
   forkImageFromFrontier,
   installManagedProjectReleaseAtFrontier,
   installSymmetricSmalltalkStandardImage,
@@ -38,116 +34,32 @@ import {
   objectRef,
   objectResource,
   prepareGraphBundleImport,
-  reconcileMethodsFromSource,
   smalltalkMethodPositionResource,
   readManagedProjectInstallationState,
   readBehavior,
-  readProjectDescriptor,
   validateProjectReleaseMaterialForRelease,
 } from '../src/runtime.js';
 import {
   FROZEN_STATES,
   assertProviderAbsence,
-  buildBlinkerModel,
   composeFreshRuntime,
-  installRecoveredLife,
   nativeGlobalsFor,
   readBlinkerState,
   senderFor,
 } from './support/life-m5-witness.js';
+import {
+  CANDIDATE,
+  TARGET,
+  authorRelease,
+  createWorkingProject,
+  editMethodAtPosition,
+  guardedApproval,
+  infrastructureRoots,
+  installGuardedRelease,
+  methodPositionGrants,
+} from './support/native-life-release.js';
 
-const SOURCE = 'life-native-authoring';
-const TARGET = 'life-native-consumer';
-const PROJECT = 'life-native-release-probe';
-const CANDIDATE = 'life-native-candidate';
 const SUCCESSOR_TARGET = 'life-native-successor-consumer';
-
-// Diagnostic role selection: only the already-installed standard globals,
-// canonical kernel, and compiler slot primitives. Application globals are
-// intentionally excluded. No matching by arbitrary object contents or IDs.
-async function infrastructureRoots(images, imageId, standard) {
-  const namespace = await findSmalltalkGlobalNamespace({images, imageId});
-  assert.ok(namespace);
-  const roots = new Map([
-    ['infra/kernel', standard.kernel.ref],
-    ...Object.entries(standard.protocols.instanceVariables)
-      .map(([name, ref]) => [`infra/primitive/${name}`, ref]),
-  ]);
-  for (const [name, ref] of namespace.entries) {
-    if (name !== 'LifeArray' && name !== 'LifeModel') roots.set(`infra/global/${name}`, ref);
-  }
-  return roots;
-}
-
-async function authorRelease(fixture, {editableNextState = false} = {}) {
-  const runtime = await createRuntime({backend: {mode: 'mock'}});
-  try {
-    const {images} = runtime;
-    const native = await installRecoveredLife({runtime, imageId: SOURCE, fixture, retainSource: true});
-    assertProviderAbsence(runtime, 'native authoring');
-    // Explicitly author a successor definition, not an installer repair or a
-    // change to the original frozen release. The exact existing source is
-    // recompiled only in the authoring image; its original oracle still runs.
-    if (editableNextState) {
-      const classRef = native.lifeModelClass;
-      const selector = 'nextState';
-      const original = await methodBlockRef({images, imageId: SOURCE, classRef, selector});
-      const source = await methodSource({images, imageId: SOURCE, blockRef: original});
-      await reconcileMethodsFromSource({
-        images, compilation: runtime.compilation, imageId: SOURCE, classRef, lane: 'wasm',
-        methods: [{selector, source, retainMethodDefinition: true}],
-      });
-    }
-    const send = senderFor(runtime, SOURCE);
-    const globals = await nativeGlobalsFor(images, SOURCE);
-    const {model, stateString} = await buildBlinkerModel(send, native.lifeModelClass, globals);
-    assert.equal(await stateString(), FROZEN_STATES[0]);
-    await send(model, 'nextState');
-    assert.equal(await stateString(), FROZEN_STATES[1], 'capture the non-initial live model');
-    const infrastructure = await infrastructureRoots(images, SOURCE, native.standard);
-    const roots = new Map([...infrastructure]);
-    for (const {identity, classRef} of native.imported.classes) {
-      roots.set(`app/class/${identity.split('/').at(-1)}`, classRef);
-    }
-    roots.set('app/state/blinker', model);
-    await createProject({images, imageId: SOURCE, projectId: PROJECT, name: 'Native Life release'});
-    for (const [key, target] of roots) {
-      await addProjectMember({images, imageId: SOURCE, projectId: PROJECT, key,
-        role: key === 'app/state/blinker' ? 'data' : 'code', target});
-    }
-    const descriptor = await readProjectDescriptor({images, imageId: SOURCE, projectId: PROJECT});
-    const {release, material} = await captureCurrentGraphProjectRelease({
-      images, projectImageId: SOURCE, projectId: PROJECT,
-      profile: createDeploymentProfile({project: descriptor, profileId: 'native', members: [...roots.keys()]}),
-    });
-    assert.deepEqual(material.bundle.externals, {});
-    for (const key of ['app/class/LifeArray', 'app/class/LifeModel', 'app/state/blinker']) {
-      assert.ok(Object.hasOwn(material.bundle.roots, key), key);
-    }
-    const oldMethodRef = await methodBlockRef({
-      images, imageId: SOURCE, classRef: native.lifeModelClass, selector: 'nextState',
-    });
-    const oldMethod = await images.getBlock(SOURCE, oldMethodRef.objectId);
-    const executable = await images.getCodeArtifact(SOURCE, oldMethod.code.objectId);
-    const semantic = await images.getCodeArtifact(SOURCE, executable.derivedFrom[0].objectId);
-    const source = await images.getCodeArtifact(SOURCE, semantic.derivedFrom[0].objectId);
-    let expectedSource = source.content.value;
-    if (editableNextState) {
-      assert.equal(source.representation, 'symmetric-smalltalk/method-source/v1');
-      const declaration = JSON.parse(source.content.value);
-      assert.equal(declaration.selector, 'nextState');
-      assert.equal(declaration.lane, 'wasm');
-      expectedSource = declaration.source;
-    } else {
-      assert.equal(source.representation, SYMMETRIC_SMALLTALK_SOURCE_V0);
-    }
-    assert.ok(expectedSource.length > 0);
-    // The expected source text is a test oracle, not installation input.
-    return {wire: JSON.stringify({release, material}), expectedSource};
-  } finally {
-    await runtime.close();
-  }
-}
 
 test('diagnostic: resume serialized native Life from release material alone', {timeout: 180_000}, async () => {
   const fixture = JSON.parse(await readFile(new URL('./fixtures/life-m5-release.json', import.meta.url), 'utf8'));
@@ -525,32 +437,14 @@ test('diagnostic: an edited Life candidate becomes a successor release that inst
   const {projectId} = original.release;
   const selector = 'nextState';
   const editedSource = populationAnsweringSource(authored.expectedSource);
-  const positionGrants = (imageId, classRef) => ({
-    reader: [
-      {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, classRef.objectId)},
-      {operation: SMALLTALK_METHOD_READ_OPERATION, resource: smalltalkMethodPositionResource(imageId, classRef, selector)},
-    ],
-    writer: [{operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, classRef.objectId)}],
-  });
-  const approvalFor = async ({images, imageId, standard, release}) => {
-    const roots = await infrastructureRoots(images, imageId, standard);
-    return {projectId, releaseId: release.releaseId, targetImageId: imageId,
-      expectedFrontier: await images.frontier(imageId),
-      requiredRootKeys: [...roots.keys()], infrastructureRoots: Object.fromEntries(roots)};
-  };
 
   let successorWire;
   const development = await createRuntime({backend: {mode: 'mock'}});
   try {
     const {images, compilation} = development;
     assertProviderAbsence(development, 'development runtime');
-    await images.createImage({id: TARGET});
-    const standard = await installSymmetricSmalltalkStandardImage({images, compilation, imageId: TARGET, lane: 'wasm'});
-    await ensureInstallationShapes({images, targetImageId: TARGET});
-    const installed = await installManagedProjectReleaseAtFrontier({
-      images, targetImageId: TARGET, release: original.release, material: original.material,
-      approval: await approvalFor({images, imageId: TARGET, standard, release: original.release}),
-    });
+    const installed = await installGuardedRelease({images, compilation, imageId: TARGET,
+      release: original.release, material: original.material});
     const installedRoots = Object.fromEntries(installed.members.map(({key, target}) => [key, target]));
     const originalClass = installedRoots['app/class/LifeModel'];
     const originalModel = installedRoots['app/state/blinker'];
@@ -570,18 +464,11 @@ test('diagnostic: an edited Life candidate becomes a successor release that inst
     const inCandidate = (ref) => objectRef(CANDIDATE, ref.objectId);
     const classRef = inCandidate(originalClass);
     const model = inCandidate(originalModel);
-    const grants = positionGrants(CANDIDATE, classRef);
-    const reader = development.authority.issue({principal: 'life-developer-reader', grants: grants.reader});
-    const writer = development.authority.issue({principal: 'life-developer', grants: grants.writer});
-    const position = {images, imageId: CANDIDATE, classRef, selector};
-    const read = () => authorizedReadSmalltalkMethodForUpdate({...position,
-      require: (demand) => development.authority.require(reader, demand)});
-    const observed = await read();
-    assert.equal(observed.descriptor.source, authored.expectedSource);
-    assert.deepEqual(await authorizedReplaceSmalltalkMethod({...position, compilation, source: editedSource,
-      expectedVersionToken: observed.versionToken,
-      require: (demand) => development.authority.require(writer, demand)}), {replaced: true});
-    assert.equal((await read()).descriptor.source, editedSource);
+    const edit = await editMethodAtPosition({runtime: development, imageId: CANDIDATE, classRef, selector,
+      source: editedSource, principals: {reader: 'life-developer-reader', writer: 'life-developer'}});
+    assert.equal(edit.observed.descriptor.source, authored.expectedSource);
+    assert.deepEqual(edit.outcome, {replaced: true});
+    assert.equal((await edit.read()).descriptor.source, editedSource);
 
     // The existing oracle (the blinker still oscillates from the forked state)
     // and a test of the changed behavior (nextState answers the population).
@@ -613,12 +500,8 @@ test('diagnostic: an edited Life candidate becomes a successor release that inst
 
     // Capture the candidate through the existing release owner. The working
     // Project names the SAME member keys and roles at the candidate's targets.
-    await createProject({images, imageId: CANDIDATE, projectId, name: 'Native Life successor candidate'});
-    const roles = new Map(original.release.members.map(({key, role}) => [key, role]));
-    for (const {key, target} of installed.members) {
-      await addProjectMember({images, imageId: CANDIDATE, projectId, key, role: roles.get(key), target: inCandidate(target)});
-    }
-    const descriptor = await readProjectDescriptor({images, imageId: CANDIDATE, projectId});
+    const descriptor = await createWorkingProject({images, imageId: CANDIDATE, projectId,
+      name: 'Native Life successor candidate', release: original.release, installation: installed});
     const captured = await captureCurrentGraphProjectRelease({
       images, projectImageId: CANDIDATE, projectId,
       profile: createDeploymentProfile({project: descriptor, profileId: original.release.profileId,
@@ -659,7 +542,7 @@ test('diagnostic: an edited Life candidate becomes a successor release that inst
     await ensureInstallationShapes({images, targetImageId: SUCCESSOR_TARGET});
     assert.deepEqual(installedMatches(await library.read({images, targetImageId: SUCCESSOR_TARGET})),
       {[original.release.releaseId]: false, [successor.release.releaseId]: false});
-    const approval = await approvalFor({images, imageId: SUCCESSOR_TARGET, standard, release: selection.release});
+    const approval = await guardedApproval({images, imageId: SUCCESSOR_TARGET, standard, release: selection.release});
     const compileArtifact = compilation.compileArtifact;
     const compileGroup = compilation.compileGroup;
     compilation.compileArtifact = async () => { throw new Error('the successor must not recompile'); };
@@ -687,7 +570,7 @@ test('diagnostic: an edited Life candidate becomes a successor release that inst
     assert.equal(full.contentIdentity, successor.material.contentIdentity);
     const classRef = roots['app/class/LifeModel'];
     const model = roots['app/state/blinker'];
-    const grants = positionGrants(SUCCESSOR_TARGET, classRef);
+    const grants = methodPositionGrants(SUCCESSOR_TARGET, classRef, selector);
     const reader = runtime.authority.issue({principal: 'recovered-reader', grants: grants.reader});
     const writer = runtime.authority.issue({principal: 'recovered-developer', grants: grants.writer});
     const readRequire = (demand) => runtime.authority.require(reader, demand);
