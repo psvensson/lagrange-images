@@ -1,6 +1,7 @@
 import {channel} from 'node:diagnostics_channel';
-import {createServer} from 'node:net';
+import {performance} from 'node:perf_hooks';
 import {createBackend} from '../src/backend/index.js';
+import {composeCoreFormation} from './real-lagrange-core-peer.js';
 import {assertKernelResult, assertTransactionResult, proveKernel, proveTransaction} from './real-lagrange-backend-scenarios.js';
 import {loadSharedLifeFixture, proveSharedLife} from './real-lagrange-m6-scenario.js';
 import {
@@ -19,45 +20,40 @@ const mark = (stage, detail = {}) => {
   });
 };
 
-// The embedded Lagrange node listens on three ports. They used to be fixed (45180-45182), which
-// made this lane fail with EADDRINUSE whenever anything else on the host held one of them — a
-// concurrent run of the same lane, a leftover process from an aborted run — for a reason unrelated
-// to the code under test (bead lagrange-images-90o). Each run now asks the OS for three currently
-// free ports and hands exactly those to the node; only the fixture's port choice changes, never the
-// backend's configuration contract.
-async function freePort() {
-  return await new Promise((resolve, reject) => {
-    const probe = createServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const {port} = probe.address();
-      probe.close((error) => (error ? reject(error) : resolve(port)));
-    });
-  });
+// The application node joins last, as the third process of the one-host Core formation that
+// real-lagrange-core-peer.js composes and observes ready. Its own startup and first DDL remain the
+// unchanged adapter path: createBackend -> LagrangeBackend.start.
+let formation = null;
+async function startBackend() {
+  formation = await composeCoreFormation({dataDir, applicationNodeId: '550e8400-e29b-41d4-a716-446655440036'});
+  mark('topology', formation.topology);
+  // The application node's Core start, join and first schema DDL, measured as one public
+  // LagrangeBackend.start call: the outcome is recorded, never waited for or retried here.
+  const joinStartedAt = performance.now();
+  try {
+    const backend = await createBackend({mode: 'lagrange', configuration: formation.applicationConfiguration});
+    await backend.start();
+    formation.topology.applicationJoin = {outcome: 'admitted', elapsedMs: performance.now() - joinStartedAt};
+    mark('application-join', formation.topology.applicationJoin);
+    return backend;
+  } catch (error) {
+    // Core's own error is written first: an evidence read or peer stop that then hangs until the
+    // watchdog must not turn this product failure into a bare timeout.
+    mark('application-join-failed', {elapsedMs: performance.now() - joinStartedAt,
+      error: {name: error?.name, code: error?.code, message: String(error?.message).slice(0, 1000)}});
+    mark('application-join-failed-evidence', await formation.observeAfterFailure());
+    await stopAll(error, () => formation.stop());
+  }
 }
 
-async function startBackend() {
-  const [restApiPort, wsPort, websocketPort] = [await freePort(), await freePort(), await freePort()];
-
-  const backend = await createBackend({
-    mode: 'lagrange',
-    configuration: {
-      admin: {websocketPort},
-      logging: {level: 'error', prettyPrint: false},
-      messageGroup: {replicaCount: 3},
-      node: {
-        id: '550e8400-e29b-41d4-a716-446655440036',
-        restApiPort,
-        wsPort,
-      },
-      partition: {defaultReplicaCount: 3},
-      storage: {dataDir},
-      worker: {maxThreads: 2, minThreads: 2},
-    },
-  });
-
-  await backend.start();
-  return backend;
+// The application stops first, then the peers; every failure is reported, the first one rethrown.
+async function stopAll(failure, ...steps) {
+  const failures = failure ? [failure] : [];
+  for (const step of steps) {
+    try { await step(); } catch (error) { failures.push(error); }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, 'Application and Core peers did not stop cleanly');
 }
 
 // Cold modes retain the original first-write/admission reproductions. The CI
@@ -79,8 +75,8 @@ const cases = {
 };
 const report = await runRealLagrangeSuite({
   start: startBackend,
-  stop: (backend) => backend.stop(),
+  stop: (backend) => stopAll(null, () => backend.stop(), () => formation.stop()),
   scenarios: (proof === 'warm' ? ['transaction', 'kernel'] : [proof]).map((name) => cases[name]),
   observe: (record) => mark('phase', record),
 });
-console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify(report));
+console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({...report, topology: formation.topology}));
