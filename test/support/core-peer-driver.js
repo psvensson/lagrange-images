@@ -1,6 +1,8 @@
 // The parent process of one stubbed Core composition, run by test/real-lagrange-core-peer.test.js.
 // It plays the application process's part around the composition owner and reports what it saw as
 // JSON lines on stdout; the composition's own records go to stderr exactly as in the real lane.
+import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {PEER_NODE_IDS, composeCoreFormation} from '../../fixtures/real-lagrange-core-peer.js';
 import {runRealLagrangeSuite} from '../../fixtures/real-lagrange-suite.js';
 
@@ -31,6 +33,19 @@ if (scenario === 'stop' || scenario === 'cleanup-fails') {
     scenarios: [{name: 'unreached', timeoutMs: 1_000, run: () => {}}],
     setupTimeoutMs: 8_000,
   });
+} else if (scenario === 'observed' || scenario === 'unobserved') {
+  // The diagnostic Core observation's composition input, or none (the lane's own composition).
+  const observation = scenario === 'observed' ? {
+    logLevel: 'info',
+    environmentFor: (role) => ({LAGRANGE_LOG_FILE: `/observed/core-${role}.log`, LAGRANGE_DEBUG_LOGS: 'true'}),
+  } : undefined;
+  const formation = await composeCoreFormation({dataDir, applicationNodeId: 'stub-application', lagrangeSpecifier,
+    ...(observation ? {observation} : {})});
+  const recorded = (role) => JSON.parse(readFileSync(join(dataDir, `core-${role}`, 'stub-observed.json'), 'utf8'));
+  say({seed: recorded('seed'), joiner: recorded('joiner'), application: {
+    level: formation.applicationConfiguration.logging.level, logFile: process.env.LAGRANGE_LOG_FILE ?? null,
+    debugLogs: process.env.LAGRANGE_DEBUG_LOGS ?? null}});
+  await formation.stop();
 } else if (scenario === 'formation-fails') {
   try {
     await compose();

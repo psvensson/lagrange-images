@@ -183,6 +183,22 @@ jobs:
         run: node --test test/lagrange-application-real.test.js
         env:
           LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
+          # DIAGNOSTIC ONLY (branch diagnostic/life-witness-core-observation-20261210, never merged):
+          # per-process Core log files, public-API topology snapshots and the session observer
+          # (fixtures/real-lagrange-core-observation.js). The log level is the one switch for the
+          # heavier part: error (unchanged Core verbosity), info, or debug.
+          LAGRANGE_IMAGES_CORE_OBSERVATION_DIR: ${{ runner.temp }}/lagrange-core-observation
+          LAGRANGE_IMAGES_CORE_OBSERVATION_LOG_LEVEL: info
+      # A diagnostic artifact, not a proof receipt. On a passed or failed witness; a cancelled run
+      # uploads nothing.
+      - name: Upload the Core observation
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lagrange-core-observation-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lagrange-core-observation
+          if-no-files-found: warn
+          retention-days: 7
 
   # The Cargo/rustc OCI boundary's only real proof (ADR 0077). Everything else about that provider
   # is tested through a fake runner, so without this job nothing in CI shows that a real compiler

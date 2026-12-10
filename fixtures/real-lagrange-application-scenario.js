@@ -59,7 +59,10 @@ export async function authorNativeLifeRelease() {
 // The application witness over one release. `scenarios(budgets)` answers the suite cases in phase
 // order; each case receives the started backend the suite owns. `facts` is the report's
 // application section; `close` closes a still-open Images runtime (never the backend).
-export function createApplicationWitness({release, material, expectedSource, elapsedMs}) {
+// `observeRuntime` is the DIAGNOSTIC Core observation's pass-through session observer
+// (fixtures/real-lagrange-core-observation.js); everywhere else it is the identity.
+export function createApplicationWitness({release, material, expectedSource, elapsedMs},
+  {observeRuntime = (runtime) => runtime} = {}) {
   const {projectId, releaseId} = release;
   const bundleRecords = Object.keys(material.bundle.records).length;
   const infrastructureKeys = Object.keys(material.bundle.roots).filter((key) => key.startsWith('infra/')).sort();
@@ -75,7 +78,7 @@ export function createApplicationWitness({release, material, expectedSource, ela
 
   async function attach(backend, label) {
     const attached = await createRuntime({backend: {instance: new LagrangeBackend({
-      runtime: backend.runtime, ownsRuntime: false, namespace: backend.namespace,
+      runtime: observeRuntime(backend.runtime), ownsRuntime: false, namespace: backend.namespace,
     })}});
     assertProviderAbsence(attached, label);
     return attached;

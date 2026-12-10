@@ -3,6 +3,7 @@ import {performance} from 'node:perf_hooks';
 import {createBackend} from '../src/backend/index.js';
 import {composeCoreFormation} from './real-lagrange-core-peer.js';
 import {authorNativeLifeRelease, createApplicationWitness} from './real-lagrange-application-scenario.js';
+import {createCoreObservation, readCoreObservationSettings} from './real-lagrange-core-observation.js';
 import {assertKernelResult, assertTransactionResult, proveKernel, proveTransaction} from './real-lagrange-backend-scenarios.js';
 import {loadSharedLifeFixture, proveSharedLife} from './real-lagrange-m6-scenario.js';
 import {
@@ -21,13 +22,17 @@ const mark = (stage, detail = {}) => {
     stage: detail.phase, state: detail.state,
   });
 };
+// DIAGNOSTIC ONLY: the Core observation (fixtures/real-lagrange-core-observation.js), in the
+// application mode and only when LAGRANGE_IMAGES_CORE_OBSERVATION_DIR is set; null otherwise.
+const coreObservation = proof === 'application' ? createCoreObservation(readCoreObservationSettings()) : null;
 
 // The application node joins last, as the third process of the one-host Core formation that
 // real-lagrange-core-peer.js composes and observes ready. Its own startup and first DDL remain the
 // unchanged adapter path: createBackend -> LagrangeBackend.start.
 let formation = null;
 async function startBackend() {
-  formation = await composeCoreFormation({dataDir, applicationNodeId: '550e8400-e29b-41d4-a716-446655440036'});
+  formation = await composeCoreFormation({dataDir, applicationNodeId: '550e8400-e29b-41d4-a716-446655440036',
+    ...(coreObservation ? {observation: coreObservation.formation} : {})});
   mark('topology', formation.topology);
   // The application node's Core start, join and first schema DDL, measured as one public
   // LagrangeBackend.start call: the outcome is recorded, never waited for or retried here.
@@ -63,8 +68,10 @@ async function stopAll(failure, ...steps) {
 const lifeFixture = proof === 'life' ? await loadSharedLifeFixture() : null;
 // The application witness authors its native Life release on a mock runtime. That work touches no
 // backend, so it runs before any Core process starts and never competes with them for CPU.
-const application = proof === 'application' ? createApplicationWitness(await authorNativeLifeRelease()) : null;
+const application = proof === 'application' ? createApplicationWitness(await authorNativeLifeRelease(),
+  coreObservation ? {observeRuntime: coreObservation.observeRuntime} : undefined) : null;
 if (application) mark('release-authored', application.facts.release);
+if (coreObservation) mark('core-observation-enabled', coreObservation.settings);
 let kernelSnapshot = null;
 const cases = {
   transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: proveTransaction},
@@ -79,14 +86,23 @@ const cases = {
     await proveSharedLife(backend.runtime, lifeFixture);
   }},
 };
-const report = await runRealLagrangeSuite({
-  start: startBackend,
-  // An Images runtime the witness still holds closes its session first; the node stops after it.
-  stop: (backend) => stopAll(null, ...(application ? [() => application.close()] : []),
-    () => backend.stop(), () => formation.stop()),
-  scenarios: application ? application.scenarios(REAL_LAGRANGE_APPLICATION_BUDGETS)
-    : (proof === 'warm' ? ['transaction', 'kernel'] : [proof]).map((name) => cases[name]),
-  observe: (record) => mark('phase', record),
-});
+const applicationScenarios = application ? application.scenarios(REAL_LAGRANGE_APPLICATION_BUDGETS) : null;
+let report;
+try {
+  report = await runRealLagrangeSuite({
+    start: startBackend,
+    // An Images runtime the witness still holds closes its session first; the node stops after it.
+    stop: (backend) => stopAll(null, ...(application ? [() => application.close()] : []),
+      () => backend.stop(), () => formation.stop()),
+    scenarios: application ? (coreObservation ? coreObservation.instrument(applicationScenarios,
+      () => formation.applicationConfiguration.admin.websocketPort) : applicationScenarios)
+      : (proof === 'warm' ? ['transaction', 'kernel'] : [proof]).map((name) => cases[name]),
+    observe: (record) => mark('phase', record),
+  });
+} finally {
+  // After cleanup, so every Core log file is complete. A failed run prints stderr, a passed one the report.
+  if (coreObservation) mark('core-observation', coreObservation.publish());
+}
 console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({...report, topology: formation.topology,
-  ...(application ? {application: application.facts} : {})}));
+  ...(application ? {application: application.facts} : {}),
+  ...(coreObservation ? {coreObservation: coreObservation.publish()} : {})}));
