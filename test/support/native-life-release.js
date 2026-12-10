@@ -1,7 +1,8 @@
 // The native Life release helpers, as ONE shared path (ADR 0101). The witnesses in
-// test/native-life-serialized-state.test.js, test/native-life-project-test.test.js and
-// test/native-dev-tool-inspects-life.test.js author, install, test and edit the SAME native Life
-// release through these helpers; none of them re-spells them. They compose existing owners only:
+// test/native-life-serialized-state.test.js, test/native-life-project-test.test.js,
+// test/native-dev-tool-inspects-life.test.js and test/native-dev-tool-self-edit.test.js author,
+// install, test and edit the SAME native Life release through these helpers; none of them
+// re-spells them. They compose existing owners only:
 // no second Life implementation, serializer or installer.
 import assert from 'node:assert/strict';
 import {
@@ -20,6 +21,7 @@ import {
   createRuntime,
   defineMethodsFromSource,
   ensureClassFromDeclaration,
+  integerValue,
   methodBlockRef,
   methodSource,
   objectRef,
@@ -230,13 +232,55 @@ function lifeBlinkerTestGrants(imageId, {projectId, testObject, testCase}) {
   ];
 }
 
-// The grants for one native method position. Reading and replacing are kept
-// apart: a reader observes the method, a separate writer replaces it.
-function methodPositionGrants(imageId, classRef, selector) {
+// A second Life test, for one real development change: after one step the
+// blinker has three live cells, so `nextState` answering the live population
+// answers 3. The test builds its own model from the same frozen fixture as `run`.
+const LIFE_POPULATION_SOURCE = `[ | row pattern model |
+  row := Array new: 3.
+  row at: 1 put: 1.
+  row at: 2 put: 1.
+  row at: 3 put: 1.
+  pattern := Array new: 1.
+  pattern at: 1 put: row.
+  model := lifeModel new.
+  model shape: (Point x: 4 y: 5).
+  model set: pattern at: (Point x: 2 y: 2).
+  ^ model nextState ]`;
+
+// Author LifeBlinkerTest>>population in `imageId` (the class and test object
+// come from declareLifeBlinkerTest, possibly through an Image fork) and declare
+// it as a second test of the working Project, with an explicit expected Value.
+async function declareLifePopulationTest({runtime, imageId, projectId, testClass, testObject}) {
+  const {images, compilation} = runtime;
+  await defineMethodsFromSource({images, compilation, imageId, classRef: testClass, lane: 'wasm',
+    methods: [{selector: 'population', source: LIFE_POPULATION_SOURCE, retainMethodDefinition: true}]});
+  return await createProjectTestCase({images, imageId, projectId, testId: 'life-population',
+    name: 'LifeBlinkerTest>>population', target: testObject, selector: 'population', expected: integerValue(3)});
+}
+
+function replaceOnce(text, from, to) {
+  assert.equal(text.split(from).length, 2, `expected exactly one ${JSON.stringify(from)}`);
+  return text.replace(from, to);
+}
+
+// The deliberate development change: nextState keeps computing the same next
+// generation, and now answers the live population instead of the model.
+function populationAnsweringSource(source) {
+  assert.ok(source.endsWith('self\n]'));
+  const counted = `${source.slice(0, -'self\n]'.length)}alive := 0.\n`
+    + '(1 to: cells elements size) do: [ :i | alive := alive + (cells elements at: i) ].\n^ alive\n]';
+  return replaceOnce(counted, '| future env sum |', '| future env sum alive |');
+}
+
+// The grants for native method positions of one class. Reading and replacing
+// are kept apart: a reader observes the methods, a separate writer replaces them.
+function methodPositionGrants(imageId, classRef, ...selectors) {
+  assert.ok(selectors.length > 0, 'name at least one method position');
   return {
     reader: [
       {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, classRef.objectId)},
-      {operation: SMALLTALK_METHOD_READ_OPERATION, resource: smalltalkMethodPositionResource(imageId, classRef, selector)},
+      ...selectors.map((selector) => ({operation: SMALLTALK_METHOD_READ_OPERATION,
+        resource: smalltalkMethodPositionResource(imageId, classRef, selector)})),
     ],
     writer: [{operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, classRef.objectId)}],
   };
@@ -244,33 +288,41 @@ function methodPositionGrants(imageId, classRef, selector) {
 
 // One edit through the authorized method position: the reader observes the
 // method and the writer replaces it from that observation. Answers the
-// observation, the replacement outcome and the reader for later reads.
+// observation, the replacement outcome, the reader for later reads, and each
+// principal's grants beside the demands the seams actually made of it.
 async function editMethodAtPosition({runtime, imageId, classRef, selector, source, principals}) {
   const grants = methodPositionGrants(imageId, classRef, selector);
   const reader = runtime.authority.issue({principal: principals.reader, grants: grants.reader});
   const writer = runtime.authority.issue({principal: principals.writer, grants: grants.writer});
+  const demands = {reader: [], writer: []};
+  const requireAs = (context, made) => (demand) => {
+    runtime.authority.require(context, demand);
+    made.push(demand);
+  };
   const position = {images: runtime.images, imageId, classRef, selector};
-  const read = () => authorizedReadSmalltalkMethodForUpdate({...position,
-    require: (demand) => runtime.authority.require(reader, demand)});
+  const read = () => authorizedReadSmalltalkMethodForUpdate({...position, require: requireAs(reader, demands.reader)});
   const observed = await read();
   const outcome = await authorizedReplaceSmalltalkMethod({...position, compilation: runtime.compilation, source,
-    expectedVersionToken: observed.versionToken,
-    require: (demand) => runtime.authority.require(writer, demand)});
-  return {observed, outcome, read};
+    expectedVersionToken: observed.versionToken, require: requireAs(writer, demands.writer)});
+  return {observed, outcome, read, grants, demands};
 }
 
 export {
   CANDIDATE,
   LIFE_BLINKER_RUN_SOURCE,
   LIFE_GLOBALS,
+  LIFE_POPULATION_SOURCE,
   TARGET,
   authorRelease,
   createWorkingProject,
   declareLifeBlinkerTest,
+  declareLifePopulationTest,
   editMethodAtPosition,
   guardedApproval,
   infrastructureRoots,
   installGuardedRelease,
   lifeBlinkerTestGrants,
   methodPositionGrants,
+  populationAnsweringSource,
+  replaceOnce,
 };
