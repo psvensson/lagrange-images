@@ -45,6 +45,15 @@ async function prepareGuardedTarget({images, compilation, imageId}) {
   return standard;
 }
 
+// Make every compilation entry point of `compilation` fail, so an install or a recovered tool
+// provably runs what the release carried. Answers a function that restores both entry points.
+function forbidRecompilation(compilation) {
+  const {compileArtifact, compileGroup} = compilation;
+  compilation.compileArtifact = async () => { throw new Error('the installed release must not recompile'); };
+  compilation.compileGroup = async () => { throw new Error('the installed release must not recompile a group'); };
+  return () => Object.assign(compilation, {compileArtifact, compileGroup});
+}
+
 // One guarded first install of a release into a prepared Image, approved at the Image's
 // current frontier. Answers the installation.
 async function installGuardedNativeRelease({images, imageId, standard, release, material, applicationGlobals}) {
@@ -55,6 +64,7 @@ async function installGuardedNativeRelease({images, imageId, standard, release, 
 }
 
 export {
+  forbidRecompilation,
   installGuardedNativeRelease,
   nativeGuardedApproval,
   nativeInfrastructureRoots,

@@ -147,3 +147,45 @@ small and falsifiable, not trigger a broad platform expansion.
 This ADR is an accepted priority/acceptance direction only. It does not assert
 that the managed Images engine, service installation, online upgrade, or complete
 self-development journey is already implemented.
+
+## Evidence, 2026-12-09 (bead `lagrange-images-wsjb`)
+
+The five witness steps of section 2 now run end to end on local backends. Four
+test files hold them:
+
+- `test/native-life-project-test.test.js`: installed native Life runs its own
+  native Project test.
+- `test/native-dev-tool-project.test.js`: the tool is an ordinary Project. It is
+  authored from source, tests itself, is released, installed and recovered after
+  a reopen.
+- `test/native-dev-tool-inspects-life.test.js`: the installed tool inspects
+  installed Life and summarizes Life's test.
+- `test/native-dev-tool-self-edit.test.js`: the first real self-edit, steps 3 to 5.
+
+The improvement came from use. On a Life candidate whose `nextState` raises, tool
+R1 reported "failed", exactly as for a wrong answer, although the runner's report
+carried the raised error. In an Image fork, three existing `DevTestSummary`
+methods are replaced through the authorized replacement seam, so the summary names
+errors apart from failures. A read-only principal is denied, a stale version token
+is refused and an identical replay writes nothing. The six unchanged tool tests and
+one new test pass in the candidate. The running original, its observed method
+position and Life's live state are unchanged. The candidate is captured as release
+R2, selected by exact release id from a local Library, installed with Life into a
+fresh Image over SQLite, reopened and recovered without recompiling. The recovered
+R2 then carries the next change to Life in a fork: a new test, a first attempt that
+raises (R2 names both errors, R1 says "failed"), and the fix. The unchanged R1
+material installs into another fresh Image and stays usable through the same
+external client.
+
+Trusted host work, not authorized seams: guarded installs, Image forks, working
+Projects built from installed members, release capture, the new tool test method
+(a new selector, through the class-builder owner) and the test cases. The Project
+test runner authorizes the Project object alone and runs targets with no authority
+context (bug `lagrange-images-rmty`), so test execution stays inside a trusted host
+and isolated candidates.
+
+What this does not show. The tool gets every observation from a host client;
+native code has no reflection or authority surface. Releases exist only inside a
+test run; nothing persists them between runs. No managed service (section 3 is
+not implemented), no distributed evidence, and no upgrade, activation or migration
+of a running tool. It is not self-hosting. The status stays `accepted`.

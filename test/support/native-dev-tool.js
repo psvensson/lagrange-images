@@ -21,6 +21,7 @@ import {
   defineMethodsFromSource,
   ensureClassFromDeclaration,
   installSymmetricSmalltalkStandardImage,
+  objectRef,
   publishSmalltalkClassGlobals,
   readProjectDescriptor,
   runProjectTests,
@@ -205,6 +206,17 @@ const DEV_TOOL_TEST_CASES = Object.freeze([
 const devToolClassKey = (name) => `tool/class/${name}`;
 const devToolTestKey = (testId) => `tool/test/${testId}`;
 
+// The tool's installed classes, by name, as refs in `imageId`: the installation's own Image or
+// an Image fork of it, where every member keeps its object id.
+function devToolClassesIn(installation, imageId = installation.targetImageId) {
+  const at = new Map(installation.members.map(({key, target}) => [key, target]));
+  return Object.freeze(Object.fromEntries(Object.keys(DEV_TOOL_CLASSES).map((name) => {
+    const target = at.get(devToolClassKey(name));
+    assert.ok(target, `the installation names ${name}`);
+    return [name, objectRef(imageId, target.objectId)];
+  })));
+}
+
 // Author the tool's classes in an Image that already holds the standard image. Classes first,
 // then their globals, then methods, because DevToolTests names the other three classes.
 async function authorDevTool({runtime, imageId}) {
@@ -289,6 +301,7 @@ export {
   authorDevToolRelease,
   declareDevToolTests,
   devToolClassKey,
+  devToolClassesIn,
   devToolTestKey,
   projectTestOutcomes,
 };

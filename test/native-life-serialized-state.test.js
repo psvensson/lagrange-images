@@ -57,6 +57,8 @@ import {
   infrastructureRoots,
   installGuardedRelease,
   methodPositionGrants,
+  populationAnsweringSource,
+  replaceOnce,
 } from './support/native-life-release.js';
 
 const SUCCESSOR_TARGET = 'life-native-successor-consumer';
@@ -411,19 +413,9 @@ test('diagnostic: edit a typed successor of installed native Life through the au
 });
 
 
-function replaceOnce(text, from, to) {
-  assert.equal(text.split(from).length, 2, `expected exactly one ${JSON.stringify(from)}`);
-  return text.replace(from, to);
-}
-
-// The deliberate development change: nextState keeps computing the same next
+// The deliberate development change (`populationAnsweringSource`, shared in
+// test/support/native-life-release.js): nextState keeps computing the same next
 // generation, and now answers the live population instead of the model.
-function populationAnsweringSource(source) {
-  assert.ok(source.endsWith('self\n]'));
-  const counted = `${source.slice(0, -'self\n]'.length)}alive := 0.\n`
-    + '(1 to: cells elements size) do: [ :i | alive := alive + (cells elements at: i) ].\n^ alive\n]';
-  return replaceOnce(counted, '| future env sum |', '| future env sum alive |');
-}
 
 // ADR 0101 / lagrange-images-mr65. One application-level development cycle over
 // existing owners only: managed installation, Image fork, the authorized native
