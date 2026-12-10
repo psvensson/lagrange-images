@@ -89,8 +89,8 @@ checkout. It does not contain another Life installer or server setup. The only a
 are the original cold M6 fixture (literal arguments: data directory) and
 `fixtures/real-lagrange-backend-process.js` (literal arguments: data directory, `warm`).
 No arbitrary fixture mode or extra argument is accepted. Both entrypoints form the same
-one-host three-process Core composition (`fixtures/real-lagrange-core-peer.js`); the runner's
-selected input fingerprints do not yet include that file. Warm mode requires the reviewed
+one-host three-process Core composition (`fixtures/real-lagrange-core-peer.js`), and the runner's
+selected input fingerprints bind that file for both. Warm mode requires the reviewed
 M6 consumer composition; the diagnostic branch does not supply that production candidate.
 Its default is a plan:
 
@@ -376,16 +376,21 @@ fact is observed before the application process joins last, as the third node. I
 startup and first DDL run at once, without a wait or retry, through the unchanged
 `createBackend`/`LagrangeBackend.start` path, and the report records that join's
 outcome and duration. The transaction and kernel scenarios then run against that
-one backend. Their
-data identities are distinct; the kernel scenario rechecks the transaction's
-records and history. The readiness wait has no deadline of its own: the existing
-setup watchdog bounds it, and a fact still unmet when it fires is written as
-`IMAGES_REAL_LAGRANGE_CORE_READINESS_UNMET`. There is no fixed sleep,
-application-write retry or preinstalled image. Successful output includes an
-`images-real-lagrange/v1` report with separate setup, transaction, kernel and cleanup
-durations, plus a `topology` object: process count, one physical host, host identity
-mode, Core revision, node roles, the peer facts observed before the application node
-joined with their durations, and the application join's outcome and duration. These
+one backend. Their data identities are distinct; the kernel scenario rechecks the
+transaction's records and history. The readiness wait has no deadline of its own:
+the existing setup watchdog bounds it, and a fact still unmet when it fires is
+written as `IMAGES_REAL_LAGRANGE_CORE_READINESS_UNMET`, with the facts already met.
+A failed formation is written as `IMAGES_REAL_LAGRANGE_CORE_FORMATION_FAILED` before
+its peers are stopped. A refused application join is written as an
+`application-join-failed` mark carrying Core's error, before a separate evidence
+read. There is no fixed sleep, application-write retry or preinstalled image.
+Successful output includes an `images-real-lagrange/v1` report with separate setup,
+transaction, kernel and cleanup durations, plus a `topology` object. It names the
+process count, one physical host, the host identity mode and node roles. It names
+the exact Core source: the revision read from the linked checkout itself
+(`git rev-parse HEAD`, with its count of tracked modifications), not the package
+version. It also records the peer facts observed before the application node joined
+with their durations, and the application join's outcome and duration. These
 distinguish cold infrastructure setup, which now includes forming the
 Core peers, from warm image work. Proof scope: source-checkout integration, three
 processes on one physical host. It is not a three-physical-host, installed-package or

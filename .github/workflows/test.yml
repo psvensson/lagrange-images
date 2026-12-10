@@ -109,8 +109,9 @@ jobs:
 
   lagrange-backend-integration:
     runs-on: ubuntu-latest
-    # The proof itself runs in ~30s; the npm ci / public-package link setup varies 5-15 minutes on
-    # hosted runners and hit the old 15-minute limit with the test already green (PR #195).
+    # The proof itself runs in about 45 s (forming the three Core processes is most of its ~40 s
+    # setup); the npm ci / public-package link setup varies 5-15 minutes on hosted runners and hit
+    # the old 15-minute limit with the test already green (PR #195).
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -121,7 +122,9 @@ jobs:
       # unchanged public `createEmbeddedLagrange` -> `start` -> `openApplicationDatabase` ->
       # `query`/`transaction` path. Proof scope: source-checkout integration, three processes on
       # one physical host; not three physical hosts, not an installed package, not distributed
-      # recovery. Keep this pin exact so consumer evidence always names the Lagrange tree it proved.
+      # recovery. Keep this pin exact so consumer evidence always names the Lagrange tree it proved:
+      # the report's topology.core.revision is read from this checkout (git rev-parse HEAD), not
+      # from the package version.
       - uses: actions/checkout@v7
         with:
           repository: psvensson/lagrange

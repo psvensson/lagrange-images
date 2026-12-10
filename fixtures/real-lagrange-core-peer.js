@@ -15,7 +15,7 @@
 //
 // Proof scope: source-checkout integration, three processes on one physical host with its truthful
 // host identity. Not three physical hosts, not an installed package, not distributed recovery.
-import {fork} from 'node:child_process';
+import {execFileSync, fork} from 'node:child_process';
 import {mkdirSync, readFileSync, realpathSync, writeSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {hostname} from 'node:os';
@@ -37,7 +37,7 @@ const POLL_MS = 100;
 // the seed declares one formation host (src/config/configuration-manager.js:175-201).
 const HOST_ID = hostname();
 const DECLARED_HOST_COUNT = 1;
-const PEER_NODE_IDS = Object.freeze({
+export const PEER_NODE_IDS = Object.freeze({
   seed: '550e8400-e29b-41d4-a716-446655440037',
   joiner: '550e8400-e29b-41d4-a716-446655440038',
 });
@@ -125,12 +125,12 @@ function nodeConfiguration({id, dataDir, ports: [restApiPort, wsPort, websocketP
 // A fresh node joins only through SEED_NODE_ADDRESS in the environment Core snapshots at
 // createEmbeddedLagrange (src/entrypoint-runtime-join-decision.js:396-397; config
 // node.seedNodeAddress does not decide it), so the seed must not inherit one.
-async function startCorePeer({role, configuration, seedNodeAddress = null}) {
+async function startCorePeer({role, configuration, seedNodeAddress = null, lagrangeSpecifier}) {
   installExitHook();
   const env = {...process.env};
   delete env.SEED_NODE_ADDRESS;
   if (seedNodeAddress) env.SEED_NODE_ADDRESS = seedNodeAddress;
-  const child = fork(PEER_PATH, [JSON.stringify(configuration)], {
+  const child = fork(PEER_PATH, [JSON.stringify(configuration), lagrangeSpecifier], {
     env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   const peer = {role, pid: child.pid, nodeId: configuration.node.id, child, output: '',
@@ -224,27 +224,51 @@ async function waitForPeerFormation(seed, nodeIds) {
     facts, elapsedMs: performance.now() - startedAt};
 }
 
-// The checked-out Core source this process loads, when the package is a git checkout (CI's is).
+// The exact Core source this process loads. CI links a git checkout of the pinned revision as
+// node_modules/lagrange-server, so the revision is read from that checkout itself (git rev-parse,
+// else its detached .git/HEAD), never from the package version; tracked modifications are counted so
+// a locally edited checkout cannot pass as the revision. A root without .git is an installed package.
 function describeCoreSource() {
+  let root;
+  let packageVersion = null;
   try {
-    const root = dirname(fileURLToPath(import.meta.resolve('lagrange-server/package.json')));
-    const packageVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null;
-    let revision = null;
+    root = realpathSync(dirname(fileURLToPath(import.meta.resolve('lagrange-server/package.json'))));
+    packageVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null;
+  } catch (error) {
+    return {kind: 'unresolved', packageVersion, revision: null, revisionSource: `unavailable: ${error.message}`};
+  }
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}).trim();
+  let revision = null;
+  let revisionSource = 'unavailable';
+  let trackedModifications = null;
+  try {
+    // An installed package nested in some other repository must not report that repository's HEAD.
+    if (realpathSync(git('rev-parse', '--show-toplevel')) !== root) throw new Error('not a checkout root');
+    revision = git('rev-parse', '--verify', 'HEAD^{commit}');
+    revisionSource = 'git rev-parse HEAD in the package checkout';
+    trackedModifications = git('status', '--porcelain', '--untracked-files=no').split('\n').filter(Boolean).length;
+  } catch {
     try {
       const head = readFileSync(join(root, '.git', 'HEAD'), 'utf8').trim();
-      if (/^[0-9a-f]{40}$/.test(head)) revision = head;
+      if (/^[0-9a-f]{40}$/.test(head)) {
+        revision = head;
+        revisionSource = 'package checkout .git/HEAD';
+      }
     } catch {}
-    return {packageVersion, revision, revisionSource: revision ? 'package checkout .git/HEAD' : 'unavailable'};
-  } catch (error) {
-    return {packageVersion: null, revision: null, revisionSource: `unavailable: ${error.message}`};
   }
+  if (revision !== null && !/^[0-9a-f]{40}$/.test(revision)) revision = null;
+  return {kind: revision ? 'source checkout' : 'installed package or unidentified tree', root, packageVersion,
+    revision, revisionSource, trackedModifications};
 }
 
 // Forms the seed and joiner peers under <dataDir>/core-seed and <dataDir>/core-joiner and observes
 // them ready. The caller's process is the application node: it joins last, under
 // <dataDir>/application, with the returned configuration and with SEED_NODE_ADDRESS set here. On a
 // rejected composition every started peer is stopped before the original error is rethrown.
-export async function composeCoreFormation({dataDir, applicationNodeId}) {
+// lagrangeSpecifier is the module the peers enter; only the composition's own unit test replaces the
+// public package with a stub (test/real-lagrange-core-peer.test.js), and the application node always
+// enters the adapter's default.
+export async function composeCoreFormation({dataDir, applicationNodeId, lagrangeSpecifier = 'lagrange-server'}) {
   const ports = await freePorts(9);
   const seedConfiguration = {
     ...nodeConfiguration({id: PEER_NODE_IDS.seed, dataDir: join(dataDir, 'core-seed'), ports: ports.slice(0, 3)}),
@@ -258,11 +282,14 @@ export async function composeCoreFormation({dataDir, applicationNodeId}) {
   const peers = [];
   let readiness;
   try {
-    peers.push(await startCorePeer({role: 'seed', configuration: seedConfiguration}));
-    peers.push(await startCorePeer({role: 'joiner', configuration: joinerConfiguration, seedNodeAddress}));
+    peers.push(await startCorePeer({role: 'seed', configuration: seedConfiguration, lagrangeSpecifier}));
+    peers.push(await startCorePeer({role: 'joiner', configuration: joinerConfiguration, seedNodeAddress,
+      lagrangeSpecifier}));
     readiness = await waitForPeerFormation(peers[0], peers.map(({nodeId}) => nodeId));
   } catch (error) {
     pendingReadiness = null;
+    // Written before any cleanup: a peer stop that hangs until the watchdog must not erase it.
+    writeRecord({type: 'IMAGES_REAL_LAGRANGE_CORE_FORMATION_FAILED', error: describeError(error)});
     // A peer that already exited was reported by its close handler; stop the others.
     try { await stopPeers(peers.filter((peer) => !peer.exit)); } catch (stopError) {
       throw new AggregateError([error, stopError], 'Core formation and peer cleanup both failed');
@@ -333,11 +360,11 @@ function answerActive(rows, nodeIds) {
 
 // ---- The peer process ----
 
-function runPeer(configuration) {
+function runPeer(configuration, lagrangeSpecifier) {
   let stopped = false;
   // The parent owns this process: losing it ends the peer, whatever the runtime's state.
   process.on('disconnect', () => process.exit(stopped ? (process.exitCode ?? 0) : 1));
-  const created = tryImportLagrange().then((loaded) => {
+  const created = tryImportLagrange(lagrangeSpecifier).then((loaded) => {
     if (!loaded.available) throw loaded.error;
     return loaded.module.createEmbeddedLagrange({configuration});
   });
@@ -385,5 +412,5 @@ function runPeer(configuration) {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === PEER_PATH) {
-  runPeer(JSON.parse(process.argv[2]));
+  runPeer(JSON.parse(process.argv[2]), process.argv[3]);
 }

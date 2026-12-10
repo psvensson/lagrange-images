@@ -37,9 +37,11 @@ async function startBackend() {
     mark('application-join', formation.topology.applicationJoin);
     return backend;
   } catch (error) {
+    // Core's own error is written first: an evidence read or peer stop that then hangs until the
+    // watchdog must not turn this product failure into a bare timeout.
     mark('application-join-failed', {elapsedMs: performance.now() - joinStartedAt,
-      error: {name: error?.name, code: error?.code, message: String(error?.message).slice(0, 1000)},
-      afterFailure: await formation.observeAfterFailure()});
+      error: {name: error?.name, code: error?.code, message: String(error?.message).slice(0, 1000)}});
+    mark('application-join-failed-evidence', await formation.observeAfterFailure());
     await stopAll(error, () => formation.stop());
   }
 }
