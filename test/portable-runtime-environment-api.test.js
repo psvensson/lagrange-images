@@ -243,7 +243,12 @@ test('the bounded public seam does not broaden the portable static closure', () 
   // all, extracted from the compiler cache keys in src/compilation/index.js (already in the closure)
   // so the native class builder compares a reused module's compilation input with the SAME
   // projection the cache used instead of restating it.
-  assert.equal(modules.length, 158, 'the reviewed owner modules: two Project owners, the wasm-module and wasm-function contract owners, the native browsing seam, the native WriteStream library owner, the method-position resource and token owners, the authorized method-replacement seam, the super-send facility, native Character semantics, the native Set, ReadStream and string equality owners, the four native Point/Array2D/Interval/TextModel value-model owners, the portable execution surface (WASM function lane, Cuis import adapter, managed release install/recovery), the authorized Cuis native import seam, the in-image Common Lisp personality, the three M6.3 residency/locator/remote-resolution owners, the two Common Lisp browsing/definition-resource owners, the two graph/Project structural diff owners, the immutable Shape object migration owner, the seven collaborative branch/merge/reachability/Project-conventions/package-archive owners, the condition/stack introspection owner, the WASM compilation-group optimization owner, and the built-in WASM semantic-input projection');
+  // 159 after the Project object-demand helper (src/project/object-demands.js, bead
+  // lagrange-images-8cc6) — ONE pure function shared by the authorized Project diff and merge
+  // seams already in the closure. It imports only the authority resource namer and the tuple set,
+  // both already in the closure, and no node:*.
+  assert.equal(modules.length, 159, 'the reviewed owner modules: two Project owners, the wasm-module and wasm-function contract owners, the native browsing seam, the native WriteStream library owner, the method-position resource and token owners, the authorized method-replacement seam, the super-send facility, native Character semantics, the native Set, ReadStream and string equality owners, the four native Point/Array2D/Interval/TextModel value-model owners, the portable execution surface (WASM function lane, Cuis import adapter, managed release install/recovery), the authorized Cuis native import seam, the in-image Common Lisp personality, the three M6.3 residency/locator/remote-resolution owners, the two Common Lisp browsing/definition-resource owners, the two graph/Project structural diff owners, the immutable Shape object migration owner, the seven collaborative branch/merge/reachability/Project-conventions/package-archive owners, the condition/stack introspection owner, the WASM compilation-group optimization owner, the built-in WASM semantic-input projection, and the Project object-demand helper');
+  assert.ok(paths.includes('src/project/object-demands.js'));
   assert.ok(paths.includes('src/compilation/wasm-semantic-input.js'));
   assert.ok(paths.includes('src/wasm/group-optimizations.js'));
   assert.ok(paths.includes('src/execution/debug-inspect.js'));
@@ -288,8 +293,9 @@ test('the bounded public seam does not broaden the portable static closure', () 
   assert.ok(paths.includes('src/language/smalltalk-active-model.js'));
   // The Project modules the seam carries are the working-state, model, diff, merge, branches,
   // conventions and managed release install/recovery owners (installation-state,
-  // managed-installation and the graph release materializer they compose). The broad Project
-  // barrel, the capture coordinator and the unmanaged release installer stay out.
+  // managed-installation and the graph release materializer they compose), plus the object-demand
+  // helper the diff and merge seams share. The broad Project barrel, the capture coordinator and
+  // the unmanaged release installer stay out.
   assert.deepEqual(projectPaths, [
     'src/project/branches.js',
     'src/project/conventions.js',
@@ -299,8 +305,9 @@ test('the bounded public seam does not broaden the portable static closure', () 
     'src/project/managed-installation.js',
     'src/project/merge.js',
     'src/project/model.js',
+    'src/project/object-demands.js',
     'src/project/working-state.js',
-  ], 'the bounded seam carries the working-state, model, diff, merge, branches, conventions and managed-installation owners, never the Project barrel, the capture coordinator or the unmanaged installer');
+  ], 'the bounded seam carries the working-state, model, diff, merge, branches, conventions and managed-installation owners and the diff/merge object-demand helper, never the Project barrel, the capture coordinator or the unmanaged installer');
   assert.ok(!paths.includes('src/project/index.js'));
   assert.ok(!paths.includes('src/project/release-capture.js'));
   assert.ok(!paths.includes('src/project/release-installation.js'));
