@@ -12,6 +12,14 @@
 // decides the selection first, and the host then observes only a selection the tool accepted.
 // A denied observation leaves the tool with that selection and no source.
 //
+// Test outcomes. The runner's report has no outcome kind: a target that raised is reported as a
+// failed result with no actual answer, and its `error` holds what was raised. By default the
+// client hands every result over as the Boolean that DevTestSummary>>record:passed: takes, which
+// is all the first release (R1) understands. With `handOverErrors`, a raised result is handed
+// over as its error Text instead; the successor release (R2, test/native-dev-tool-self-edit.test.js)
+// understands that. Which hand-over to use is the host's choice, made from the release it
+// selected; the client passes the report's fact through and decides nothing about it.
+//
 // Evidence label: host-mediated observation over local backends. Not self-hosting, and not a
 // managed service.
 import {isDeepStrictEqual} from 'node:util';
@@ -30,11 +38,22 @@ const PASSED = new Map([['passed', true], ['failed', false]]);
 
 // `runtime` is the composed runtime; `toolImageId` holds the installed tool; `tool` names its
 // installed classes {DevProjectView, DevClassView, DevTestSummary}; `require` is the authority
-// check of ONE principal.
-function createDevToolClient({runtime, toolImageId, tool, require}) {
+// check of ONE principal; `handOverErrors` is the host's hand-over choice (above).
+function createDevToolClient({runtime, toolImageId, tool, require, handOverErrors = false}) {
   if (typeof require !== 'function') throw new TypeError('the development tool client requires require(demand)');
+  if (typeof handOverErrors !== 'boolean') throw new TypeError('handOverErrors must be a boolean');
   const {images} = runtime;
   const send = senderFor(runtime, toolImageId);
+
+  // One report result as the outcome Value handed to DevTestSummary>>record:passed:.
+  function outcomeOf({status, actual, error}) {
+    if (!PASSED.has(status)) throw new TypeError('a Project test result status must be passed or failed');
+    if (handOverErrors && status === 'failed' && actual === null) {
+      if (typeof error !== 'string' || error.length === 0) throw new TypeError('a raised Project test result must carry its error');
+      return textValue(error);
+    }
+    return booleanValue(PASSED.get(status));
+  }
 
   // authorizedReadProject -> a new DevProjectView, fed the name and every member.
   async function inspectProject({imageId, projectId}) {
@@ -70,14 +89,13 @@ function createDevToolClient({runtime, toolImageId, tool, require}) {
     return {selected, display: await send(view, 'display')};
   }
 
-  // authorizedRunProjectTests -> a new DevTestSummary, fed one record per result.
+  // authorizedRunProjectTests -> a new DevTestSummary, fed one record per result. Every outcome is
+  // checked before the tool hears anything.
   async function runTests({imageId, projectId}) {
     const report = await authorizedRunProjectTests({runtime, imageId, projectId, require});
+    const records = report.results.map((result) => [textValue(result.name), outcomeOf(result)]);
     const summary = await send(tool.DevTestSummary, 'new');
-    for (const {name, status} of report.results) {
-      if (!PASSED.has(status)) throw new TypeError('a Project test result status must be passed or failed');
-      await send(summary, 'record:passed:', [textValue(name), booleanValue(PASSED.get(status))]);
-    }
+    for (const record of records) await send(summary, 'record:passed:', record);
     return {summary, text: await send(summary, 'summary'), allPassed: await send(summary, 'allPassed')};
   }
 

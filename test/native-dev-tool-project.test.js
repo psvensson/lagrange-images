@@ -43,7 +43,7 @@ import {
   devToolTestKey,
   projectTestOutcomes as testOutcomes,
 } from './support/native-dev-tool.js';
-import {nativeInfrastructureRoots} from './support/native-guarded-install.js';
+import {forbidRecompilation, nativeInfrastructureRoots} from './support/native-guarded-install.js';
 
 const TARGET = 'dev-tool-consumer';
 const CANDIDATE = 'dev-tool-candidate';
@@ -59,13 +59,6 @@ const LIFE_MODEL_SELECTORS = LIFE_METHOD_SCOPE
 const LIFE_CELLS_SOURCE = '[ ^ cells ]';
 
 const SUMMARY_SOURCE = DEV_TOOL_CLASSES.DevTestSummary.methods.find(({selector}) => selector === 'summary').source;
-
-function forbidRecompilation(compilation) {
-  const {compileArtifact, compileGroup} = compilation;
-  compilation.compileArtifact = async () => { throw new Error('the installed tool must not recompile'); };
-  compilation.compileGroup = async () => { throw new Error('the installed tool must not recompile a group'); };
-  return () => Object.assign(compilation, {compileArtifact, compileGroup});
-}
 
 async function expectAnswers(send, receiver, cases) {
   for (const [selector, args, expected] of cases) {

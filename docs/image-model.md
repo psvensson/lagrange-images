@@ -101,6 +101,20 @@ Project membership is not authority inheritance. Current authority semantics rem
 
 See [object-environment-boundary.md](object-environment-boundary.md) for the Project/UI split.
 
+### The native development tool
+
+The first development tool (ADR 0101) is an ordinary Project of native Symmetric Smalltalk classes: `DevProjectView`, `DevClassView`, `DevTestSummary`, and its own tests in `DevToolTests`. Its seed is authored from source in `test/support/native-dev-tool.js`. Later versions come from releases captured in an Image: `test/native-dev-tool-self-edit.test.js` edits the installed tool in an Image fork through the authorized replacement seam, captures the successor release and installs it into a fresh Image.
+
+Native code has no reflection or authority surface. A headless host client (`test/support/dev-tool-client.js`) calls the authorized host seams for one principal and hands each observation to the tool with ordinary sends. The client decides nothing: every selection, count and summary Text is an answer of a tool method. Which test-outcome hand-over a release understands is the host's choice, made from the release it selected. The tool lives in tests; it is not an owner, a managed service or self-hosting.
+
+Known limits:
+
+- The Project test runner authorizes the Project object alone and runs test targets with no authority context (bug `lagrange-images-rmty`). Until that contract is resolved, test execution stays inside an explicitly trusted host and isolated candidates.
+- A test case declared without an expected Value fails after a release install (bug `lagrange-images-dcsi`). Declare an explicit one.
+- The runner's report has no outcome kind. A target that raised is a failed result with no actual answer, named by its member key instead of its test name.
+- A managed install publishes no application globals. New source in an installed Image reaches an installed class by an ordinary send or an explicit capture.
+- An installation is not a working Project. The host builds one from the installed members and the roles the release gives them.
+
 ## Language boundary
 
 The image layer knows values, refs, shapes, identity, artifact relationships, history and the language-neutral Project convention. It does not define Smalltalk classes in the generic graph, Lisp packages, `nil`, method syntax, closure calling convention, package-manager semantics, Perspectives, windows or presentation behavior. Language personalities, interface adapters, toolchain providers and higher-level clients own those meanings.
