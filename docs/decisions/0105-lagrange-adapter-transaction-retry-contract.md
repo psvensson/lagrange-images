@@ -5,13 +5,25 @@ Status: proposed — design only and inactive. Nothing implements it. The adapte
 ## Context
 
 Beads `lagrange-images-ss0n` (this decision), `lagrange-images-c3tz` (the Core defects),
-`lagrange-images-j87h` (deterministic topology witnesses), `lagrange-images-f5kd` (earlier
-cutover refusals).
+`lagrange-images-j87h` (the topology interleavings and who tests them), `lagrange-images-f5kd`
+(earlier cutover refusals).
 
 The owner's instruction (2026-12-11), verbatim: "Design the future Images adapter
 transaction-retry contract, but do not activate it until Core supplies a verified retry-safe
 transaction outcome." and "Do not introduce retries for INTERNAL_ERROR,
 DISTRIBUTED_PARTICIPANT_FAILURE or deferred:true alone."
+
+The owner's architectural rule of the same day, sent to Core and shared with Images: "Users
+should express intent and policies, not orchestrate Lagrange's internal state machines."
+Images "should test ordinary application behaviour and documented outcomes, not manipulate or
+depend on the internal topology", and "should remain unaware of whether a particular operation
+triggered a partition split, a leadership transfer or some future storage-management
+mechanism". Testing has three layers: Core deterministic tests control the interleavings
+through Core's internal owner seams; Core-Images interaction tests run the actual application
+workload against a test-controlled Core environment whose privileged access is not reachable
+through the production API; Images public-contract tests exercise normal operations and
+externally visible outcomes. This contract is written to that rule: the adapter acts on an
+outcome Core declares and never on what caused it.
 
 ### What the adapter does today
 
@@ -158,9 +170,12 @@ Images requires three kinds of evidence, all tied to one exact Core main revisio
   split before or during PREPARE. Tests also show the pair is never produced once the commit
   point may have been reached. Core's change gate is green on R.
 - **(c) Images evidence at R.** R is pinned on Images main through the ordinary pin advance,
-  with the required lane green on the exact head (as in #399 and #403). Each `lagrange-images-j87h`
-  witness observes the declared outcome for its shape and records the transaction identity,
-  participant state, routing identity and epoch, leadership term and statement outcome.
+  with the required lane green on the exact head (as in #399 and #403). The Core-Images
+  interaction tests (the Images workload run in Core's test-controlled environment, tracked in
+  `lagrange-images-j87h`) show the declared outcome reaching the unchanged adapter for each
+  shape. Images' own tests assert only the declared outcome and the application-visible state;
+  they do not trigger, wait for or inspect a split, a leader change or any other internal
+  transition.
 
 The adapter holds a **closed, frozen allowlist**. Each entry records:
 
@@ -170,7 +185,7 @@ The adapter holds a **closed, frozen allowlist**. Each entry records:
 - `coreRevision` (R);
 - the Core contract text at R;
 - the Core tests and gate run at R;
-- the Images witness child and its receipt.
+- the Core-Images interaction test and its receipt at R.
 
 Rules for the allowlist:
 
@@ -375,9 +390,10 @@ is. There is no allowlist constant, no switch that is off, and no dormant code p
    COMMIT and unknown outcomes. Core's change gate is green on R.
 3. Images main pins R through the ordinary pin-only advance, with all required checks green on
    the exact head.
-4. The four witnesses `lagrange-images-j87h.1`-`.4` exist and run on the lab under the machine
-   lock, thermal gate and caps. Each shows the declared typed outcome for its shape on R. Before
-   activation they reproduce the abort and fail.
+4. The four interleavings of `lagrange-images-j87h.1`-`.4` are covered at R by Core's
+   deterministic tests and by the Core-Images interaction tests, which run the Images workload
+   in Core's test-controlled environment. Each shows the declared outcome for its shape.
+   Images triggers none of them.
 5. The stand-in proofs below are written. Each falsifier is shown to go red under its mutation.
 6. The owner explicitly approves activation, the bounds in decision 6 and the surfacing in
    decision 8.
@@ -429,9 +445,9 @@ The existing text of ADR 0032 is not edited.
 - **Existing proofs stay unchanged and green**: `test/guarded-publication.test.js`,
   `test/lagrange-backend.test.js` and the conformance suite.
 - **Real Core**:
-  - the j87h witnesses. Their files are owned by the real-Lagrange fixtures
-    (`fixtures/real-lagrange-*.js` plus a test under `test/`). After activation each shows one
-    committed outcome, at least two recorded attempts, and state and history exactly once;
+  - the Core-Images interaction tests for the j87h interleavings, hosted where Core and
+    Images agree (open; `lagrange-images-j87h`). After activation each shows one committed
+    outcome, at least two recorded attempts, and state and history exactly once;
   - the required lane `test/lagrange-backend-real.test.js` on the exact PR head;
   - repeated runs of the Life application witness `test/lagrange-application-real.test.js`,
     with its budgets and assertions unchanged. That witness exists today only on
@@ -502,8 +518,10 @@ Falsification. Apply each mutation alone; it must turn the named proof red.
    - it hides the topology events that Life must survive;
    - the composition owns no Core policy (`docs/ownership.md:134`).
 
-   Revisit only by an owner decision to make a witness trigger deterministic (j87h). Never as
-   production configuration, and never to qualify Life.
+   Revisit never from Images: by the owner's rule a policy "must describe a legitimate desired
+   operating condition, not provide a back door into an internal transition", and deliberate
+   interleavings belong to Core's test environment. Never as production configuration, and
+   never to qualify Life.
 8. **Extend deadlines or phase budgets.** Rejected by `docs/runbook.md:82-83`. Decision 6 fits
    inside the existing budgets. Revisit never as a way to absorb retries.
 9. **Land the mechanism now, with an empty allowlist or behind a flag.** Rejected: nothing on
