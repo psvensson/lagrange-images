@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   ACTIVATION_STACK_REPORT_V1,
   AuthorityError,
+  BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
   ConditionRuntime,
   OBJECT_READ_OPERATION,
@@ -100,6 +101,7 @@ test('authorizedInspectExecutionCondition captures unhandled and handled Smallta
     principal: 'debug-test',
     grants: [
       {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, unhandledEntryBlock.block.id)},
+      {operation: BLOCK_EXECUTE_OPERATION, resource: objectResource(imageId, unhandledEntryBlock.block.id)},
     ],
   });
 
@@ -151,6 +153,7 @@ test('authorizedInspectExecutionCondition captures unhandled and handled Smallta
     principal: 'debug-test',
     grants: [
       {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, handledEntryBlock.block.id)},
+      {operation: BLOCK_EXECUTE_OPERATION, resource: objectResource(imageId, handledEntryBlock.block.id)},
     ],
   });
 

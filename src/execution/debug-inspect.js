@@ -1,10 +1,25 @@
+import {AuthorityContext, AuthorityError} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
+import {requireObjectsInCanonicalOrder} from '../project/object-demands.js';
 import {canonicalizeValue, isObjectRef} from '../value/index.js';
 import {assertActivationRequest} from './activation-executor.js';
 import {ActivationCancelledError, ConditionRuntime, UnhandledConditionError} from './conditions.js';
 
 const ACTIVATION_STACK_REPORT_V1 = 'lagrange-activation-stack-report/v1';
 const CONDITION_INSPECTION_REPORT_V1 = 'lagrange-condition-inspection-report/v1';
+
+// ADR 0112: the authority to START one Block through `authorizedInspectExecutionCondition`.
+//
+// It is not `object/read`: reading a Block is not running it. The resource is the entry Block's
+// `objectResource(imageId, objectId)`, so a grant names exactly one Block. It is not a general
+// "send" or "execute" capability and it is not in `src/authority/`: image-native code never checks
+// it. Once the Block runs, its sends, slot writes and allocations need no grant (ADR 0046 decision
+// 10, ADR 0048 decision 10), so this grant is the effect boundary, as `project-test/execute` is
+// for a Project test entry (ADR 0104).
+const BLOCK_EXECUTE_OPERATION = 'block/execute';
+
+// The trusted helpers below read with no demand. The authorized seam passes its own `demandRead`.
+const NO_DEMAND = () => {};
 
 function resolveConditionRuntime(source) {
   if (!source) return null;
@@ -15,8 +30,11 @@ function resolveConditionRuntime(source) {
   return null;
 }
 
-function normalizeFrameEntry(entry, index) {
+// `receiverIdentityOnly` (ADR 0112): a receiver that is a ref is returned, as an identity. A
+// receiver that is an immediate Value is object state the run computed, so it is reported as null.
+function normalizeFrameEntry(entry, index, {receiverIdentityOnly = false} = {}) {
   const representation = entry?.representation ?? null;
+  const receiver = entry?.receiver ?? null;
   const executionLane = entry?.executionLane
     ?? (typeof representation === 'string' && representation.startsWith('wasm-function/') ? 'wasm' : 'neutral');
   return Object.freeze({
@@ -27,7 +45,7 @@ function normalizeFrameEntry(entry, index) {
     languageId: entry?.languageId ?? null,
     representation,
     executionLane,
-    receiver: entry?.receiver ?? null,
+    receiver: receiverIdentityOnly && !isObjectRef(receiver) ? null : receiver,
     selector: entry?.selector ?? null,
     definingBehavior: entry?.definingBehavior ?? null,
     ownsFrame: Boolean(entry?.ownsFrame),
@@ -40,7 +58,7 @@ function normalizeFrameEntry(entry, index) {
   });
 }
 
-function captureActivationStackReport(source = null) {
+function captureActivationStackReport(source = null, {receiverIdentityOnly = false} = {}) {
   let rawFrames = [];
   let runtime = null;
   if (Array.isArray(source)) {
@@ -59,7 +77,9 @@ function captureActivationStackReport(source = null) {
     }
   }
 
-  const frames = Object.freeze(rawFrames.map((entry, idx) => normalizeFrameEntry(entry, idx)));
+  const frames = Object.freeze(
+    rawFrames.map((entry, idx) => normalizeFrameEntry(entry, idx, {receiverIdentityOnly})),
+  );
   const languages = Object.freeze(
     [...new Set(frames.map((frame) => frame.languageId).filter((lang) => typeof lang === 'string' && lang.length > 0))]
       .sort(),
@@ -91,7 +111,11 @@ async function resolveRestartNameFromValue(images, value) {
   return String(value.value ?? '');
 }
 
-async function extractRestartsFromImagePairChain(images, headValue) {
+// Walks a restart alist: cell.indexed = [pair, next cell], pair.indexed = [name, handler target].
+// Every record is read only after `demandRead` was called with it (ADR 0112). A round is the set of
+// records the walk reads next; the whole round is demanded before any record of it is read. A
+// cell and a pair are rounds of one. A pair's name object and handler target are one round.
+async function extractRestartsFromImagePairChain(images, headValue, demandRead = NO_DEMAND) {
   if (!images || typeof images.getObject !== 'function' || !isObjectRef(headValue)) {
     return [];
   }
@@ -104,6 +128,7 @@ async function extractRestartsFromImagePairChain(images, headValue) {
     if (visited.has(key)) break;
     visited.add(key);
 
+    demandRead([cursor]);
     const cell = await images.getObject(cursor.imageId, cursor.objectId);
     if (!cell || !Array.isArray(cell.indexed) || cell.indexed.length < 2) {
       break;
@@ -111,13 +136,19 @@ async function extractRestartsFromImagePairChain(images, headValue) {
     const pairRef = cell.indexed[0];
     const nextRef = cell.indexed[1];
     if (isObjectRef(pairRef)) {
+      demandRead([pairRef]);
       const pairObj = await images.getObject(pairRef.imageId, pairRef.objectId);
       if (pairObj && Array.isArray(pairObj.indexed) && pairObj.indexed.length >= 2) {
         const rawName = pairObj.indexed[0];
         const handlerTarget = pairObj.indexed[1];
+        const readsTarget = isObjectRef(handlerTarget) && typeof images.getBlock === 'function';
+        demandRead([
+          ...(isObjectRef(rawName) ? [rawName] : []),
+          ...(readsTarget ? [handlerTarget] : []),
+        ]);
         const name = await resolveRestartNameFromValue(images, rawName);
         let blockRef = isObjectRef(handlerTarget) ? handlerTarget : null;
-        if (blockRef && typeof images.getBlock === 'function') {
+        if (readsTarget) {
           const maybeBlock = await images.getBlock(blockRef.imageId, blockRef.objectId);
           if (!maybeBlock) {
             const wrapperObj = await images.getObject(blockRef.imageId, blockRef.objectId);
@@ -147,6 +178,7 @@ async function listAvailableRestarts({
   conditionRuntime = null,
   restartList = null,
   restartBindingRef = null,
+  demandRead = NO_DEMAND,
 } = {}) {
   const results = [];
   const runtime = resolveConditionRuntime(conditionRuntime);
@@ -183,18 +215,19 @@ async function listAvailableRestarts({
       }
     }
   } else if (isObjectRef(restartList)) {
-    const chainEntries = await extractRestartsFromImagePairChain(images, restartList);
+    const chainEntries = await extractRestartsFromImagePairChain(images, restartList, demandRead);
     results.push(...chainEntries);
   }
 
   if (isObjectRef(restartBindingRef) && images && typeof images.getObject === 'function') {
+    demandRead([restartBindingRef]);
     const bindingObj = await images.getObject(restartBindingRef.imageId, restartBindingRef.objectId);
     const bindingValue = bindingObj?.slots?.['global-binding-value']
       ?? bindingObj?.slots?.['slot-value']
       ?? bindingObj?.slots?.value
       ?? null;
     if (isObjectRef(bindingValue)) {
-      const chainEntries = await extractRestartsFromImagePairChain(images, bindingValue);
+      const chainEntries = await extractRestartsFromImagePairChain(images, bindingValue, demandRead);
       results.push(...chainEntries);
     }
   }
@@ -209,6 +242,8 @@ async function captureConditionAndStackReport({
   images = null,
   restartList = null,
   restartBindingRef = null,
+  demandRead = NO_DEMAND,
+  receiverIdentityOnly = false,
 } = {}) {
   const runtime = resolveConditionRuntime(conditionRuntime);
   const snapshot = error?.conditionSnapshot ?? runtime?.lastSignalSnapshot?.() ?? null;
@@ -221,8 +256,8 @@ async function captureConditionAndStackReport({
   const handlerScopeId = snapshot?.handlerScopeId ?? null;
 
   const stackReport = snapshot?.frames
-    ? captureActivationStackReport(snapshot.frames)
-    : captureActivationStackReport(runtime);
+    ? captureActivationStackReport(snapshot.frames, {receiverIdentityOnly})
+    : captureActivationStackReport(runtime, {receiverIdentityOnly});
 
   const scopes = Object.freeze(
     snapshot?.scopes ?? runtime?.snapshotScopes?.() ?? [],
@@ -235,6 +270,7 @@ async function captureConditionAndStackReport({
     conditionRuntime: runtime,
     restartList,
     restartBindingRef,
+    demandRead,
   });
 
   return Object.freeze({
@@ -300,17 +336,28 @@ async function invokeCapturedRestart({
   });
 }
 
-function compareCanonicalResources(left, right) {
-  if (left.imageId !== right.imageId) return left.imageId.localeCompare(right.imageId);
-  return left.objectId.localeCompare(right.objectId);
-}
-
+// Run one prepared activation and report its condition, stack and restarts (ADR 0112).
+//
+//   admit    object/read on the entry Block and on `restartBindingRef`, in canonical order, then
+//            block/execute on the entry Block. All of it before the executor is entered: a caller
+//            without the execute grant runs nothing.
+//   run      under `authority`, the execution authority. It is REQUIRED: an issued authority
+//            context (it may hold no grants). Absent, null or not a context, the seam refuses with
+//            an AuthorityError before any demand, as ADR 0104 decision 4 does. The seam never
+//            substitutes the caller's authority or a trusted default.
+//   report   only after a condition or a cancellation. Every record read to list restarts is
+//            demanded with object/read before it is read. The chain is read after the run, because
+//            the run decides what the binding holds. A denial there is an AuthorityError for the
+//            whole call: no value and no report is returned. The run's effects stand.
+//
+// A frame names its Block, code, defining Behavior and a ref receiver by ref. A ref is an
+// identity; the seam reads none of those records. An immediate receiver Value is not returned.
 async function authorizedInspectExecutionCondition({
   images = null,
   executor,
   invocations = null,
   activation,
-  authority = null,
+  authority,
   restartBindingRef = null,
   signal = null,
   require,
@@ -322,28 +369,25 @@ async function authorizedInspectExecutionCondition({
     throw new TypeError('authorizedInspectExecutionCondition requires an ActivationExecutor');
   }
   assertActivationRequest(activation);
-
-  const demandedTargets = [
-    {imageId: activation.block.imageId, objectId: activation.block.objectId},
-  ];
-  if (restartBindingRef !== null) {
-    if (!isObjectRef(restartBindingRef)) {
-      throw new TypeError('restartBindingRef must be an unpinned ObjectRef or null');
-    }
-    demandedTargets.push({imageId: restartBindingRef.imageId, objectId: restartBindingRef.objectId});
+  if (restartBindingRef !== null && !isObjectRef(restartBindingRef)) {
+    throw new TypeError('restartBindingRef must be an unpinned ObjectRef or null');
   }
-  demandedTargets.sort(compareCanonicalResources);
-  const seenResources = new Set();
-  for (const target of demandedTargets) {
-    const resource = objectResource(target.imageId, target.objectId);
-    if (seenResources.has(resource)) continue;
-    seenResources.add(resource);
-    require({
-      operation: OBJECT_READ_OPERATION,
-      resource,
-    });
+  // Required, with no default (ADR 0104 decision 4). Refused as the authority owner refuses a
+  // missing context: an AuthorityError, before any demand, read or execution.
+  if (!(authority instanceof AuthorityContext)) {
+    throw new AuthorityError(
+      'authorizedInspectExecutionCondition requires an explicit execution authority: an issued authority context (it may hold no grants)',
+    );
   }
 
+  const demandRead = (identities) => requireObjectsInCanonicalOrder(require, OBJECT_READ_OPERATION, identities);
+  demandRead([activation.block, ...(restartBindingRef === null ? [] : [restartBindingRef])]);
+  require({
+    operation: BLOCK_EXECUTE_OPERATION,
+    resource: objectResource(activation.block.imageId, activation.block.objectId),
+  });
+
+  const frameOptions = {receiverIdentityOnly: true};
   const conditionRuntime = new ConditionRuntime();
   try {
     const value = await executor.execute(activation, {
@@ -357,6 +401,8 @@ async function authorizedInspectExecutionCondition({
         conditionRuntime,
         images: images ?? executor.images,
         restartBindingRef,
+        demandRead,
+        ...frameOptions,
       })
       : null;
     return Object.freeze({
@@ -364,7 +410,7 @@ async function authorizedInspectExecutionCondition({
       value,
       errorName: null,
       description: null,
-      stackReport: captureActivationStackReport(conditionRuntime),
+      stackReport: captureActivationStackReport(conditionRuntime, frameOptions),
       conditionReport,
       invocations,
     });
@@ -375,7 +421,10 @@ async function authorizedInspectExecutionCondition({
         value: null,
         errorName: 'ActivationCancelledError',
         description: error.message,
-        stackReport: captureActivationStackReport(error.frames?.length ? error.frames : conditionRuntime),
+        stackReport: captureActivationStackReport(
+          error.frames?.length ? error.frames : conditionRuntime,
+          frameOptions,
+        ),
         conditionReport: null,
         invocations,
       });
@@ -386,6 +435,8 @@ async function authorizedInspectExecutionCondition({
         error,
         images: images ?? executor.images,
         restartBindingRef,
+        demandRead,
+        ...frameOptions,
       });
       return Object.freeze({
         status: 'unhandled-condition',
@@ -403,6 +454,7 @@ async function authorizedInspectExecutionCondition({
 
 export {
   ACTIVATION_STACK_REPORT_V1,
+  BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
   authorizedInspectExecutionCondition,
   captureActivationStackReport,

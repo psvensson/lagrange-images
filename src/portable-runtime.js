@@ -43,6 +43,7 @@ import {DispatchRegistry, InvocationService} from './dispatch/invocation-service
 import {ActivationExecutor} from './execution/activation-executor.js';
 import {
   ACTIVATION_STACK_REPORT_V1,
+  BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
   authorizedInspectExecutionCondition,
   captureActivationStackReport,
@@ -707,6 +708,7 @@ export {
   putPackageArchiveArtifact,
   reusePrecompiledWasmArtifact,
   ACTIVATION_STACK_REPORT_V1,
+  BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
   authorizedInspectExecutionCondition,
   captureActivationStackReport,

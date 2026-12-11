@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   ACTIVATION_STACK_REPORT_V1,
   ActivationCancelledError,
+  BLOCK_EXECUTE_OPERATION,
   ConditionRuntime,
   OBJECT_READ_OPERATION,
   authorizedInspectExecutionCondition,
@@ -354,6 +355,10 @@ test('WASM resumable execution records live suspension/resumption metadata on st
       grants: [
         {
           operation: OBJECT_READ_OPERATION,
+          resource: objectResource(cancelAct.block.imageId, cancelAct.block.objectId),
+        },
+        {
+          operation: BLOCK_EXECUTE_OPERATION,
           resource: objectResource(cancelAct.block.imageId, cancelAct.block.objectId),
         },
       ],
