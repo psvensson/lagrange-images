@@ -91,6 +91,18 @@ upgrade calls before each read round and before the batch. The installation-stat
 its caller which records the head leads to through `beforeReachedRead`, and
 `ensureInstallationShapes` tells which Shapes it reads through `beforeRead`.
 
+### Cross-installation reuse
+
+The authorized seam refuses `reuseAcrossInstallations: true` with a `TypeError`, after demands 1
+and 2 and before any read, and does not forward the option. Finding candidates means listing the
+whole Image and reading every other installation; a caller's grants name records, not an Image.
+The trusted-host upgrade keeps the option. No test or lane used it through the authorized seam.
+
+The refusal follows the two head demands, not every demand, because the committed control ("without
+`object/write` on the installation head the upgrade is refused before any Image access") and two
+witnesses pass the option and expect an `AuthorityError` for a caller that lacks a head grant.
+The refusal is static either way and tells nothing about stored state.
+
 ### Record ids from the caller's crypto provider
 
 The seam keeps accepting the `crypto` option. An id minted for a new record is demanded for
@@ -105,6 +117,9 @@ Established, for the authorized upgrade:
 
 - Every `ImageService` read of a record is preceded by an `object/read` demand on that record.
 - Every record written was demanded for `object/write` before the first write.
+- The Image is not listed. A record of another installation is read only when it is in the
+  reference closure of an installed member target of the caller's own installation, and then it
+  is demanded like any other record of that closure.
 - The result and every error come from records the caller was demanded `object/read` on. An
   `AuthorityError` names the refused record: an id held by a record the caller could read, or an
   id minted for this call.
@@ -123,20 +138,19 @@ Not established:
   should exist is the grantor's policy. Not tested.
 - **Change after observation.** A record of a reused closure that changes after it was observed
   is not detected. Only a moved head is. The trusted-host upgrade behaves the same.
-- **Cross-installation reuse.** With `reuseAcrossInstallations: true` a caller that holds the
-  grants above still has the whole Image listed and other installations read with no demand.
+- **A designed cross-installation capability.** The option is refused, not replaced.
 - **Other seams.** `installManagedProjectRelease` has no authorized seam. Nothing else changed.
 
 ## Falsification
 
 `test/managed-upgrade-authority.test.js`. The ten original witnesses hold a caller with
 `object/write` on its head only; it is now refused at demand 2, so they cannot tell the later
-demands apart. Six tests added with the repair give the caller grants: the exact demand
+demands apart. Seven tests added with the repair give the caller grants: the exact demand
 sequence of a successful upgrade; each single missing grant; what a caller that may read the
-installation is told; a missing Shape; a head moved during the upgrade; and the closure reader.
+installation is told; a missing Shape; a head moved during the upgrade; the closure reader; and
+the refusal of `reuseAcrossInstallations` for a caller holding every grant.
 
-Each guard was removed in turn and the file run (lab), on the tree that also refuses
-`reuseAcrossInstallations` (the commit after this one):
+Each guard was removed in turn and the file run (lab):
 
 | Guard removed | Tests that went red |
 | --- | --- |
@@ -149,6 +163,7 @@ Each guard was removed in turn and the file run (lab), on the tree that also ref
 | Shape creation allowed under demands | 1: "a missing installation Shape is refused, not created" |
 | closure read from the Image instead of in demand rounds (step 6) | 3: exact grants, one missing grant, a head that moved |
 | batch write demand (step 7) | 3: exact grants, one missing grant, a head that moved |
+| refusal of `reuseAcrossInstallations` | 1: "(c) the authorized upgrade refuses reuseAcrossInstallations before any read" |
 | head demanded for reading before writing | 7, among them both controls |
 | closure reader serving a record that was not demanded | 1: "the reader of a demanded closure ... refuses any other read" |
 

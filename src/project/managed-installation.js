@@ -788,6 +788,16 @@ async function authorizedUpgradeManagedProjectRelease({
   demands.write(head);
   demands.read(head);
 
+  // Reuse across installations finds its candidates by listing the whole Image and reading every
+  // other Project's installation. A caller's grants name records, not an Image, so this seam
+  // refuses the option before any read and never forwards it. The trusted-host upgrade keeps it.
+  if (reuseAcrossInstallations) {
+    throw new TypeError(
+      'authorizedUpgradeManagedProjectRelease does not support reuseAcrossInstallations: '
+      + 'it would list the whole Image and read other installations under the caller\'s authority',
+    );
+  }
+
   return await upgradeManagedProjectReleaseInternal({
     images,
     targetImageId,
@@ -795,7 +805,6 @@ async function authorizedUpgradeManagedProjectRelease({
     material,
     expectedReleaseId,
     reuseUnchangedMembers,
-    reuseAcrossInstallations,
     provenance,
     crypto,
   }, demands);

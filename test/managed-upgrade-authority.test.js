@@ -557,3 +557,31 @@ test('the reader of a demanded closure serves the records that were demanded and
     await assert.rejects(reader.getRecord(DST, HEAD_B), {message: `refused ${DST}/${HEAD_B}`});
   });
 });
+
+test('(c) the authorized upgrade refuses reuseAcrossInstallations before any read, whatever the caller holds; the trusted-host upgrade keeps it', async () => {
+  await withFixture(async (fixture) => {
+    // Every grant of the upgrade, and object/read on every record of Project B's installation.
+    const everything = [
+      ...demandsOfUpgrade(fixture),
+      ...[HEAD_B, ...fixture.b.own.keys(), ...fixture.b.closure.keys()].map((id) => readOf(DST, id)),
+    ];
+    const seen = observe(fixture.runtime, everything);
+    const outcome = await upgrade(seen, fixture, {reuseAcrossInstallations: true, crypto: countingCrypto('new')});
+    assert.equal(outcome.error?.name, 'TypeError', `${outcome.error?.name}: ${outcome.error?.message}`);
+    assert.match(outcome.error.message, /reuseAcrossInstallations/);
+    // The two head demands and nothing else: no listing, no read, no write.
+    assert.deepEqual(seen.events, [{kind: 'demand', ...write(DST, HEAD_A)}, {kind: 'demand', ...readOf(DST, HEAD_A)}]);
+    assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength);
+
+    // The trusted host, which demands nothing, still reuses Project B's installed kernel.
+    const trusted = await upgradeManagedProjectRelease({
+      images: fixture.runtime.images,
+      targetImageId: DST,
+      release: fixture.a2.release,
+      material: fixture.a2.material,
+      reuseAcrossInstallations: true,
+    });
+    assert.deepEqual(trusted.provenance.reusedInstallations, [{projectId: B, releaseId: fixture.b1.release.releaseId}]);
+    assert.deepEqual(trusted.reusedMemberKeys, ['lib/kernel']);
+  });
+});
