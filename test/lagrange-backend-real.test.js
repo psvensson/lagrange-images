@@ -23,7 +23,10 @@ test('warm real Lagrange commits atomic state/history and installs/reuses kernel
       timeout: REAL_LAGRANGE_BUDGETS.child,
       killSignal: 'SIGKILL',
     });
-    t.diagnostic(JSON.stringify(readRealLagrangeReport(stdout, ['transaction', 'kernel'])));
+    const report = readRealLagrangeReport(stdout, ['transaction', 'kernel']);
+    t.diagnostic(JSON.stringify(report));
+    // Bead lagrange-images-btel step 1: the version-conflict observation, reported as data.
+    t.diagnostic(`version-conflict observation ${JSON.stringify(report.versionConflicts)}`);
   } catch (error) {
     const disposition = error.killed || error.code === 124 ? 'resource bound exhausted (inconclusive)' : 'proof failed';
     throw new Error(

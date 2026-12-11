@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {isDeepStrictEqual} from 'node:util';
 import {ImageService} from '../src/image/graph-image-service.js';
 import {proveGuardedPublication} from './guarded-publication-scenario.js';
 import {findSmalltalkKernel, installSmalltalkKernel} from '../src/language/smalltalk-kernel.js';
@@ -77,6 +78,81 @@ export async function proveTransaction(backend) {
   });
   await assertTransactionResult(backend);
   await proveGuardedPublication(backend);
+  return {versionConflicts: await observeVersionConflicts(backend)};
+}
+
+// Bead lagrange-images-btel, step 1: OBSERVE, as data, what a caller receives when the adapter's
+// own VersionConflictError is thrown inside its transaction. This records; it asserts nothing.
+const OBSERVED = 'version-conflict-observation';
+
+function ownField(error, field) {
+  return error !== null && typeof error === 'object' && Object.hasOwn(error, field) ? error[field] : '(absent)';
+}
+
+function summarizeError(value) {
+  if (value === null || value === '(absent)') return value;
+  return {name: value?.name ?? null, code: value?.code ?? null, message: String(value?.message).slice(0, 200)};
+}
+
+async function observeRejection(backend, operation, keys) {
+  const read = async () => {
+    const values = [];
+    for (const key of keys) values.push(await backend.get(OBSERVED, key));
+    return values;
+  };
+  const before = await read();
+  // Capture the exact instance the transaction callback rejects with, for every path that
+  // reaches the adapter's transaction (backend.put delegates to this.transaction).
+  const original = backend.transaction;
+  let thrown;
+  backend.transaction = (work) => original.call(backend, async (transaction) => {
+    try {
+      return await work(transaction);
+    } catch (error) {
+      thrown = error;
+      throw error;
+    }
+  });
+  let rejected = false;
+  let rejection;
+  try {
+    await operation();
+  } catch (error) {
+    rejected = true;
+    rejection = error;
+  } finally {
+    backend.transaction = original;
+  }
+  return {
+    rejected,
+    name: rejected ? rejection?.name ?? null : null,
+    code: ownField(rejection, 'code'),
+    operation: ownField(rejection, 'operation'),
+    deferred: ownField(rejection, 'deferred'),
+    rollbackError: summarizeError(ownField(rejection, 'rollbackError')),
+    thrownName: thrown?.name ?? null,
+    rejectionIsThrown: rejected && thrown !== undefined && rejection === thrown,
+    causeIsThrown: rejected && thrown !== undefined && rejection?.cause === thrown,
+    recordUnchanged: isDeepStrictEqual(await read(), before),
+  };
+}
+
+export async function observeVersionConflicts(backend) {
+  const original = await backend.put(OBSERVED, 'existing', {value: 'original'}, {expectedVersion: 0});
+  return {
+    existingRecord: await observeRejection(backend,
+      () => backend.put(OBSERVED, 'existing', {value: 'stale'}, {expectedVersion: 0}), ['existing']),
+    absentRecord: await observeRejection(backend,
+      () => backend.put(OBSERVED, 'absent', {value: 'stale'}, {expectedVersion: 1}), ['absent']),
+    callerTransaction: await observeRejection(backend, () => backend.transaction(async (transaction) => {
+      await transaction.put(OBSERVED, 'staged', {value: 'staged'}, {expectedVersion: 0});
+      await transaction.put(OBSERVED, 'existing', {value: 'stale'}, {expectedVersion: original._version + 1});
+    }), ['existing', 'staged']),
+    arbitraryCallbackError: await observeRejection(backend, () => backend.transaction(async (transaction) => {
+      await transaction.put(OBSERVED, 'arbitrary', {value: 'staged'}, {expectedVersion: 0});
+      throw new Error('observed arbitrary callback failure');
+    }), ['arbitrary']),
+  };
 }
 
 export async function assertTransactionResult(backend) {
