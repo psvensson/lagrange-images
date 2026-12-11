@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  IMAGE_HISTORY_READ_OPERATION,
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
   authorizedDiffBranches,
@@ -10,6 +11,7 @@ import {
   createBranch,
   createProject,
   createRuntime,
+  imageResource,
   objectResource,
   projectObjectId,
 } from '../src/runtime.js';
@@ -27,6 +29,9 @@ const PROJECT = `q\0${branchObjectId('right')}`;
 
 const read = (imageId, objectId) => ({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)});
 const write = (imageId, objectId) => ({operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, objectId)});
+// The seams also demand the history of each Image they reconstruct, after the object demands
+// (ADR 0107; test/branch-history-authority.test.js).
+const history = (imageId) => ({operation: IMAGE_HISTORY_READ_OPERATION, resource: imageResource(imageId)});
 
 async function withFixture(body) {
   const runtime = await createRuntime({backend: {mode: 'mock'}});
@@ -79,6 +84,8 @@ const projectBranchDemands = [
   read(LEFT_IMAGE, projectObjectId(PROJECT)),
   read(RIGHT_IMAGE, branchObjectId('right')),
   read(RIGHT_IMAGE, projectObjectId(PROJECT)),
+  history(LEFT_IMAGE),
+  history(RIGHT_IMAGE),
 ];
 
 const diffProjectBranches = (seen) => authorizedDiffProjectBranches({
@@ -128,7 +135,12 @@ test('authorizedDiffProjectBranches refuses a caller without the right branch he
 
 test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pair once, sorted, before any read', async () => {
   await withFixture(async (runtime) => {
-    const diffDemands = [read(LEFT_IMAGE, branchObjectId('left')), read(RIGHT_IMAGE, branchObjectId('right'))];
+    const diffDemands = [
+      read(LEFT_IMAGE, branchObjectId('left')),
+      read(RIGHT_IMAGE, branchObjectId('right')),
+      history(LEFT_IMAGE),
+      history(RIGHT_IMAGE),
+    ];
     const diffSeen = observe(runtime, diffDemands);
     await authorizedDiffBranches({
       images: diffSeen.images,
@@ -142,7 +154,7 @@ test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pa
     diffSeen.assertDemandsPrecedeReads();
 
     // The same branch named twice in one Image is one demand.
-    const sameSeen = observe(runtime, [read(LEFT_IMAGE, branchObjectId('left'))]);
+    const sameSeen = observe(runtime, [read(LEFT_IMAGE, branchObjectId('left')), history(LEFT_IMAGE)]);
     await authorizedDiffBranches({
       images: sameSeen.images,
       imageId: LEFT_IMAGE,
@@ -150,12 +162,14 @@ test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pa
       targetBranch: 'left',
       require: sameSeen.require,
     });
-    assert.deepEqual(sameSeen.demands(), [read(LEFT_IMAGE, branchObjectId('left'))]);
+    assert.deepEqual(sameSeen.demands(), [read(LEFT_IMAGE, branchObjectId('left')), history(LEFT_IMAGE)]);
 
     // The same branch name in two Images is two demands; the base repeats the target and is one.
     const mergeDemands = [
       read(LEFT_IMAGE, branchObjectId('left')),
       read(RIGHT_IMAGE, branchObjectId('left')),
+      history(LEFT_IMAGE),
+      history(RIGHT_IMAGE),
     ];
     await createBranch({images: runtime.images, imageId: RIGHT_IMAGE, name: 'left'});
     const mergeSeen = observe(runtime, mergeDemands);
@@ -172,17 +186,18 @@ test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pa
     assert.deepEqual(mergeSeen.demands(), mergeDemands);
     mergeSeen.assertDemandsPrecedeReads();
 
-    // Applying adds the write demand on the target branch head, after every read demand.
-    const applySeen = observe(runtime, [...mergeDemands, write(LEFT_IMAGE, branchObjectId('left'))]);
-    await authorizedMergeBranches({
+    // Applying demands the write on the target branch head before any read, and refuses there.
+    // The record writes an apply also demands are proven in test/branch-history-authority.test.js.
+    const applySeen = observe(runtime, mergeDemands);
+    await assert.rejects(authorizedMergeBranches({
       images: applySeen.images,
       imageId: LEFT_IMAGE,
       sourceBranch: 'left',
       sourceImageId: RIGHT_IMAGE,
       targetBranch: 'left',
       require: applySeen.require,
-    });
+    }), {name: 'AuthorityError'});
     assert.deepEqual(applySeen.demands(), [...mergeDemands, write(LEFT_IMAGE, branchObjectId('left'))]);
-    applySeen.assertDemandsPrecedeReads();
+    assert.deepEqual(applySeen.reads(), []);
   });
 });

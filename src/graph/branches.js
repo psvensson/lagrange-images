@@ -7,7 +7,7 @@ import {
 } from '../object/version-token.js';
 import {ensureShape} from './ensure-records.js';
 import {diffImageRecords, reconstructImageRecordsAtFrontier} from './diff.js';
-import {applyImageMerge, mergeImageRecords, rehomeRecordToImage} from './merge.js';
+import {applyImageMerge, mergeImageRecords, mergePlanRecordsToWrite, rehomeRecordToImage} from './merge.js';
 
 const IMAGE_BRANCH_DESCRIPTOR_V1 = 'lagrange-image-branch/v1';
 const BRANCH_HEAD_SHAPE_ID = 'lagrange-branch/head-shape/v1';
@@ -577,11 +577,15 @@ async function mergeBranches({
   resolutions = {},
   allowConflicts = false,
   apply = true,
+  beforeApply = null,
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(sourceBranch, 'sourceBranch');
   requiredText(sourceImageId, 'sourceImageId');
   requiredText(targetBranch, 'targetBranch');
+  if (beforeApply !== null && typeof beforeApply !== 'function') {
+    throw new TypeError('beforeApply must be a function');
+  }
 
   const targetEntry = await getBranch({images, imageId, name: targetBranch});
   if (!targetEntry) {
@@ -659,7 +663,10 @@ async function mergeBranches({
     });
   }
 
-  const headBeforeApply = normalizeRevisionNumber(
+  // From here on the plan is fixed. What is applied is this plan, made from the branch heads and
+  // frontiers read above, and it is bound to the target state it was made for (ADR 0107): the
+  // target branch head as it was read, and the Image head the fast-forward decision is made on.
+  const observedHead = normalizeRevisionNumber(
     await images.frontier(imageId),
     'image head frontier',
   );
@@ -667,7 +674,32 @@ async function mergeBranches({
     sourceImageId === imageId
     && baseRev === targetRev
     && sourceRev >= targetRev
-    && headBeforeApply === sourceRev;
+    && observedHead === sourceRev;
+
+  // Everything the apply may mutate, told to the caller before the first mutation. A throw from
+  // `beforeApply` leaves the target untouched.
+  if (beforeApply !== null) {
+    await beforeApply(Object.freeze({
+      imageId,
+      fastForward: isPureFastForward,
+      branchHeadId: branchObjectId(targetBranch),
+      writeIds: Object.freeze(isPureFastForward ? [] : mergePlanRecordsToWrite(mergePlan).map((record) => record.id)),
+      removeIds: Object.freeze(isPureFastForward ? [] : [...mergePlan.removedIds]),
+    }));
+  }
+
+  // Still nothing written. A target Image that moved since it was observed is not the state this
+  // plan was made for: refuse, do not apply the plan to another state or switch between the
+  // fast-forward and the record-writing path. The target branch head is a record of this Image,
+  // so an advance of the target branch moves the Image head too and is refused here; the final
+  // advance below is also conditional on the branch head version that was read for the plan.
+  const currentHead = normalizeRevisionNumber(await images.frontier(imageId), 'image head frontier');
+  if (currentHead !== observedHead) {
+    throw new BranchConflictError(
+      `image ${imageId} changed while the merge of ${sourceBranch} into branch ${targetBranch} was prepared`,
+      {branchName: targetBranch, currentRevision: currentHead, targetRevision: observedHead},
+    );
+  }
 
   if (isPureFastForward) {
     const advanced = await advanceBranch({
@@ -675,6 +707,7 @@ async function mergeBranches({
       imageId,
       name: targetBranch,
       toFrontier: {imageId, revision: sourceRev},
+      expectedVersionToken: targetEntry.versionToken,
     });
     return Object.freeze({
       clean: true,
@@ -707,6 +740,7 @@ async function mergeBranches({
     imageId,
     name: targetBranch,
     toFrontier: postMergeFrontier,
+    expectedVersionToken: targetEntry.versionToken,
     allowNonFastForward: true,
   });
 
