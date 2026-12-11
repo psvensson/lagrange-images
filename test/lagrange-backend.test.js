@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   LAGRANGE_IMAGE_TABLES,
   LagrangeBackend,
+  StreamRevisionConflictError,
   VersionConflictError,
 } from '../src/backend/index.js';
 import {ImageService} from '../src/image/graph-image-service.js';
@@ -104,10 +105,45 @@ test('Lagrange backend transaction handles expire after callback settlement', as
   }
 });
 
+// The public application-database error real Core returns for a transaction callback that
+// rejected before commit, once its one ROLLBACK has completed (ADR 0032 amendments). This is
+// the only envelope the adapter may take a contract conflict out of.
+function completedRollbackEnvelope(cause) {
+  return {name: 'ApplicationDatabaseError', code: 'QUERY_FAILED', operation: 'query', deferred: false, rollbackError: null, cause};
+}
+
+function envelopeError(message, {cause, ...fields}) {
+  return Object.assign(new Error(message, {cause}), fields);
+}
+
+// A SQLite runtime whose transaction rejects the way `reject(original)` says instead of
+// rethrowing the callback's error. This emulates Core's envelopes at the adapter's translation
+// boundary only; it is NOT physical Core rollback, and the stand-in itself stays unwrapped.
+function envelopingRuntime(reject) {
+  const sqlite = createSqliteApplicationRuntime();
+  const seen = {};
+  const runtime = {
+    ...sqlite,
+    openApplicationDatabase(...args) {
+      const database = sqlite.openApplicationDatabase(...args);
+      return {
+        ...database,
+        async transaction(work) {
+          try {
+            return await database.transaction(work);
+          } catch (original) {
+            seen.original = original;
+            seen.envelope = envelopeError(original.message, reject(original));
+            throw seen.envelope;
+          }
+        },
+      };
+    },
+  };
+  return {runtime, seen};
+}
+
 test('SQL adapter preserves only its exact contract conflict after a completed rollback', async () => {
-  // Emulate the public application-database error envelope real Core returns for a rejected
-  // transaction callback (ADR 0032 amendments) on the SQLite adapter. This tests the adapter's
-  // error translation, NOT physical Core rollback.
   const staleAppend = (backend) => backend.transaction(async (tx) => {
     await tx.put('guarded-records', 'uncommitted', {value: 7}, {expectedVersion: 0});
     await tx.appendAtRevision('guarded-stream', 0, {type: 'stale'});
@@ -123,58 +159,64 @@ test('SQL adapter preserves only its exact contract conflict after a completed r
     throw error();
   });
   const cases = [
-    {thrown: 'StreamRevisionConflictError', recovered: true, run: staleAppend},
-    {thrown: 'VersionConflictError', recovered: true, run: stalePutAfterStagedWrite},
-    {thrown: 'VersionConflictError', recovered: true, run: staleDirectPut},
-    {thrown: 'VersionConflictError', recovered: true, run: directPutExpectingAbsentRecord},
+    {thrown: 'StreamRevisionConflictError', contractConflict: true, run: staleAppend},
+    {thrown: 'VersionConflictError', contractConflict: true, run: stalePutAfterStagedWrite},
+    {thrown: 'VersionConflictError', contractConflict: true, run: staleDirectPut},
+    {thrown: 'VersionConflictError', contractConflict: true, run: directPutExpectingAbsentRecord},
     // Neither an unrelated callback error nor a lookalike that merely carries the name leaves
     // the envelope, even after a completed rollback.
-    {thrown: 'Error', recovered: false, run: rejectAfterStagedWrite(() => new Error('unrelated callback failure'))},
+    {thrown: 'Error', contractConflict: false, run: rejectAfterStagedWrite(() => new Error('unrelated callback failure'))},
     {
       thrown: 'VersionConflictError',
-      recovered: false,
+      contractConflict: false,
       run: rejectAfterStagedWrite(() => Object.assign(new Error('lookalike'), {name: 'VersionConflictError'})),
     },
   ];
-  for (const {thrown, recovered, run} of cases) {
-    for (const disposition of ['rolled-back', 'rollback-failed', 'different-cause', 'unknown-outcome']) {
-      const sqlite = createSqliteApplicationRuntime();
-      let envelope;
-      let original;
-      const runtime = {
-        ...sqlite,
-        openApplicationDatabase(...args) {
-          const database = sqlite.openApplicationDatabase(...args);
-          return {
-            ...database,
-            async transaction(work) {
-              try {
-                return await database.transaction(work);
-              } catch (cause) {
-                original = cause;
-                envelope = Object.assign(new Error(cause.message, {
-                  cause: disposition === 'different-cause' ? new Error(cause.message) : cause,
-                }), {
-                  name: 'ApplicationDatabaseError',
-                  code: disposition === 'unknown-outcome' ? 'COMMIT_OUTCOME_UNKNOWN' : 'QUERY_FAILED',
-                  operation: 'query',
-                  deferred: false,
-                  rollbackError: disposition === 'rollback-failed' ? new Error('injected rollback failure envelope') : null,
-                });
-                throw envelope;
-              }
-            },
-          };
-        },
-      };
+  // Negative controls (Bead lagrange-images-zl7n). The first seven differ from the
+  // completed-rollback envelope in exactly one field, so each condition the adapter checks is
+  // refuted on its own. The last two are the whole shapes Core `fdfeb23` builds for a failed
+  // ROLLBACK and for a COMMIT that may have passed its commit point.
+  const envelopes = {
+    'completed rollback': {recoverable: true, reject: (original) => completedRollbackEnvelope(original)},
+    'another error name': {reject: (original) => ({...completedRollbackEnvelope(original), name: 'Error'})},
+    'outcome-unknown code': {reject: (original) => ({...completedRollbackEnvelope(original), code: 'TRANSACTION_OUTCOME_UNKNOWN'})},
+    'commit operation': {reject: (original) => ({...completedRollbackEnvelope(original), operation: 'commit'})},
+    'deferred': {reject: (original) => ({...completedRollbackEnvelope(original), deferred: true})},
+    'rollback failure reported': {
+      reject: (original) => ({...completedRollbackEnvelope(original), rollbackError: new Error('injected rollback failure')}),
+    },
+    'a different cause': {reject: (original) => completedRollbackEnvelope(new Error(original.message))},
+    // The same class and the same fields, but not the instance the callback rejected with.
+    'an equal copy as cause': {
+      reject: (original) => completedRollbackEnvelope(Object.defineProperties(
+        Object.create(Object.getPrototypeOf(original)), Object.getOwnPropertyDescriptors(original),
+      )),
+    },
+    'Core failed rollback': {
+      reject: (original) => ({
+        ...completedRollbackEnvelope(envelopeError(original.message, completedRollbackEnvelope(original))),
+        rollbackError: envelopeError('rollback broke', {...completedRollbackEnvelope(null), operation: 'rollback'}),
+      }),
+    },
+    'Core uncertain commit': {
+      reject: () => ({
+        ...completedRollbackEnvelope(Object.freeze({code: null, message: 'transport lost', stage: null})),
+        code: 'TRANSACTION_OUTCOME_UNKNOWN',
+        operation: 'commit',
+      }),
+    },
+  };
+  for (const {thrown, contractConflict, run} of cases) {
+    for (const [envelopeName, {recoverable = false, reject}] of Object.entries(envelopes)) {
+      const {runtime, seen} = envelopingRuntime(reject);
       const backend = new LagrangeBackend({runtime});
       await backend.start();
       try {
         await backend.append('guarded-stream', {type: 'original'});
         const existing = await backend.put('guarded-records', 'existing', {value: 'original'}, {expectedVersion: 0});
         await assert.rejects(run(backend), (error) => {
-          assert.equal(original.name, thrown);
-          assert.equal(error, recovered && disposition === 'rolled-back' ? original : envelope, `${thrown} ${disposition}`);
+          assert.equal(seen.original.name, thrown);
+          assert.equal(error, contractConflict && recoverable ? seen.original : seen.envelope, `${thrown}, ${envelopeName}`);
           return true;
         });
         // SQLite actually rolled back in all cases. The synthetic envelopes only
@@ -185,6 +227,86 @@ test('SQL adapter preserves only its exact contract conflict after a completed r
       } finally {
         await backend.stop();
       }
+    }
+  }
+});
+
+test('SQL adapter reports an earlier failed statement, not a conflict the callback rejects with later', async () => {
+  // Core dooms a transaction at its FIRST failure even when the callback catches it, and
+  // rejects with that statement's error after the rollback; an exception the callback throws
+  // afterwards appears nowhere in the rejection (Core architecture/application-database-sessions.md,
+  // "Transaction state machine"). The statement failure below has every field of the
+  // completed-rollback envelope, so only the identity of `cause` separates the two.
+  for (const conflict of [
+    () => new VersionConflictError({collection: 'guarded-records', key: 'existing', expectedVersion: 0, actualVersion: 1}),
+    () => new StreamRevisionConflictError({stream: 'guarded-stream', expectedRevision: 0, actualRevision: 1}),
+  ]) {
+    const sqlite = createSqliteApplicationRuntime();
+    let statementFailure;
+    let thrown;
+    const runtime = {
+      ...sqlite,
+      openApplicationDatabase(...args) {
+        const database = sqlite.openApplicationDatabase(...args);
+        return {
+          ...database,
+          async transaction(work) {
+            let failInsert = true;
+            let first = null;
+            try {
+              return await database.transaction((transaction) => work({
+                async query(sql, params) {
+                  if (first) throw first;
+                  if (failInsert && sql.startsWith('INSERT')) {
+                    first = envelopeError('Application database query failed', completedRollbackEnvelope(
+                      Object.freeze({code: 'INJECTED_STORAGE_FAILURE', message: 'injected storage failure'}),
+                    ));
+                    statementFailure = first;
+                    throw first;
+                  }
+                  return await transaction.query(sql, params);
+                },
+              }));
+            } catch (error) {
+              if (first) throw first;
+              throw error;
+            } finally {
+              failInsert = false;
+            }
+          },
+        };
+      },
+    };
+    const backend = new LagrangeBackend({runtime});
+    await backend.start();
+    try {
+      await assert.rejects(backend.transaction(async (tx) => {
+        await assert.rejects(tx.put('guarded-records', 'uncommitted', {value: 7}, {expectedVersion: 0}));
+        thrown = conflict();
+        throw thrown;
+      }), (error) => {
+        assert.ok(statementFailure, 'the injected statement failure was reached');
+        assert.equal(error, statementFailure, `${thrown.name}: the storage failure is what the caller receives`);
+        assert.notEqual(error.cause, thrown);
+        return true;
+      });
+    } finally {
+      await backend.stop();
+    }
+  }
+});
+
+test('contract conflicts carry none of the fields Core reads from a callback error', () => {
+  // By code reading of Core `fdfeb23` (Bead lagrange-images-zl7n), the envelope's code, operation
+  // and deferred are taken from the callback error's own errorCode|code, operation and
+  // deferRetry|deferred. A conflict class that gained one of them would stop arriving in the
+  // completed-rollback envelope on real Core, and only the real lane would show it.
+  for (const conflict of [
+    new VersionConflictError({collection: 'c', key: 'k', expectedVersion: 0, actualVersion: 1}),
+    new StreamRevisionConflictError({stream: 's', expectedRevision: 0, actualRevision: 1}),
+  ]) {
+    for (const field of ['errorCode', 'code', 'operation', 'deferRetry', 'deferred']) {
+      assert.equal(field in conflict, false, `${conflict.name} carries ${field}`);
     }
   }
 });
