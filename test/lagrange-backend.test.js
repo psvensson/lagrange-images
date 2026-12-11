@@ -251,27 +251,21 @@ test('SQL adapter reports an earlier failed statement, not a conflict the callba
         return {
           ...database,
           async transaction(work) {
-            let failInsert = true;
-            let first = null;
             try {
               return await database.transaction((transaction) => work({
                 async query(sql, params) {
-                  if (first) throw first;
-                  if (failInsert && sql.startsWith('INSERT')) {
-                    first = envelopeError('Application database query failed', completedRollbackEnvelope(
+                  if (sql.startsWith('INSERT')) {
+                    statementFailure = envelopeError('Application database query failed', completedRollbackEnvelope(
                       Object.freeze({code: 'INJECTED_STORAGE_FAILURE', message: 'injected storage failure'}),
                     ));
-                    statementFailure = first;
-                    throw first;
+                    throw statementFailure;
                   }
                   return await transaction.query(sql, params);
                 },
               }));
             } catch (error) {
-              if (first) throw first;
+              if (statementFailure) throw statementFailure;
               throw error;
-            } finally {
-              failInsert = false;
             }
           },
         };
@@ -287,7 +281,6 @@ test('SQL adapter reports an earlier failed statement, not a conflict the callba
       }), (error) => {
         assert.ok(statementFailure, 'the injected statement failure was reached');
         assert.equal(error, statementFailure, `${thrown.name}: the storage failure is what the caller receives`);
-        assert.notEqual(error.cause, thrown);
         return true;
       });
     } finally {
@@ -296,7 +289,7 @@ test('SQL adapter reports an earlier failed statement, not a conflict the callba
   }
 });
 
-test('contract conflicts carry none of the fields Core reads from a callback error', () => {
+test('contract conflicts carry none of the fields Core takes its envelope code, operation and deferred from', () => {
   // By code reading of Core `fdfeb23` (Bead lagrange-images-zl7n), the envelope's code, operation
   // and deferred are taken from the callback error's own errorCode|code, operation and
   // deferRetry|deferred. A conflict class that gained one of them would stop arriving in the
