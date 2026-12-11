@@ -83,21 +83,27 @@ side changed: the apply writes onto the Image's current state, not onto the targ
 frontier, so it can rewrite them.
 
 The graph owner lists the mutations. `mergeBranches` takes an optional `beforeApply` callback and
-calls it once with the target branch head id, the record ids it will write and the ids it will
-remove, after planning and before the first mutation. The listing and the apply read the same
-function (`mergePlanRecordsToWrite`). The authorized seam supplies the demands. There is one
-merge implementation, and a throw from the callback leaves the target untouched.
+calls it once with the record ids it will write and the ids it will remove, after planning and
+before the first mutation. The listing and the apply use the same lists: the writes come from one
+function (`mergePlanRecordsToWrite`) and the removals from one array. The authorized seam supplies
+the demands. There is one merge implementation, and a throw from the callback leaves the target
+untouched.
 
 ### 4. The authorized plan is the applied plan
 
 The plan is computed once, from the branch heads and frontiers read for it. It is not recomputed
 after authorization, so a source branch that advances meanwhile adds nothing to the merge.
 
-Before the first mutation `mergeBranches` reads the target Image's head revision again. If it
-moved since the plan was made, the merge is refused with `BranchConflictError` and nothing is
-written. The target branch head is a record of that Image, so an advance of the target branch is
-refused the same way. The final branch advance is also conditional on the branch head version
-read for the plan, so it cannot replace an advance made after the merge began writing.
+`mergeBranches` reads the target Image's head revision before anything the plan is made from,
+and again just before the first mutation. Every write to the target Image appends to its history
+and moves that revision. If it moved, during planning or during authorization, the merge is
+refused with `BranchConflictError` and nothing is written. A branch head is a record of its
+Image, so an advance of the target branch, of the base branch or of a source branch in the same
+Image is refused the same way. A source branch in another Image may advance freely: the plan was
+made from the frontier read for it.
+
+The final branch advance is also conditional on the branch head version read for the plan, so it
+cannot replace an advance made after the merge began writing.
 
 ## Consequences
 

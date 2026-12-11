@@ -104,7 +104,17 @@ function observe(runtime, grants, {onDemand = null, onAccess = null} = {}) {
         // A concurrent writer started by an earlier demand finishes before the next access.
         await Promise.all(pending.splice(0));
         if (onAccess) await onAccess({method: String(property), mutating: MUTATING.test(String(property))});
-        events.push({kind: 'access', method: String(property), mutating: MUTATING.test(String(property))});
+        // The record ids a call names: the second argument is an id, a record with an id, or a
+        // list of ids.
+        const named = args[1];
+        const ids = Array.isArray(named) ? named : [typeof named === 'string' ? named : named?.id ?? null];
+        events.push({
+          kind: 'access',
+          method: String(property),
+          mutating: MUTATING.test(String(property)),
+          imageId: args[0],
+          ids,
+        });
         return await value.apply(target, args);
       };
     },
@@ -119,6 +129,23 @@ function observe(runtime, grants, {onDemand = null, onAccess = null} = {}) {
     demands,
     accesses: () => events.filter((event) => event.kind === 'access'),
     mutations: () => events.filter((event) => event.kind === 'access' && event.mutating),
+    // Every record a mutating call names had `object/write` demanded on it before the call.
+    assertEveryMutationWasDemanded() {
+      const demanded = new Set();
+      for (const event of events) {
+        if (event.kind === 'demand') {
+          if (event.operation === OBJECT_WRITE_OPERATION) demanded.add(event.resource);
+        } else if (event.mutating) {
+          for (const id of event.ids) {
+            assert.equal(typeof id, 'string', `${event.method} does not name its record`);
+            assert.ok(
+              demanded.has(objectResource(event.imageId, id)),
+              `${event.method} wrote ${JSON.stringify(event.imageId)}/${JSON.stringify(id)} without a write demand on it`,
+            );
+          }
+        }
+      }
+    },
     // Every demand of `operations` precedes the first access (or the first mutating access).
     assertDemandsPrecede(operations, {mutatingOnly = false} = {}) {
       const first = events.findIndex((event) => event.kind === 'access' && (!mutatingOnly || event.mutating));
@@ -311,6 +338,8 @@ test('a merge plan demands the base branch head only when it reads it, and write
     const explicit = observe(runtime, without(MERGE_READS, read(MAIN, head('base'))));
     await merge(explicit, {apply: false, baseFrontier: base});
     assert.deepEqual(explicit.demands(), without(MERGE_READS, read(MAIN, head('base'))));
+    assert.ok(!explicit.accesses().some((event) => event.ids.includes(head('base'))), 'the base head is not read');
+    assert.ok(seen.accesses().some((event) => event.ids.includes(head('base'))), 'the base head is read when it is the base');
   });
 });
 
@@ -323,6 +352,7 @@ test('a granted merge demands every write before its first mutation and applies 
     seen.assertDemandsPrecede([OBJECT_READ_OPERATION, IMAGE_HISTORY_READ_OPERATION]);
     seen.assertDemandsPrecede([OBJECT_WRITE_OPERATION], {mutatingOnly: true});
     assert.ok(seen.mutations().length > 0);
+    seen.assertEveryMutationWasDemanded();
     const state = await targetState(runtime);
     assert.deepEqual(
       {change: state.change, fresh: state.fresh, drop: state.drop},
@@ -402,39 +432,83 @@ test('a source branch that advances during authorization does not broaden the me
   });
 });
 
-test('a target Image that changes during authorization refuses the merge with nothing written', async () => {
-  await withFixture(async (runtime) => {
-    const {images} = runtime;
-    const concurrent = whileAuthorizing(() => images.putObject(MAIN, note(MAIN, 'intruder', 'main-intruder')));
-    const seen = observe(runtime, MERGE_GRANTS, {onDemand: concurrent.onDemand});
-    await assert.rejects(() => merge(seen), {name: 'BranchConflictError'});
-    assert.equal(concurrent.fired, true);
-    assert.deepEqual(seen.mutations(), [], 'the merge wrote nothing');
-    const state = await targetState(runtime);
-    assert.deepEqual({change: state.change, fresh: state.fresh, drop: state.drop}, {change: 'base-change', fresh: null, drop: 'base-drop'});
+// Another writer changes the target while the merge is prepared: during planning, at the merge's
+// first history read (after it has read the target branch head), or during authorization. Either
+// way the plan no longer describes the target, and the merge is refused before it writes.
+for (const [moment, hooks] of [
+  ['planning', (writer) => {
+    const state = {fired: false};
+    state.options = {
+      onAccess: async ({method}) => {
+        if (state.fired || method !== 'history') return;
+        state.fired = true;
+        await writer();
+      },
+    };
+    return state;
+  }],
+  ['authorization', (writer) => {
+    const state = whileAuthorizing(writer);
+    state.options = {onDemand: state.onDemand};
+    return state;
+  }],
+]) {
+  test(`a target Image that changes during ${moment} refuses the merge with nothing written`, async () => {
+    await withFixture(async (runtime) => {
+      const {images} = runtime;
+      const concurrent = hooks(() => images.putObject(MAIN, note(MAIN, 'intruder', 'main-intruder')));
+      const seen = observe(runtime, MERGE_GRANTS, concurrent.options);
+      await assert.rejects(() => merge(seen), {name: 'BranchConflictError'});
+      assert.equal(concurrent.fired, true);
+      assert.deepEqual(seen.mutations(), [], 'the merge wrote nothing');
+      const state = await targetState(runtime);
+      assert.deepEqual({change: state.change, fresh: state.fresh, drop: state.drop}, {change: 'base-change', fresh: null, drop: 'base-drop'});
+    });
   });
-});
 
-test('a target branch that advances during authorization refuses the merge with nothing written', async () => {
+  test(`a target branch that advances during ${moment} refuses the merge with nothing written`, async () => {
+    await withFixture(async (runtime) => {
+      const {images} = runtime;
+      const before = (await getBranch({images, imageId: MAIN, name: 'main'})).descriptor.frontier.revision;
+      const base = (await getBranch({images, imageId: MAIN, name: 'base'})).descriptor.frontier;
+      const concurrent = hooks(() => advanceBranch({
+        images,
+        imageId: MAIN,
+        name: 'main',
+        toFrontier: base,
+        allowNonFastForward: true,
+      }));
+      const seen = observe(runtime, MERGE_GRANTS, concurrent.options);
+      await assert.rejects(() => merge(seen), {name: 'BranchConflictError'});
+      assert.equal(concurrent.fired, true);
+      assert.deepEqual(seen.mutations(), [], 'the merge wrote nothing');
+      const state = await targetState(runtime);
+      assert.notEqual(state.branch, before, 'the concurrent advance stands');
+      assert.equal(state.branch, base.revision);
+      assert.deepEqual({change: state.change, fresh: state.fresh, drop: state.drop}, {change: 'base-change', fresh: null, drop: 'base-drop'});
+    });
+  });
+}
+
+test('a conflict resolved with a record of another id demands and writes that record', async () => {
   await withFixture(async (runtime) => {
     const {images} = runtime;
-    const before = (await getBranch({images, imageId: MAIN, name: 'main'})).descriptor.frontier.revision;
-    const base = (await getBranch({images, imageId: MAIN, name: 'base'})).descriptor.frontier;
-    const concurrent = whileAuthorizing(() => advanceBranch({
-      images,
-      imageId: MAIN,
-      name: 'main',
-      toFrontier: base,
-      allowNonFastForward: true,
-    }));
-    const seen = observe(runtime, MERGE_GRANTS, {onDemand: concurrent.onDemand});
-    await assert.rejects(() => merge(seen), {name: 'BranchConflictError'});
-    assert.equal(concurrent.fired, true);
-    assert.deepEqual(seen.mutations(), [], 'the merge wrote nothing');
-    const state = await targetState(runtime);
-    assert.notEqual(state.branch, before, 'the concurrent advance stands');
-    assert.equal(state.branch, base.revision);
-    assert.deepEqual({change: state.change, fresh: state.fresh, drop: state.drop}, {change: 'base-change', fresh: null, drop: 'base-drop'});
+    // Both sides changed `change`, so it conflicts; the caller resolves it with a record `other`.
+    const current = await images.getObject(MAIN, 'change');
+    await images.putObject(MAIN, note(MAIN, 'change', 'main-change'), {expectedVersion: current._version});
+    await advanceBranch({images, imageId: MAIN, name: 'main'});
+    const resolutions = {change: {kind: 'object', imageId: MAIN, ...note(MAIN, 'other', 'resolved'), behavior: null, metadata: {}}};
+    const grants = [...MERGE_GRANTS, write(MAIN, 'other')];
+
+    const refused = observe(runtime, without(grants, write(MAIN, 'other')));
+    await assertRefused(() => merge(refused, {resolutions}), refused, write(MAIN, 'other'));
+
+    const seen = observe(runtime, grants);
+    const result = await merge(seen, {resolutions});
+    assert.equal(result.applied, true);
+    assert.ok(seen.demands().some((demand) => sameGrant(demand, write(MAIN, 'other'))));
+    seen.assertEveryMutationWasDemanded();
+    assert.equal((await images.getObject(MAIN, 'other')).slots.label.value, 'resolved');
   });
 });
 
@@ -445,7 +519,7 @@ test('a target branch advanced after the merge began writing is not overwritten 
     // Another writer moves the target branch just as the merge makes its first write. The merge
     // advances the branch only from the head version its plan was made for, so it fails instead
     // of replacing that advance. Its record writes are not one atomic step with the advance
-    // (bead lagrange-images-qxga records this as a separate finding), so they may have landed.
+    // (bead lagrange-images-7pe2), so they may have landed.
     let advanced = false;
     const seen = observe(runtime, MERGE_GRANTS, {
       onAccess: async ({mutating}) => {

@@ -587,6 +587,15 @@ async function mergeBranches({
     throw new TypeError('beforeApply must be a function');
   }
 
+  // The target Image head, read before anything the plan is made from (ADR 0107). Every write to
+  // the target Image, an advance of one of its branches included, appends to its history and
+  // moves this revision, so comparing it again just before the first mutation tells whether the
+  // target is still the state the plan was made for.
+  const observedHead = normalizeRevisionNumber(
+    await images.frontier(imageId),
+    'image head frontier',
+  );
+
   const targetEntry = await getBranch({images, imageId, name: targetBranch});
   if (!targetEntry) {
     throw new TypeError(`target branch not found: ${imageId}/${targetBranch}`);
@@ -664,35 +673,30 @@ async function mergeBranches({
   }
 
   // From here on the plan is fixed. What is applied is this plan, made from the branch heads and
-  // frontiers read above, and it is bound to the target state it was made for (ADR 0107): the
-  // target branch head as it was read, and the Image head the fast-forward decision is made on.
-  const observedHead = normalizeRevisionNumber(
-    await images.frontier(imageId),
-    'image head frontier',
-  );
+  // frontiers read above.
   const isPureFastForward =
     sourceImageId === imageId
     && baseRev === targetRev
     && sourceRev >= targetRev
     && observedHead === sourceRev;
 
-  // Everything the apply may mutate, told to the caller before the first mutation. A throw from
-  // `beforeApply` leaves the target untouched.
+  // Every record of the target Image the apply may write or remove, besides the target branch
+  // head, told to the caller before the first mutation. A throw from `beforeApply` leaves the
+  // target untouched. The removals below use this same list.
+  const writeIds = isPureFastForward ? [] : mergePlanRecordsToWrite(mergePlan).map((record) => record.id);
+  const removeIds = isPureFastForward ? [] : [...mergePlan.removedIds];
   if (beforeApply !== null) {
     await beforeApply(Object.freeze({
-      imageId,
-      fastForward: isPureFastForward,
-      branchHeadId: branchObjectId(targetBranch),
-      writeIds: Object.freeze(isPureFastForward ? [] : mergePlanRecordsToWrite(mergePlan).map((record) => record.id)),
-      removeIds: Object.freeze(isPureFastForward ? [] : [...mergePlan.removedIds]),
+      writeIds: Object.freeze([...writeIds]),
+      removeIds: Object.freeze([...removeIds]),
     }));
   }
 
-  // Still nothing written. A target Image that moved since it was observed is not the state this
-  // plan was made for: refuse, do not apply the plan to another state or switch between the
-  // fast-forward and the record-writing path. The target branch head is a record of this Image,
-  // so an advance of the target branch moves the Image head too and is refused here; the final
-  // advance below is also conditional on the branch head version that was read for the plan.
+  // Still nothing written. A target Image that moved since `observedHead` was read, during
+  // planning or during `beforeApply`, is not the state this plan was made for: refuse, do not
+  // apply the plan to another state or switch between the fast-forward and the record-writing
+  // path. The final advance below is also conditional on the branch head version that was read
+  // for the plan, for a branch moved after this check.
   const currentHead = normalizeRevisionNumber(await images.frontier(imageId), 'image head frontier');
   if (currentHead !== observedHead) {
     throw new BranchConflictError(
@@ -727,8 +731,8 @@ async function mergeBranches({
     allowConflicts,
   });
 
-  if (mergePlan.removedIds.length > 0 && typeof images.sweepRecords === 'function') {
-    await images.sweepRecords(imageId, [...mergePlan.removedIds]);
+  if (removeIds.length > 0 && typeof images.sweepRecords === 'function') {
+    await images.sweepRecords(imageId, [...removeIds]);
   }
 
   const postMergeFrontier = normalizeRevisionNumber(
