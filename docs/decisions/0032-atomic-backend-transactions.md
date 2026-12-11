@@ -87,3 +87,33 @@ failed before checking persisted state. The SQL adapter preserves only its
 exact callback conflict instance from that known completed-rollback envelope;
 it does not reclassify rollback failures, unknown outcomes, or unrelated
 errors. Keep the original refusal/zero-partial-state witness unchanged.
+
+## Amendment — record version conflicts keep their contract identity on real Core
+
+The envelope above is not specific to conditional append. A bounded observation on real Core
+`fdfeb23b` (Images `d1475e9f`, three Core processes on one physical host, source checkout,
+2026-12-11, Bead `lagrange-images-btel`) put a record with a wrong `expectedVersion`: directly on
+an existing record, directly on an absent record, and in a caller transaction after a staged
+write. Each time the caller received the public `ApplicationDatabaseError` (`QUERY_FAILED`,
+`operation: query`, `deferred: false`, `rollbackError: null`) whose `cause` was the exact
+`VersionConflictError` the adapter had thrown, and the records were unchanged. Callers match a
+version conflict by name, so on real Core none of them matched. The SQLite stand-in rethrows a
+callback error unwrapped and no real-lane proof checked a version conflict, so nothing showed it.
+
+The SQL adapter now returns its exact callback `VersionConflictError` from the same known
+completed-rollback envelope, under the same conditions as the stream revision conflict. The
+restriction is unchanged: a rollback failure, an unknown outcome, a different cause and a
+lookalike that only carries the name are not reclassified.
+
+The same observation threw an arbitrary `Error` from a caller's transaction callback. It arrived
+in the same envelope with the original as `cause`. That is still the case: an error that is not
+one of the two backend-contract conflicts stays in Core's envelope. Whether the backend contract
+should promise the identity of every callback error is not decided here (Bead
+`lagrange-images-zl7n`).
+
+Proofs: `test/lagrange-backend.test.js` emulates the envelope on the SQLite adapter for each
+conflict and each disposition (it replaces the conditional-append envelope test that lived in
+`test/guarded-publication.test.js`); the real transaction fixture
+(`fixtures/real-lagrange-backend-scenarios.js`) asserts the three version-conflict cases against
+real Core within its existing budgets. The adapter proof is error translation, not physical Core
+rollback.

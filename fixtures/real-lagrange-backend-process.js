@@ -60,11 +60,8 @@ async function stopAll(failure, ...steps) {
 // warm mode shares only the running backend, never installed image contents.
 const lifeFixture = proof === 'life' ? await loadSharedLifeFixture() : null;
 let kernelSnapshot = null;
-let versionConflicts = null;
 const cases = {
-  transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: async (backend) => {
-    ({versionConflicts} = await proveTransaction(backend));
-  }},
+  transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: proveTransaction},
   kernel: {name: 'kernel', timeoutMs: REAL_LAGRANGE_BUDGETS.kernel, run: async (backend) => {
     kernelSnapshot = await proveKernel(backend, mark);
     if (proof === 'warm') {
@@ -82,4 +79,4 @@ const report = await runRealLagrangeSuite({
   scenarios: (proof === 'warm' ? ['transaction', 'kernel'] : [proof]).map((name) => cases[name]),
   observe: (record) => mark('phase', record),
 });
-console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({...report, topology: formation.topology, versionConflicts}));
+console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({...report, topology: formation.topology}));
