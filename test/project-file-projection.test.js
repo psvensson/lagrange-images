@@ -12,6 +12,8 @@ import {
   PROJECT_FILE_PROJECTION_DIFF_V1,
   PROJECT_FILE_PROJECTION_MANIFEST_V1,
   PROJECT_FILE_PROJECTION_V1,
+  PROJECT_MEMBER_SHAPE_ID,
+  PROJECT_SHAPE_ID,
   ProjectFileProjectionError,
   addProjectMember,
   authorizedExportProjectFileProjection,
@@ -27,6 +29,7 @@ import {
   normalizeGitDependencySpec,
   objectRef,
   objectResource,
+  projectMemberObjectId,
   projectObjectId,
   readProjectDescriptor,
   readProjectFileProjectionFromDirectory,
@@ -430,10 +433,43 @@ test('authorizedExportProjectFileProjection and authorizedImportProjectFileProje
       /AuthorityError|not authorized/i,
     );
 
+    // A grant on the Project object is authority over that object only (ADR 0110, bead
+    // lagrange-images-wnxa): read and write on it do not admit creating the records the files
+    // name. The import is refused before anything is written.
+    const dst = (operation, objectId) => ({operation, resource: objectResource('auth-dst', objectId)});
+    const projectGrants = [
+      dst(OBJECT_READ_OPERATION, projectObjectId(projectId)),
+      dst(OBJECT_WRITE_OPERATION, projectObjectId(projectId)),
+    ];
+    await assert.rejects(
+      authorizedImportProjectFileProjection({
+        authority: runtime.authority,
+        authorityContext: runtime.authority.issue({principal: 'project-only', grants: projectGrants}),
+        images: runtime.images,
+        imageId: 'auth-dst',
+        files: exported.files,
+      }),
+      {name: 'AuthorityError'},
+    );
+    assert.deepEqual(await runtime.images.listRecords('auth-dst'), [], 'a refused import wrote nothing');
+
+    // The import reads the record at every id its files name, and writes every record it creates:
+    // the member targets and their closures, the Project's member records, and, in an Image that
+    // holds no Project yet, the Project representation's own Shapes and marker.
+    const namedByFiles = ['st-counter-src', 'cl-utils-src', 'cl-math-src', 'cl-math-asd', 'settings-shape', 'settings-obj'];
+    const projectRepresentation = [
+      PROJECT_SHAPE_ID,
+      PROJECT_MEMBER_SHAPE_ID,
+      'lagrange-project/none-shape/v1',
+      'lagrange-project/none/v1',
+      ...['code/counter.st', 'system/math-lib', 'config/settings'].map((key) => projectMemberObjectId(projectId, key)),
+    ];
     const writeCtx = runtime.authority.issue({
       principal: 'importer',
       grants: [
-        {operation: OBJECT_WRITE_OPERATION, resource: objectResource('auth-dst', projectObjectId(projectId))},
+        ...projectGrants,
+        ...namedByFiles.flatMap((id) => [dst(OBJECT_READ_OPERATION, id), dst(OBJECT_WRITE_OPERATION, id)]),
+        ...projectRepresentation.map((id) => dst(OBJECT_WRITE_OPERATION, id)),
       ],
     });
     const imported = await authorizedImportProjectFileProjection({
