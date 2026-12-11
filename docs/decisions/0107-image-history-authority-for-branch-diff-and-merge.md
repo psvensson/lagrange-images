@@ -3,8 +3,7 @@
 Status: implemented
 Proven by: test/branch-history-authority.test.js, test/branch-demand-identity.test.js, test/branches-working-frontier.test.js
 
-(0105 is the number of a proposed retry ADR and 0106 of the file-projection export ADR; both are
-in review as this is written.)
+(0105 is the number of a proposed retry ADR, in review as this is written.)
 
 ## Finding
 
