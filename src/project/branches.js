@@ -14,6 +14,7 @@ import {isObjectRef} from '../value/index.js';
 import {diffProjectDescriptors} from './diff.js';
 import {mergeProjectDescriptors} from './merge.js';
 import {normalizeProjectDescriptor} from './model.js';
+import {requireObjectsInCanonicalOrder} from './object-demands.js';
 import {PROJECT_SHAPE_ID, projectObjectId} from './working-state.js';
 
 const PROJECT_NONE_ID = 'lagrange-project/none/v1';
@@ -41,6 +42,16 @@ function invokeRequire(require, operation, resource) {
     return require(operation, resource);
   }
   return require({operation, resource});
+}
+
+// Each distinct (imageId, objectId) once, in canonical order, through the one structured-demand
+// owner. Ids are never joined into a key: no separator is safe (bead lagrange-images-jx0h).
+function requireObjects(require, operation, identities) {
+  requireObjectsInCanonicalOrder(
+    (demand) => invokeRequire(require, demand.operation, demand.resource),
+    operation,
+    identities,
+  );
 }
 
 function normalizeRevisionNumber(frontierOrRevision, label = 'frontier revision') {
@@ -341,21 +352,10 @@ async function authorizedDiffBranches({
   requiredText(targetImageId, 'targetImageId');
   requireAuthorityCallback(require);
 
-  const demands = [
+  requireObjects(require, OBJECT_READ_OPERATION, [
     {imageId, objectId: branchObjectId(baseBranch)},
     {imageId: targetImageId, objectId: branchObjectId(targetBranch)},
-  ].sort((a, b) => {
-    const c = compareText(a.imageId, b.imageId);
-    return c !== 0 ? c : compareText(a.objectId, b.objectId);
-  });
-
-  const seen = new Set();
-  for (const d of demands) {
-    const key = `${d.imageId}\0${d.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    invokeRequire(require, OBJECT_READ_OPERATION, objectResource(d.imageId, d.objectId));
-  }
+  ]);
 
   return await diffBranches({
     images,
@@ -388,22 +388,11 @@ async function authorizedMergeBranches({
   requiredText(targetBranch, 'targetBranch');
   requireAuthorityCallback(require);
 
-  const readDemands = [
+  requireObjects(require, OBJECT_READ_OPERATION, [
     {imageId: sourceImageId, objectId: branchObjectId(sourceBranch)},
     {imageId, objectId: branchObjectId(targetBranch)},
     ...(baseBranch ? [{imageId, objectId: branchObjectId(baseBranch)}] : []),
-  ].sort((a, b) => {
-    const c = compareText(a.imageId, b.imageId);
-    return c !== 0 ? c : compareText(a.objectId, b.objectId);
-  });
-
-  const seen = new Set();
-  for (const d of readDemands) {
-    const key = `${d.imageId}\0${d.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    invokeRequire(require, OBJECT_READ_OPERATION, objectResource(d.imageId, d.objectId));
-  }
+  ]);
 
   if (apply) {
     invokeRequire(require, OBJECT_WRITE_OPERATION, objectResource(imageId, branchObjectId(targetBranch)));
@@ -442,23 +431,12 @@ async function authorizedDiffProjectBranches({
   requiredText(rightImageId, 'rightImageId');
   requireAuthorityCallback(require);
 
-  const demands = [
+  requireObjects(require, OBJECT_READ_OPERATION, [
     {imageId, objectId: projectObjectId(projectId)},
     {imageId: rightImageId, objectId: projectObjectId(projectId)},
     {imageId, objectId: branchObjectId(leftBranch)},
     {imageId: rightImageId, objectId: branchObjectId(rightBranch)},
-  ].sort((a, b) => {
-    const c = compareText(a.imageId, b.imageId);
-    return c !== 0 ? c : compareText(a.objectId, b.objectId);
-  });
-
-  const seen = new Set();
-  for (const d of demands) {
-    const key = `${d.imageId}\0${d.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    invokeRequire(require, OBJECT_READ_OPERATION, objectResource(d.imageId, d.objectId));
-  }
+  ]);
 
   return await diffProjectBranches({
     images,
