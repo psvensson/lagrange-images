@@ -9,7 +9,7 @@ import {ensureShape} from '../graph/ensure-records.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
-import {TupleMap} from '../support/tuple-map.js';
+import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {
   canonicalizeValue,
   isObjectRef,
@@ -242,6 +242,9 @@ async function exportProjectFileProjection({
   }
   requiredText(imageId, 'imageId');
   requiredText(projectId, 'projectId');
+  // Arguments are validated before the first read, as they always were.
+  normalizeRelativeProjectionPath(manifestPath, 'manifestPath');
+  normalizeGitDependencyList(gitDependencies);
   const descriptor = await readProjectDescriptor({images, imageId, projectId});
   return await projectDescriptorToFiles({images, imageId, descriptor, gitDependencies, manifestPath, crypto});
 }
@@ -1296,7 +1299,7 @@ async function authorizedExportProjectFileProjection({
 // Read, in demand rounds, every record the export of `targets` reads. The CodeArtifact closure
 // and the graph-bundle fallback both follow a record's non-pinned references
 // (`referencesOfRecord`) and read each through `getRecord`, so the rounds follow exactly those.
-// Each distinct (imageId, objectId) is demanded once, then read once. The result serves the
+// Each distinct (imageId, objectId) of the closure is demanded once, then read once. The result serves the
 // observed records and refuses any other read, so the export cannot traverse a graph that
 // differs from the one that was authorized.
 async function observeExportRecords(images, targets, demandRead) {
@@ -1304,10 +1307,10 @@ async function observeExportRecords(images, targets, demandRead) {
   let frontier = targets;
   while (frontier.length > 0) {
     const round = [];
-    const inRound = new TupleMap(2);
+    const inRound = new TupleSet(2);
     for (const {imageId, objectId} of frontier) {
       if (observed.has([imageId, objectId]) || inRound.has([imageId, objectId])) continue;
-      inRound.set([imageId, objectId], true);
+      inRound.add([imageId, objectId]);
       round.push({imageId, objectId});
     }
     demandRead(round);

@@ -61,7 +61,9 @@ runner.
 Within a round, each distinct `(imageId, objectId)` is demanded once, in canonical order over the
 raw ids, through `requireObjectsInCanonicalOrder`. The whole round is demanded before any record
 of it is read. Identities are compared as pairs; no ids are joined into a key. A record named by
-several others is demanded once and read once.
+several others is demanded once and read once in these rounds. The Project object is read for
+its descriptor in step 1; if a member's closure refers back to it, it is demanded and read again
+as a record of that closure, like any other.
 
 The export is then made from the observed descriptor and the observed records only. The
 projection reads through an object that serves exactly those records and refuses any other read.
@@ -71,7 +73,10 @@ authorized: a member or a reference added meanwhile is neither read nor exported
 One refused demand refuses the whole export. Nothing is returned: no file, manifest, hash,
 dependency detail or path. The refused record is never read.
 
-The demand set is the set of records the export reads. The CodeArtifact closure and the
+For an export that succeeds, the demand set is the set of records the export reads. An export
+that fails after its demands, for example on a referenced record that does not exist, has
+demanded and read the rest of that closure first, and names only records the caller holds a
+grant on. The CodeArtifact closure and the
 graph-bundle fallback both read a target's non-pinned references through `getRecord` and nothing
 else, so following `referencesOfRecord` covers both. If a later change made the projection read a
 record outside that set, the export would fail instead of reading it.
