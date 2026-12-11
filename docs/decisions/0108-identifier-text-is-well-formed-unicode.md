@@ -162,8 +162,9 @@ and names one definition; it is not a collision.
   arbitrary non-empty **well-formed** text. ADR 0033's statement that storage keys are
   Unicode-safe holds from this decision on.
 - A new capability that names a resource must encode with `utf8EncodeStrict`. The `imageResource`
-  of ADR 0107 (PR #411, not in this tree) refuses ill-formed ids on its own and moves to the
-  shared primitive when the two changes meet.
+  of ADR 0107 was written with its own refusal of ill-formed ids; it now encodes and parses
+  through the same `encodePart` and `decodePart` as every other part of a resource name, so
+  there is one check.
 
 ## Falsification
 

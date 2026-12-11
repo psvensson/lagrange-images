@@ -21,6 +21,11 @@ const OBJECT_READ_OPERATION = 'object/read';
 // ADR 0042: the object-scoped write operation (the read's mutation counterpart).
 const OBJECT_WRITE_OPERATION = 'object/write';
 const OBJECT_RESOURCE_SEPARATOR = '.';
+const IMAGE_RESOURCE_V0 = 'image-resource/v0';
+// ADR 0107: reading an Image's head revision and its event history, and so every record the
+// Image holds or has ever held, at any revision. It is the only authority under which a seam may
+// reconstruct an Image at a frontier.
+const IMAGE_HISTORY_READ_OPERATION = 'image-history/read';
 const FOREIGN_RUNTIME_RESOURCE_V0 = 'foreign-runtime-resource/v0';
 const FOREIGN_RUNTIME_CALL_OPERATION = 'foreign-runtime/call';
 
@@ -70,6 +75,25 @@ function parseObjectResource(resource) {
     imageId: decodePart(text.slice(0, index), `${OBJECT_RESOURCE_V0} imageId`),
     objectId: decodePart(text.slice(index + 1), `${OBJECT_RESOURCE_V0} objectId`),
   });
+}
+
+// ADR 0107: the Image as a whole is a resource of its own. A grant on one object, a branch head
+// included, names that object only; nothing about an Image follows from it. The name is a single
+// base64url part with no separator, so it can never equal an object resource (exactly one
+// separator) or a foreign-runtime resource (one or two).
+//
+// The name must be injective over every id it accepts, so an ill-formed id is refused here like
+// every other part of a resource name (`encodePart`, ADR 0108), never repaired.
+function imageResource(imageId) {
+  return encodePart(imageId, 'image resource imageId');
+}
+
+// The exact inverse: a name is accepted only if it is what `imageResource` returns for the id
+// it decodes to.
+function parseImageResource(resource) {
+  const text = requiredText(resource, 'image resource');
+  if (text.includes(OBJECT_RESOURCE_SEPARATOR)) throw new TypeError(`invalid ${IMAGE_RESOURCE_V0}: ${resource}`);
+  return Object.freeze({imageId: decodePart(text, `${IMAGE_RESOURCE_V0} imageId`)});
 }
 
 function canonicalForeignTargetText(target) {
@@ -124,11 +148,15 @@ function parseForeignRuntimeCallResource(resource) {
 export {
   FOREIGN_RUNTIME_CALL_OPERATION,
   FOREIGN_RUNTIME_RESOURCE_V0,
+  IMAGE_HISTORY_READ_OPERATION,
+  IMAGE_RESOURCE_V0,
   OBJECT_READ_OPERATION,
   OBJECT_RESOURCE_V0,
   OBJECT_WRITE_OPERATION,
   foreignRuntimeCallResource,
+  imageResource,
   objectResource,
   parseForeignRuntimeCallResource,
+  parseImageResource,
   parseObjectResource,
 };

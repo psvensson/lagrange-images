@@ -9,9 +9,11 @@ import {
   branchObjectId,
   createProject,
   createRuntime,
+  imageResource,
   objectRef,
   objectResource,
   objectVersionToken,
+  parseImageResource,
   parseObjectResource,
   projectObjectId,
   projectTestEntryResource,
@@ -179,6 +181,7 @@ const handRef = (imageId, objectId) => Object.freeze({kind: 'ref', imageId, obje
 
 // Every function that derives a name, an object id or a storage key from identifier text.
 const ENCODERS = {
+  'imageResource (imageId)': (text) => imageResource(text),
   'objectResource (imageId)': (text) => objectResource(text, 'o'),
   'objectResource (objectId)': (text) => objectResource('i', text),
   'foreignRuntimeCallResource (imageId)': (text) => foreignRuntimeCallResource(text, 'd'),
@@ -225,6 +228,17 @@ test('the Common Lisp definition name is refused when ill-formed; its case foldi
   }
   assert.equal(commonLispDefinitionResource('i', 'function', 'fee'), commonLispDefinitionResource('i', 'function', 'FEE'));
   assert.notEqual(commonLispDefinitionResource('i', 'function', 'fee'), commonLispDefinitionResource('i', 'function', 'f�'));
+});
+
+test('parseImageResource is the exact inverse of imageResource', () => {
+  for (const imageId of WELL_FORMED) {
+    assert.deepEqual(parseImageResource(imageResource(imageId)), {imageId});
+  }
+  // Not a name imageResource returns: bytes that are not UTF-8, non-canonical base64, an empty
+  // name, a padded name, a separator, an overlong encoding.
+  for (const name of ['_w', 'YR', '', 'YQ==', 'YQ.YQ', 'wIA']) {
+    assert.throws(() => parseImageResource(name), TypeError, name);
+  }
 });
 
 test('parseObjectResource is the exact inverse of objectResource', () => {

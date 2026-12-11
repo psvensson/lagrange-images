@@ -1,4 +1,10 @@
-import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
+import {
+  IMAGE_HISTORY_READ_OPERATION,
+  OBJECT_READ_OPERATION,
+  OBJECT_WRITE_OPERATION,
+  imageResource,
+  objectResource,
+} from '../authority/object-resource.js';
 import {
   advanceBranch,
   branchObjectId,
@@ -52,6 +58,16 @@ function requireObjects(require, operation, identities) {
     operation,
     identities,
   );
+}
+
+// A branch-head grant names the branch descriptor only. Reconstructing an Image at a frontier
+// reads the Image's head revision and its whole event history, so it needs `image-history/read`
+// on that Image, demanded before either is read (ADR 0107). Each distinct Image once, in raw id
+// order; whole ids are compared, nothing is joined.
+function requireImageHistories(require, imageIds) {
+  for (const imageId of [...new Set(imageIds)].sort(compareText)) {
+    invokeRequire(require, IMAGE_HISTORY_READ_OPERATION, imageResource(imageId));
+  }
 }
 
 function normalizeRevisionNumber(frontierOrRevision, label = 'frontier revision') {
@@ -356,6 +372,7 @@ async function authorizedDiffBranches({
     {imageId, objectId: branchObjectId(baseBranch)},
     {imageId: targetImageId, objectId: branchObjectId(targetBranch)},
   ]);
+  requireImageHistories(require, [imageId, targetImageId]);
 
   return await diffBranches({
     images,
@@ -388,15 +405,28 @@ async function authorizedMergeBranches({
   requiredText(targetBranch, 'targetBranch');
   requireAuthorityCallback(require);
 
+  // Before any read: every branch head the merge reads (the base branch only when no explicit
+  // base frontier replaces it), then the history of both Images. The base, whether a branch or a
+  // historical frontier, is reconstructed from the target Image's history.
   requireObjects(require, OBJECT_READ_OPERATION, [
     {imageId: sourceImageId, objectId: branchObjectId(sourceBranch)},
     {imageId, objectId: branchObjectId(targetBranch)},
-    ...(baseBranch ? [{imageId, objectId: branchObjectId(baseBranch)}] : []),
+    ...(baseFrontier === null && baseBranch !== null ? [{imageId, objectId: branchObjectId(baseBranch)}] : []),
   ]);
+  requireImageHistories(require, [imageId, sourceImageId]);
 
   if (apply) {
     invokeRequire(require, OBJECT_WRITE_OPERATION, objectResource(imageId, branchObjectId(targetBranch)));
   }
+
+  // Before the first mutation: every target record the plan may write or remove. The graph owner
+  // lists them for the plan it is about to apply and applies that plan and no other, so a branch
+  // that advances meanwhile cannot add a write that was not demanded.
+  const authorizeWrites = ({writeIds, removeIds}) => requireObjects(
+    require,
+    OBJECT_WRITE_OPERATION,
+    [...writeIds, ...removeIds].map((objectId) => ({imageId, objectId})),
+  );
 
   return await mergeBranches({
     images,
@@ -409,6 +439,7 @@ async function authorizedMergeBranches({
     resolutions,
     allowConflicts,
     apply,
+    beforeApply: authorizeWrites,
   });
 }
 
@@ -437,6 +468,7 @@ async function authorizedDiffProjectBranches({
     {imageId, objectId: branchObjectId(leftBranch)},
     {imageId: rightImageId, objectId: branchObjectId(rightBranch)},
   ]);
+  requireImageHistories(require, [imageId, rightImageId]);
 
   return await diffProjectBranches({
     images,
