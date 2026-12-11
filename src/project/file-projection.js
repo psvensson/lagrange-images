@@ -9,13 +9,16 @@ import {ensureShape} from '../graph/ensure-records.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
+import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {
   canonicalizeValue,
   isObjectRef,
+  isPinnedRef,
   objectRef,
   textValue,
 } from '../value/index.js';
 import {normalizeProjectDescriptor} from './model.js';
+import {requireObjectsInCanonicalOrder} from './object-demands.js';
 import {
   PROJECT_SHAPE_ID,
   addProjectMember,
@@ -239,10 +242,20 @@ async function exportProjectFileProjection({
   }
   requiredText(imageId, 'imageId');
   requiredText(projectId, 'projectId');
+  // Arguments are validated before the first read, as they always were.
+  normalizeRelativeProjectionPath(manifestPath, 'manifestPath');
+  normalizeGitDependencyList(gitDependencies);
+  const descriptor = await readProjectDescriptor({images, imageId, projectId});
+  return await projectDescriptorToFiles({images, imageId, descriptor, gitDependencies, manifestPath, crypto});
+}
+
+// Project one already-read descriptor into files. Every target and closure record is read through
+// `images.getRecord`, and nothing else of `images` is used, so the authorized export can pass the
+// records it demanded and observed instead of live storage.
+async function projectDescriptorToFiles({images, imageId, descriptor, gitDependencies, manifestPath, crypto}) {
   const normalizedManifestPath = normalizeRelativeProjectionPath(manifestPath, 'manifestPath');
   const normalizedGitDeps = normalizeGitDependencyList(gitDependencies);
 
-  const descriptor = await readProjectDescriptor({images, imageId, projectId});
   const files = {};
   const usedPaths = new Set([normalizedManifestPath]);
   // Track artifactId -> assigned filePath so shared CodeArtifacts across members
@@ -1262,41 +1275,64 @@ async function authorizedExportProjectFileProjection({
   normalizeRelativeProjectionPath(manifestPath, 'manifestPath');
   normalizeGitDependencyList(gitDependencies);
 
-  // 1. Demand object/read on the Project object BEFORE any existence read (no-existence-oracle).
-  invokeRequire(
-    require,
-    authority,
-    authorityContext,
+  // Demands go in rounds (ADR 0104's rule, bead lagrange-images-vhr2): reading a Project or a
+  // record does not authorize reading what it references, even in the same Image.
+  const demandRead = (identities) => requireObjectsInCanonicalOrder(
+    (demand) => invokeRequire(require, authority, authorityContext, demand.operation, demand.resource),
     OBJECT_READ_OPERATION,
-    objectResource(imageId, projectObjectId(projectId)),
+    identities,
   );
 
-  // 2. Read the Project descriptor and demand object/read on every member target in canonical order.
+  // 1. The Project object, BEFORE any existence read (no-existence-oracle). Its descriptor is read
+  //    once; the export below is made from this observation, not from a second read.
+  demandRead([{imageId, objectId: projectObjectId(projectId)}]);
   const descriptor = await readProjectDescriptor({images, imageId, projectId});
-  const targetDemands = descriptor.members
-    .map((m) => m.target)
-    .sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
-  const seenTargets = new Set();
-  for (const target of targetDemands) {
-    const key = `${target.imageId}:${target.objectId}`;
-    if (seenTargets.has(key)) continue;
-    seenTargets.add(key);
-    invokeRequire(
-      require,
-      authority,
-      authorityContext,
-      OBJECT_READ_OPERATION,
-      objectResource(target.imageId, target.objectId),
-    );
-  }
 
-  return await exportProjectFileProjection({
-    images,
-    imageId,
-    projectId,
-    gitDependencies,
-    manifestPath,
-    crypto,
+  // 2. Every member target, then every record those reference, and so on: each round is demanded
+  //    whole before any record of it is read. A refusal leaves nothing exported.
+  const observed = await observeExportRecords(images, descriptor.members.map((member) => member.target), demandRead);
+
+  // 3. Project the observed descriptor from the observed records only.
+  return await projectDescriptorToFiles({images: observed, imageId, descriptor, gitDependencies, manifestPath, crypto});
+}
+
+// Read, in demand rounds, every record the export of `targets` reads. The CodeArtifact closure
+// and the graph-bundle fallback both follow a record's non-pinned references
+// (`referencesOfRecord`) and read each through `getRecord`, so the rounds follow exactly those.
+// Each distinct (imageId, objectId) of the closure is demanded once, then read once. The result serves the
+// observed records and refuses any other read, so the export cannot traverse a graph that
+// differs from the one that was authorized.
+async function observeExportRecords(images, targets, demandRead) {
+  const observed = new TupleMap(2);
+  let frontier = targets;
+  while (frontier.length > 0) {
+    const round = [];
+    const inRound = new TupleSet(2);
+    for (const {imageId, objectId} of frontier) {
+      if (observed.has([imageId, objectId]) || inRound.has([imageId, objectId])) continue;
+      inRound.add([imageId, objectId]);
+      round.push({imageId, objectId});
+    }
+    demandRead(round);
+    frontier = [];
+    for (const {imageId, objectId} of round) {
+      // eslint-disable-next-line no-await-in-loop
+      const record = await images.getRecord(imageId, objectId);
+      observed.set([imageId, objectId], record ?? null);
+      if (record) {
+        for (const reference of referencesOfRecord(record)) {
+          if (!isPinnedRef(reference)) frontier.push(reference);
+        }
+      }
+    }
+  }
+  return Object.freeze({
+    async getRecord(imageId, objectId) {
+      if (!observed.has([imageId, objectId])) {
+        fail('authorized Project file projection export read a record it had not demanded');
+      }
+      return observed.get([imageId, objectId]);
+    },
   });
 }
 
