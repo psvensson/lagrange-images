@@ -29,7 +29,8 @@ import {
 // they need `image-history/read` on each Image they reconstruct, demanded before the history is
 // read. A merge that applies also needs `object/write` on every target record it may write or
 // remove and on the target branch head, all demanded before its first mutation, and it applies
-// the plan it was authorized for or nothing.
+// the plan it was authorized for and no other. The apply itself is not atomic (bead
+// lagrange-images-7pe2).
 
 const MAIN = 'main-img';
 const FEATURE = 'feature-img';
@@ -249,6 +250,10 @@ test('an Image resource name is injective: ill-formed ids are refused, never rep
   assert.deepEqual(parseImageResource('77-9'), {imageId: REPLACEMENT});
   // A well-formed surrogate pair is ordinary text.
   assert.deepEqual(parseImageResource(imageResource('a\u{1F600}b')), {imageId: 'a\u{1F600}b'});
+  // A leading U+FEFF is part of the id, not a byte order mark to strip.
+  for (const id of ['\uFEFF', '\uFEFFa', 'a\uFEFF']) {
+    assert.deepEqual(parseImageResource(imageResource(id)), {imageId: id}, JSON.stringify(id));
+  }
   // A name that is not the encoding of any accepted id: invalid UTF-8, or not canonical base64url.
   for (const name of ['_w', '7b-A', '77-9=', 'YQ==']) {
     assert.throws(() => parseImageResource(name), TypeError, name);

@@ -420,7 +420,7 @@ async function authorizedMergeBranches({
   }
 
   // Before the first mutation: every target record the plan may write or remove. The graph owner
-  // lists them for the plan it is about to apply and applies that plan or nothing, so a branch
+  // lists them for the plan it is about to apply and applies that plan and no other, so a branch
   // that advances meanwhile cannot add a write that was not demanded.
   const authorizeWrites = ({writeIds, removeIds}) => requireObjects(
     require,

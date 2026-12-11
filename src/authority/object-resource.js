@@ -99,8 +99,8 @@ function isWellFormedText(text) {
 function parseImageResource(resource) {
   const text = requiredText(resource, 'image resource');
   if (text.includes(OBJECT_RESOURCE_SEPARATOR)) throw new TypeError(`invalid ${IMAGE_RESOURCE_V0}: ${resource}`);
-  const decoded = base64urlDecode(text);
-  const imageId = utf8DecodeLossy(decoded);
+  // `ignoreBOM` keeps a leading U+FEFF: it is part of the id, not a byte order mark to strip.
+  const imageId = new TextDecoder('utf-8', {fatal: false, ignoreBOM: true}).decode(base64urlDecode(text));
   if (imageId.length === 0 || encodePart(imageId) !== text) {
     throw new TypeError(`invalid ${IMAGE_RESOURCE_V0} imageId`);
   }
