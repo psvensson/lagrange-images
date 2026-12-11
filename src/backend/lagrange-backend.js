@@ -320,7 +320,9 @@ class LagrangeBackend {
         try {
           return await work(transaction);
         } catch (error) {
-          if (error instanceof StreamRevisionConflictError) callbackConflict = error;
+          if (error instanceof StreamRevisionConflictError || error instanceof VersionConflictError) {
+            callbackConflict = error;
+          }
           throw error;
         } finally {
           active = false;
@@ -328,9 +330,11 @@ class LagrangeBackend {
       });
     } catch (error) {
       // Core's public ApplicationDatabase transaction wraps a rejected
-      // callback after rollback. Only recover OUR exact conflict instance from
-      // the known successful-rollback envelope, never a lookalike or a
-      // rollback failure / uncertain commit outcome.
+      // callback after rollback. Only recover the exact backend-contract
+      // conflict instance (record version or stream revision) the callback
+      // rejected with, from the known successful-rollback envelope, never a
+      // lookalike or a rollback failure / uncertain commit outcome. Any other
+      // callback error stays in Core's envelope.
       if (callbackConflict && error?.name === 'ApplicationDatabaseError'
         && error.code === 'QUERY_FAILED' && error.operation === 'query'
         && error.deferred === false && error.rollbackError === null

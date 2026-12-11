@@ -28,6 +28,8 @@ A transaction callback commits all scoped operations or none of them. Scoped rea
 
 This is an image-side abstraction, not a request for Lagrange to reproduce collections and streams as its database API. A Lagrange adapter may implement the contract over an embedded SQL/session transaction.
 
+On real Core a transaction whose callback rejects does not reject with the callback's error. Observed on Core `fdfeb23`: a plain error thrown by the callback arrives, after the rollback, as an `ApplicationDatabaseError` (`QUERY_FAILED`) whose `cause` is that error. The Lagrange adapter returns the exact backend-contract conflict its callback rejected with (`VersionConflictError`, `StreamRevisionConflictError`) from that completed-rollback envelope, so a conflict has the same identity on every backend. It translates nothing else: a rollback failure, an unknown outcome and every other callback error reach the caller as Core returned them (ADR 0032 amendments).
+
 ## Durable schema
 
 The adapter owns five tables rather than copying the mock's in-memory maps literally:

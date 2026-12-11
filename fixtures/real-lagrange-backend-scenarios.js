@@ -77,6 +77,52 @@ export async function proveTransaction(backend) {
   });
   await assertTransactionResult(backend);
   await proveGuardedPublication(backend);
+  await proveVersionConflicts(backend);
+}
+
+// On real Core the public application transaction wraps a rejected callback after its rollback.
+// The caller must still receive the backend contract's own VersionConflictError (ADR 0032
+// amendment, Bead lagrange-images-btel), and nothing the refused transaction staged may remain.
+const CONFLICTS = 'version-conflict-proof';
+
+function versionConflict(key, expectedVersion, actualVersion) {
+  return (error) => {
+    // Matched by name, the way callers match it (docs/domain-agent-rules.md).
+    assert.equal(error?.name, 'VersionConflictError', `received ${error?.name} ${error?.code ?? ''}`);
+    assert.deepEqual(
+      {collection: error.collection, key: error.key, expectedVersion: error.expectedVersion, actualVersion: error.actualVersion},
+      {collection: CONFLICTS, key, expectedVersion, actualVersion},
+    );
+    return true;
+  };
+}
+
+export async function proveVersionConflicts(backend) {
+  const original = await backend.put(CONFLICTS, 'existing', {value: 'original'}, {expectedVersion: 0});
+  await assert.rejects(
+    backend.put(CONFLICTS, 'existing', {value: 'stale'}, {expectedVersion: 0}),
+    versionConflict('existing', 0, original._version),
+  );
+  await assert.rejects(
+    backend.put(CONFLICTS, 'absent', {value: 'stale'}, {expectedVersion: 1}),
+    versionConflict('absent', 1, 0),
+  );
+  let thrown;
+  await assert.rejects(backend.transaction(async (transaction) => {
+    await transaction.put(CONFLICTS, 'staged', {value: 'staged'}, {expectedVersion: 0});
+    try {
+      await transaction.put(CONFLICTS, 'existing', {value: 'stale'}, {expectedVersion: original._version + 1});
+    } catch (error) {
+      thrown = error;
+      throw error;
+    }
+  }), (error) => {
+    assert.equal(error, thrown, 'the caller receives the exact conflict instance its callback rejected with');
+    return versionConflict('existing', original._version + 1, original._version)(error);
+  });
+  assert.deepEqual(await backend.get(CONFLICTS, 'existing'), original);
+  assert.equal(await backend.get(CONFLICTS, 'absent'), undefined);
+  assert.equal(await backend.get(CONFLICTS, 'staged'), undefined);
 }
 
 export async function assertTransactionResult(backend) {
