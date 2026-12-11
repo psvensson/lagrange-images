@@ -66,6 +66,11 @@ function observe(runtime, grants) {
     images,
     demands: () => events.filter((event) => event.kind === 'demand').map(({operation, resource}) => ({operation, resource})),
     reads: () => events.filter((event) => event.kind === 'read'),
+    assertDemandsPrecedeReads() {
+      const firstRead = events.findIndex((event) => event.kind === 'read');
+      const lastDemand = events.findLastIndex((event) => event.kind === 'demand');
+      assert.ok(firstRead > lastDemand, 'every demand precedes the first image access');
+    },
   };
 }
 
@@ -102,6 +107,9 @@ test('authorizedDiffProjectBranches demands the right branch head even when a jo
     const seen = observe(runtime, projectBranchDemands);
     await diffProjectBranches(seen);
     assert.deepEqual(seen.demands(), projectBranchDemands);
+    // A seam that read the branch heads before its last demand would tell a caller missing only
+    // that grant whether they exist.
+    seen.assertDemandsPrecedeReads();
   });
 });
 
@@ -118,7 +126,7 @@ test('authorizedDiffProjectBranches refuses a caller without the right branch he
   });
 });
 
-test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pair once, in raw id order', async () => {
+test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pair once, sorted, before any read', async () => {
   await withFixture(async (runtime) => {
     const diffDemands = [read(LEFT_IMAGE, branchObjectId('left')), read(RIGHT_IMAGE, branchObjectId('right'))];
     const diffSeen = observe(runtime, diffDemands);
@@ -131,6 +139,7 @@ test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pa
       require: diffSeen.require,
     });
     assert.deepEqual(diffSeen.demands(), diffDemands);
+    diffSeen.assertDemandsPrecedeReads();
 
     // The same branch named twice in one Image is one demand.
     const sameSeen = observe(runtime, [read(LEFT_IMAGE, branchObjectId('left'))]);
@@ -161,6 +170,7 @@ test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pa
       require: mergeSeen.require,
     });
     assert.deepEqual(mergeSeen.demands(), mergeDemands);
+    mergeSeen.assertDemandsPrecedeReads();
 
     // Applying adds the write demand on the target branch head, after every read demand.
     const applySeen = observe(runtime, [...mergeDemands, write(LEFT_IMAGE, branchObjectId('left'))]);
@@ -173,5 +183,6 @@ test('authorizedDiffBranches and authorizedMergeBranches demand each distinct pa
       require: applySeen.require,
     });
     assert.deepEqual(applySeen.demands(), [...mergeDemands, write(LEFT_IMAGE, branchObjectId('left'))]);
+    applySeen.assertDemandsPrecedeReads();
   });
 });
