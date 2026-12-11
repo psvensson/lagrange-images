@@ -7,7 +7,9 @@ import {
 } from '../object/version-token.js';
 import {ensureShape} from './ensure-records.js';
 import {diffImageRecords, reconstructImageRecordsAtFrontier} from './diff.js';
-import {applyImageMerge, mergeImageRecords, mergePlanRecordsToWrite, rehomeRecordToImage} from './merge.js';
+import {
+  applyImageMerge, mergeImageRecords, mergePlanForeignReads, mergePlanRecordsToWrite, rehomeRecordToImage,
+} from './merge.js';
 
 const IMAGE_BRANCH_DESCRIPTOR_V1 = 'lagrange-image-branch/v1';
 const BRANCH_HEAD_SHAPE_ID = 'lagrange-branch/head-shape/v1';
@@ -687,10 +689,15 @@ async function mergeBranches({
   // target untouched. The removals below use this same list.
   const writeIds = isPureFastForward ? [] : mergePlanRecordsToWrite(mergePlan).map((record) => record.id);
   const removeIds = isPureFastForward ? [] : [...mergePlan.removedIds];
+  // And every record of ANOTHER Image those writes make the Image service read to validate them
+  // (bead lagrange-images-36l5): a merged or resolved record may name its Shape, a dependency, a
+  // parent, its code or its environment in a third Image.
+  const foreignReads = isPureFastForward ? [] : mergePlanForeignReads(mergePlan, imageId);
   if (beforeApply !== null) {
     await beforeApply(Object.freeze({
       writeIds: Object.freeze([...writeIds]),
       removeIds: Object.freeze([...removeIds]),
+      foreignReads: Object.freeze(foreignReads),
     }));
   }
 

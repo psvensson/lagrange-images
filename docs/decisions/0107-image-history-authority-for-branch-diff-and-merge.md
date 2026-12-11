@@ -154,3 +154,33 @@ races: see "Not decided here".
 - **A second, authorized merge implementation that plans, authorizes and applies on its own.** Two
   implementations of one merge would have to agree on what is written. The callback keeps one.
 - **`object/create` for records the merge adds.** It would give that pair a second meaning.
+
+## Amendment (2026-12-11, bead `lagrange-images-36l5`): records in a third Image
+
+The two history demands cover every read inside the target and the source Image. They do not
+cover a third one. A record the merge writes may name its Shape, a dependency, a parent
+environment, its code or its environment in another Image, and the Image service reads that
+record to validate the write. A resolution record is caller input, so a caller holding only what
+a merge inside one Image demands could make the seam read a Shape in an Image it held nothing
+on, and the three answers (no such Image, no such Shape, a Shape with other slots, the last one
+naming the slot ids) differed.
+
+The graph owner now lists those reads with the writes. `beforeApply` receives `foreignReads`
+besides `writeIds` and `removeIds`: every record outside the target Image that the plan's writes
+will resolve, for the same records, rehomed the same way, as the apply writes them.
+`resolvedReferencesOfRecord` (`src/graph/references.js`) names which references of a record a
+write resolves; a test pins that the Image service's validation reads exactly those in another
+Image, for every record kind. `authorizedMergeBranches` demands `object/read` on each of them, in
+canonical order, before the write demands and so before the first write. A caller without the
+grant gets one `AuthorityError` naming the record, whatever the other Image holds, and nothing is
+read from it.
+
+Not established by this amendment:
+
+- The other write seams. Only the merge demands these reads. Any other authorized seam that
+  writes a caller-supplied record naming a Shape, dependency, parent, code or environment in an
+  Image the caller holds nothing on still reads it without a demand.
+- References the validation does not resolve (slot and indexed values, bindings, content,
+  provenance, behavior) are stored as identities and are not demanded.
+- A reference to a record inside the target Image is read under the history demand, not under a
+  demand of its own.
