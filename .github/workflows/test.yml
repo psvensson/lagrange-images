@@ -115,7 +115,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      # Integration proof pin: Lagrange main 07de98b (lagrange-server 0.4.4). The lane forms three
+      # Integration proof pin: Lagrange main 19a9f21 (lagrange-server 0.4.4). The lane forms three
       # Core processes on this one runner with its truthful host identity
       # (fixtures/real-lagrange-core-peer.js): a seed and a joiner peer, observed ready through
       # Core's own two-node formation facts, then the application process joining last through the
@@ -128,7 +128,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: psvensson/lagrange
-          ref: 07de98b59f48dffa44c99fe0dda8948ea4a08318
+          ref: 19a9f218d21289edd0a51914a680f2c419dd2eb5
           path: .integration/lagrange
       - uses: actions/setup-node@v7
         with:
@@ -165,7 +165,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: psvensson/lagrange
-          ref: 07de98b59f48dffa44c99fe0dda8948ea4a08318
+          ref: 19a9f218d21289edd0a51914a680f2c419dd2eb5
           path: .integration/lagrange
       - uses: actions/setup-node@v7
         with:
