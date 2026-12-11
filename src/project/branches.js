@@ -422,11 +422,18 @@ async function authorizedMergeBranches({
   // Before the first mutation: every target record the plan may write or remove. The graph owner
   // lists them for the plan it is about to apply and applies that plan and no other, so a branch
   // that advances meanwhile cannot add a write that was not demanded.
-  const authorizeWrites = ({writeIds, removeIds}) => requireObjects(
-    require,
-    OBJECT_WRITE_OPERATION,
-    [...writeIds, ...removeIds].map((objectId) => ({imageId, objectId})),
-  );
+  // The histories demanded above cover every read inside the two Images. A written record that
+  // names its Shape, a dependency, a parent, its code or its environment in a THIRD Image makes
+  // the write read that record too, so it is demanded first: one refusal, whatever that Image
+  // holds, and nothing read from it (bead lagrange-images-36l5).
+  const authorizeWrites = ({writeIds, removeIds, foreignReads}) => {
+    requireObjects(require, OBJECT_READ_OPERATION, foreignReads);
+    requireObjects(
+      require,
+      OBJECT_WRITE_OPERATION,
+      [...writeIds, ...removeIds].map((objectId) => ({imageId, objectId})),
+    );
+  };
 
   return await mergeBranches({
     images,

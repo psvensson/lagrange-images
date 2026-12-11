@@ -8,6 +8,7 @@ import {
   objectResource,
   textValue,
 } from '../src/runtime.js';
+import {resolvedReferencesOfRecord} from '../src/graph/references.js';
 
 // Witness for bead lagrange-images-36l5. Record put validation resolves a record's Shape ref in
 // whatever Image the ref names, with no demand on that Image. `authorizedMergeBranches` writes a
@@ -157,6 +158,9 @@ async function attack(state) {
 test('positive control: a caller holding the demanded grants merges a resolution whose Shape is in Image A', async () => {
   const grants = await legitimateDemands();
   assert.ok(grants.length > 0, 'the seam demands something');
+  // A reference inside the target Image is read under the history demand, not one of its own.
+  assert.deepEqual(grants.filter(({operation, resource}) => operation === 'object/read'
+    && resource === objectResource(HOME, HOME_SHAPE)), []);
   await withFixture(FOREIGN_STATES['the Shape exists with other slots'], async (runtime, baseFrontier) => {
     const context = runtime.authority.issue({principal: 'caller', grants});
     const seen = observe(runtime, (demand) => runtime.authority.require(context, demand));
@@ -194,5 +198,88 @@ test('authorizedMergeBranches does not report the slot ids of a Shape in an ungr
   const {outcome} = await attack('the Shape exists with other slots');
   for (const slotId of FOREIGN_SLOTS) {
     assert.ok(!outcome.message.includes(slotId), `the refusal names ${slotId}: ${outcome.name}: ${outcome.message}`);
+  }
+});
+
+// ── The repair: the foreign record a write will read is demanded before the first write ──
+
+test('the refusal is an AuthorityError naming the foreign Shape, made before any write', async () => {
+  const {outcome, seen} = await attack('the Shape exists with other slots');
+  assert.equal(outcome.name, 'AuthorityError');
+  assert.deepEqual(seen.demands().at(-1), {operation: 'object/read', resource: objectResource(FOREIGN, FOREIGN_SHAPE)});
+  assert.deepEqual(seen.foreignReads(), []);
+});
+
+test('a caller that also holds object/read on the foreign Shape has it demanded before it is read, and merges', async () => {
+  const grants = [
+    ...await legitimateDemands(),
+    {operation: 'object/read', resource: objectResource(FOREIGN, FOREIGN_SHAPE)},
+  ];
+  await withFixture(async (images) => {
+    await images.createImage({id: FOREIGN});
+    await images.putShape(FOREIGN, {id: FOREIGN_SHAPE, slots: [{id: 's1', name: 'one'}]});
+  }, async (runtime, baseFrontier) => {
+    const context = runtime.authority.issue({principal: 'caller', grants});
+    const seen = observe(runtime, (demand) => runtime.authority.require(context, demand));
+    const result = await merge(seen, baseFrontier, objectRef(FOREIGN, FOREIGN_SHAPE));
+    assert.equal(result.applied, true);
+    assert.ok(seen.foreignReads().length > 0, 'the write did read the foreign Shape');
+    assert.deepEqual(seen.undemandedForeignReads(), []);
+    assert.deepEqual((await runtime.images.getObject(HOME, OBJECT)).shape, objectRef(FOREIGN, FOREIGN_SHAPE));
+  });
+});
+
+// The list the merge demands is `resolvedReferencesOfRecord`. This pins that the Image service's
+// validation reads exactly those records of another Image and none of the other references a
+// record holds, for every record kind, so the two cannot drift apart unnoticed.
+test('a write reads, in another Image, exactly the records resolvedReferencesOfRecord names', async () => {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images} = runtime;
+    await images.createImage({id: HOME});
+    await images.createImage({id: FOREIGN});
+    await images.putShape(FOREIGN, {id: 'c-shape', slots: [{id: 's1', name: 'one'}]});
+    await images.putObject(FOREIGN, {id: 'c-object', shape: objectRef(FOREIGN, 'c-shape'), slots: {s1: textValue('x')}});
+    await images.putCodeArtifact(FOREIGN, {id: 'c-code', representation: 'source', content: textValue('x')});
+    await images.putCodeArtifact(FOREIGN, {id: 'c-origin', representation: 'source', content: textValue('y')});
+    await images.putLexicalEnvironment(FOREIGN, {id: 'c-env'});
+    const held = objectRef(FOREIGN, 'c-object');
+    const candidates = [
+      {kind: 'object', id: 'a-object', shape: objectRef(FOREIGN, 'c-shape'), behavior: held, slots: {s1: held}},
+      {
+        kind: 'code-artifact', id: 'a-code', representation: 'source', content: textValue('z'),
+        dependencies: [{role: 'uses', artifact: objectRef(FOREIGN, 'c-code')}],
+        derivedFrom: [objectRef(FOREIGN, 'c-origin')],
+      },
+      {kind: 'lexical-environment', id: 'a-env', parent: objectRef(FOREIGN, 'c-env'), bindings: {b: {name: 'b', value: held}}},
+      {kind: 'block', id: 'a-block', code: objectRef(FOREIGN, 'c-code'), environment: objectRef(FOREIGN, 'c-env')},
+    ];
+    const put = {
+      object: (spec) => images.putObject(HOME, spec),
+      'code-artifact': (spec) => images.putCodeArtifact(HOME, spec),
+      'lexical-environment': (spec) => images.putLexicalEnvironment(HOME, spec),
+      block: (spec) => images.putBlock(HOME, spec),
+    };
+    const backend = runtime.backend;
+    const originalGet = backend.get;
+    for (const candidate of candidates) {
+      const read = new Set();
+      backend.get = function recorded(collection, key, ...rest) {
+        if (collection === `image:${FOREIGN}:objects`) read.add(key);
+        return originalGet.call(this, collection, key, ...rest);
+      };
+      try {
+        const {kind, ...spec} = candidate;
+        // eslint-disable-next-line no-await-in-loop
+        await put[kind](spec);
+      } finally {
+        backend.get = originalGet;
+      }
+      const expected = resolvedReferencesOfRecord(candidate).map((ref) => ref.objectId).sort();
+      assert.ok(expected.length > 0, `${candidate.kind} names a record to resolve`);
+      assert.deepEqual([...read].sort(), expected, `${candidate.kind}: validation read ${[...read].sort()}`);
+    }
+  } finally {
+    await runtime.close();
   }
 });
