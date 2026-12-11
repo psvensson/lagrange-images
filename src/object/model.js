@@ -1,5 +1,5 @@
 import {requireWellFormedText} from '../support/portable-bytes.js';
-import {canonicalizeValue, isObjectRef, isReference} from '../value/index.js';
+import {canonicalizeValue, isObjectRef, isReferenceLike} from '../value/index.js';
 
 const SHAPE_INDEXED = Object.freeze({
   NONE: 'none',
@@ -15,7 +15,7 @@ function normalizeMetadata(metadata, label = 'metadata') {
       return value;
     }
     if (typeof value !== 'object') throw new TypeError(`${path} must be JSON-compatible metadata`);
-    if (isReference(value)) throw new TypeError(`${path} must not contain object references; graph edges belong in slots`);
+    if (isReferenceLike(value)) throw new TypeError(`${path} must not contain object references; graph edges belong in slots`);
     if (seen.has(value)) throw new TypeError(`${path} must not be cyclic`);
     seen.add(value);
     try {

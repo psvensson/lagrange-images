@@ -1,6 +1,8 @@
 import {objectResource} from '../authority/object-resource.js';
 import {isObjectRef, objectRef} from '../value/index.js';
-import {base64urlDecode, base64urlEncode, utf8DecodeStrict, utf8EncodeStrict} from '../support/portable-bytes.js';
+import {
+  base64urlDecode, base64urlEncode, isWellFormedText, utf8DecodeStrict, utf8EncodeStrict,
+} from '../support/portable-bytes.js';
 
 // Opaque optimistic-concurrency token for a native Smalltalk METHOD POSITION (bead
 // lagrange-images-qax, Object Environment E3).
@@ -48,6 +50,11 @@ class SmalltalkMethodPositionTokenError extends TypeError {
 function requiredText(value, label) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new SmalltalkMethodPositionTokenError(`${label} must be a non-empty string`);
+  }
+  // An id or selector that cannot be named (ADR 0108) is this owner's input error, not a raw
+  // TypeError from the resource encoder.
+  if (!isWellFormedText(value)) {
+    throw new SmalltalkMethodPositionTokenError(`${label} must be well-formed Unicode text`);
   }
   return value;
 }

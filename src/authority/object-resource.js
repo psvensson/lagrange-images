@@ -1,4 +1,6 @@
-import {base64urlDecode, base64urlEncode, utf8DecodeStrict, utf8EncodeStrict} from '../support/portable-bytes.js';
+import {
+  base64urlDecode, base64urlEncode, requireWellFormedText, utf8DecodeStrict, utf8EncodeStrict,
+} from '../support/portable-bytes.js';
 
 // Canonical authority resource names for image objects, per ADR 0039 decision 5.
 //
@@ -79,7 +81,12 @@ function canonicalForeignTargetText(target) {
   if (keys.length === 0) throw new TypeError('foreign runtime call resource target must not be empty');
   const sorted = {};
   for (const key of keys) {
-    sorted[key] = requiredText(target[key], `foreign runtime call resource target ${key}`);
+    // JSON.stringify would escape a lone surrogate instead of refusing it (ADR 0108: never escaped).
+    requireWellFormedText(key, 'foreign runtime call resource target key');
+    sorted[key] = requireWellFormedText(
+      requiredText(target[key], `foreign runtime call resource target ${key}`),
+      `foreign runtime call resource target ${key}`,
+    );
   }
   return JSON.stringify(sorted);
 }

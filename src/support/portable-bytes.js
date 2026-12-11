@@ -52,10 +52,11 @@ function isWellFormedText(text) {
 
 // THE identifier text rule (ADR 0108, bead lagrange-images-d9ga): text that names something (an
 // Image id, a record id, a ref, a branch name, a part of an authority resource, a storage key)
-// is well-formed Unicode. Ill-formed text is refused here, never replaced, normalized or escaped,
+// is well-formed Unicode. Whether it must also be non-empty stays with each caller. Ill-formed text is refused here, never replaced, normalized or escaped,
 // so every identity derived by encoding accepted text is collision-free.
 function requireWellFormedText(value, label) {
-  if (typeof value !== 'string' || !isWellFormedText(value)) {
+  if (typeof value !== 'string') throw new TypeError(`${label} must be text`);
+  if (!isWellFormedText(value)) {
     throw new TypeError(`${label} must be well-formed Unicode text (it holds a lone surrogate)`);
   }
   return value;

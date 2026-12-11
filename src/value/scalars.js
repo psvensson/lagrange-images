@@ -125,6 +125,23 @@ function isValue(value) { try { canonicalizeValue(value); return true; } catch {
 function isObjectRef(value) { return isValue(value) && value.kind === VALUE_KIND.REF; }
 function isPinnedRef(value) { return isValue(value) && value.kind === VALUE_KIND.PINNED_REF; }
 const isReference = (value) => isObjectRef(value) || isPinnedRef(value);
+// For guards that keep graph edges OUT of a place (record metadata, a send-site message): true
+// for a reference, and also for what would be one if its ids were well-formed text. An ill-formed
+// id makes the object not a Value at all (ADR 0108), and such a guard must not start admitting
+// it for that reason.
+function isReferenceLike(value) {
+  if (isReference(value)) return true;
+  if (!value || typeof value !== 'object') return false;
+  if (value.kind !== VALUE_KIND.REF && value.kind !== VALUE_KIND.PINNED_REF) return false;
+  const {imageId, objectId} = value;
+  if (typeof imageId !== 'string' || typeof objectId !== 'string') return false;
+  if (isWellFormedText(imageId) && isWellFormedText(objectId)) return false;
+  return isReference({
+    ...value,
+    imageId: isWellFormedText(imageId) ? imageId : 'ill-formed',
+    objectId: isWellFormedText(objectId) ? objectId : 'ill-formed',
+  });
+}
 function referencesOfValue(value) {
   const normalized = canonicalizeValue(value);
   return isReference(normalized) ? [normalized] : [];
@@ -142,6 +159,7 @@ export {
   isObjectRef,
   isPinnedRef,
   isReference,
+  isReferenceLike,
   isValue,
   objectRef,
   pinnedRef,

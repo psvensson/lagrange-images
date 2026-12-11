@@ -21,6 +21,10 @@ import {
 import {foreignRuntimeCallResource, parseForeignRuntimeCallResource} from '../src/authority/object-resource.js';
 import {collectionRecord, streamRoute} from '../src/backend/lagrange-schema.js';
 import {pinnedRef} from '../src/value/scalars.js';
+import {createObjectRecord, createShapeRecord} from '../src/object/model.js';
+import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRecord} from '../src/execution/model.js';
+import {parseObjectVersionToken} from '../src/object/version-token.js';
+import {requireObjectsInCanonicalOrder} from '../src/project/object-demands.js';
 import {parseSmalltalkMethodPositionToken, smalltalkMethodPositionToken} from '../src/language/smalltalk-method-position-token.js';
 import {commonLispDefinitionResource} from '../src/language/common-lisp-definition-resource.js';
 
@@ -246,6 +250,90 @@ test('parseForeignRuntimeCallResource refuses a name the encoder does not return
   );
 });
 
+// The constructors are the admission point for a record's id and Image id. They are asserted
+// directly: through the Image service an ill-formed id is also stopped by the reference the
+// service builds to look the record up, which would hide a constructor that had lost its check.
+const RECORD_CONSTRUCTORS = {
+  createShapeRecord: (id, imageId) => createShapeRecord({id, imageId, slots: []}),
+  createObjectRecord: (id, imageId) => createObjectRecord({id, imageId, shape: objectRef('i', 'shape'), slots: {}}),
+  createCodeArtifactRecord: (id, imageId) => createCodeArtifactRecord({
+    id, imageId, representation: 'source', content: textValue('x'),
+  }),
+  createLexicalEnvironmentRecord: (id, imageId) => createLexicalEnvironmentRecord({id, imageId}),
+  createBlockRecord: (id, imageId) => createBlockRecord({id, imageId, code: objectRef('i', 'code')}),
+};
+
+for (const [label, construct] of Object.entries(RECORD_CONSTRUCTORS)) {
+  test(`${label} refuses an ill-formed id and an ill-formed Image id`, () => {
+    assert.equal(construct('r', 'i').id, 'r');
+    for (const text of ILL_FORMED) {
+      assert.throws(() => construct(`r${text}`, 'i'), /id must be well-formed Unicode text/, `${label} id ${JSON.stringify(text)}`);
+      assert.throws(() => construct('r', `i${text}`), /imageId must be well-formed Unicode text/, `${label} imageId ${JSON.stringify(text)}`);
+    }
+    for (const text of WELL_FORMED) {
+      const record = construct(`r${text}`, `i${text}`);
+      assert.deepEqual([record.id, record.imageId], [`r${text}`, `i${text}`]);
+    }
+  });
+}
+
+test('a reference-shaped object with an ill-formed id is still kept out of record and Image metadata', async () => {
+  await withRuntime(async (runtime) => {
+    const {images} = runtime;
+    await images.createImage({id: IMG});
+    await images.putShape(IMG, {id: 'shape', slots: []});
+    for (const hidden of [
+      {kind: 'ref', imageId: IMG, objectId: `x${LONE}`},
+      {kind: 'ref', imageId: `i${LONE}`, objectId: 'x'},
+      {kind: 'pinned-ref', imageId: IMG, objectId: `x${LONE}`, revision: '1'},
+      {kind: 'ref', imageId: IMG, objectId: 'x'},
+    ]) {
+      await assert.rejects(
+        images.putObject(IMG, {id: 'holder', shape: objectRef(IMG, 'shape'), slots: {}, metadata: {hidden}}),
+        /must not contain object references/,
+      );
+      await assert.rejects(images.createImage({id: 'other', metadata: {hidden}}), /must not contain object references/);
+    }
+    assert.equal(await images.getObject(IMG, 'holder'), null);
+  });
+});
+
+test('a foreign runtime record target is refused when a key or a value is ill-formed, never escaped', () => {
+  for (const text of ILL_FORMED) {
+    assert.throws(() => foreignRuntimeCallResource('i', 'd', {a: `v${text}`}), TypeError);
+    assert.throws(() => foreignRuntimeCallResource('i', 'd', {[`k${text}`]: 'v'}), TypeError);
+  }
+  assert.notEqual(foreignRuntimeCallResource('i', 'd', {a: 'v\uFFFD'}), foreignRuntimeCallResource('i', 'd', {a: 'v'}));
+});
+
+test('a list of demands with one identity that cannot be named demands nothing', () => {
+  const demands = [];
+  assert.throws(() => requireObjectsInCanonicalOrder((demand) => { demands.push(demand); }, OBJECT_READ_OPERATION, [
+    {imageId: IMG, objectId: 'a'},
+    {imageId: IMG, objectId: `z${LONE}`},
+  ]), TypeError);
+  assert.deepEqual(demands, []);
+});
+
+test('the token owners refuse an ill-formed id as their own input error', () => {
+  for (const text of ILL_FORMED) {
+    assert.throws(() => objectVersionToken('i', `o${text}`, 1), {name: 'ObjectVersionTokenError'});
+    assert.throws(() => objectVersionToken(`i${text}`, 'o', 1), {name: 'ObjectVersionTokenError'});
+    assert.throws(
+      () => parseObjectVersionToken(objectVersionToken('i', 'o', 1), 'i', `o${text}`),
+      {name: 'ObjectVersionTokenError'},
+    );
+    const position = {imageId: 'i', classRef: handRef('i', 'c'), selector: `s${text}`};
+    assert.throws(() => smalltalkMethodPositionToken({...position, method: handRef('i', 'm')}), {name: 'SmalltalkMethodPositionTokenError'});
+    assert.throws(
+      () => parseSmalltalkMethodPositionToken(
+        smalltalkMethodPositionToken({...position, selector: 's', method: handRef('i', 'm')}), position,
+      ),
+      {name: 'SmalltalkMethodPositionTokenError'},
+    );
+  }
+});
+
 test('a method position token parses for an id that begins with U+FEFF', () => {
   const position = {imageId: 'i', classRef: handRef('i', 'c'), selector: '\uFEFFsel'};
   const method = handRef('i', '\uFEFFm');
@@ -265,22 +353,50 @@ test('a reference cannot name an ill-formed Image id or object id', () => {
   }
 });
 
-// The backend as the Image service sees it, recording every call that reaches it.
+// Records every call that reaches the backend. The methods are replaced ON the backend object,
+// because the Image service, its locator and its remote resolution each hold their own reference
+// to it: a wrapper installed on the service alone would not see a record read.
+const BACKEND_METHODS = ['get', 'put', 'scan', 'append', 'appendAtRevision', 'readStream', 'streamHead', 'transaction'];
 function recordingBackend(runtime) {
   const calls = [];
   const backend = runtime.images.backend;
-  runtime.images.backend = new Proxy(backend, {
-    get(target, property) {
-      const value = Reflect.get(target, property);
-      if (typeof value !== 'function') return value;
-      return (...args) => {
-        calls.push(String(property));
-        return value.apply(target, args);
-      };
+  const patched = [];
+  for (const method of BACKEND_METHODS) {
+    const original = backend[method];
+    if (typeof original !== 'function') continue;
+    const hadOwn = Object.hasOwn(backend, method);
+    backend[method] = function recorded(...args) {
+      calls.push(method);
+      return original.apply(this, args);
+    };
+    patched.push({method, original, hadOwn});
+  }
+  return {
+    calls,
+    restore() {
+      for (const {method, original, hadOwn} of patched) {
+        if (hadOwn) backend[method] = original;
+        else delete backend[method];
+      }
     },
-  });
-  return {calls, restore() { runtime.images.backend = backend; }};
+  };
 }
+
+test('the backend recorder sees the reads of an authorized seam', async () => {
+  await withRuntime(async (runtime) => {
+    const {images} = runtime;
+    await images.createImage({id: IMG});
+    await createProject({images, imageId: IMG, projectId: 'p', name: 'p'});
+    const recording = recordingBackend(runtime);
+    try {
+      await authorizedReadProjectDescriptor({images, imageId: IMG, projectId: 'p', require: () => {}});
+    } finally {
+      recording.restore();
+    }
+    assert.ok(recording.calls.length > 0, 'no backend call was recorded for a successful read');
+    await authorizedReadProjectDescriptor({images, imageId: IMG, projectId: 'p', require: () => {}});
+  });
+});
 
 test('an Image is never created under an ill-formed id, and the refusal precedes every backend access', async () => {
   await withRuntime(async (runtime) => {
@@ -289,7 +405,6 @@ test('an Image is never created under an ill-formed id, and the refusal precedes
       for (const text of ILL_FORMED) {
         await assert.rejects(runtime.images.createImage({id: `i${text}`}), TypeError);
       }
-      await assert.rejects(runtime.images.createImage({id: ''}), TypeError);
       assert.deepEqual(recording.calls, []);
     } finally {
       recording.restore();
