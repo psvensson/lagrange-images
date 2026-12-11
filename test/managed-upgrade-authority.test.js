@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
+  PROJECT_INSTALLATION_HEAD_SHAPE_ID,
   PROJECT_INSTALLATION_MEMBER_SHAPE_ID,
   PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID,
   addProjectMember,
@@ -17,19 +18,25 @@ import {
   installationHeadObjectId,
   objectRef,
   objectResource,
+  parseObjectResource,
   readManagedProjectInstallationState,
   readProjectDescriptor,
   textValue,
+  upgradeManagedProjectRelease,
 } from '../src/runtime.js';
+import {observeRecordsInDemandRounds} from '../src/project/object-demands.js';
+import {countedIds, countingCrypto} from './support/managed-upgrade-grants.js';
 
-// Red witnesses for bead lagrange-images-awai. The authorized managed-Project upgrade demands
-// `object/write` on the installation head and nothing else. The rule it is held to here: a grant
+// Witnesses for bead lagrange-images-awai (ADR 0113). Before the repair the authorized
+// managed-Project upgrade demanded `object/write` on the installation head and nothing else, and
+// eight of the first ten tests were red. The rule it is held to here: a grant
 // on one object is authority over that object only; a reference confers identity, not permission;
 // every record that is read, returned or written needs its own demand first; all mutation
 // authority is established before the first effect; a denial refuses the whole operation.
 //
-// Every test asserts the CORRECT behaviour for a caller that holds `object/write` on its own
-// installation head and nothing else. The two controls pass today.
+// Each of the first ten tests asserts the CORRECT behaviour for a caller that holds `object/write`
+// on its own installation head and nothing else. The two controls passed before the repair too.
+// The tests after them, added with the repair, give the caller grants.
 
 const DST = 'dst';
 const A = 'project-a';
@@ -330,5 +337,223 @@ test('(b) the closure of an installed member target is not read without a demand
     const seen = observe(fixture.runtime, [write(DST, HEAD_A)]);
     assertNothingButRefusal(await upgrade(seen, fixture));
     assert.deepEqual(seen.undemandedReads(fixture.a.closure), []);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Added with the repair (ADR 0113). A caller that holds `object/write` on its head and nothing
+// else is now refused at the second demand, so the witnesses above cannot tell the later demands
+// apart. The tests below give the caller grants.
+
+// The three installation Shapes, in canonical order.
+const SHAPES = [
+  PROJECT_INSTALLATION_HEAD_SHAPE_ID,
+  PROJECT_INSTALLATION_MEMBER_SHAPE_ID,
+  PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID,
+];
+// The upgrade of Project A to a2 writes six new records: three imported graph records, two member
+// records and one snapshot. The caller picks their ids through `countingCrypto('new')`.
+const NEW_IDS = countedIds('new', 6);
+
+// Every demand of the upgrade of Project A from a1 to a2, in order: the head for writing, then
+// for reading; the snapshot; the member records; the installation Shapes; the installed member
+// targets; what those reference; and every record of the batch. Each round is in canonical order.
+function demandsOfUpgrade(fixture) {
+  const {state, own, closure} = fixture.a;
+  const memberRecords = [...own.keys()].filter((id) => id !== state.snapshotId).sort();
+  const targets = state.installation.members.map((member) => member.target.objectId).sort();
+  const referenced = [...closure.keys()].filter((id) => !targets.includes(id)).sort();
+  return [
+    write(DST, HEAD_A),
+    readOf(DST, HEAD_A),
+    readOf(DST, state.snapshotId),
+    ...memberRecords.map((id) => readOf(DST, id)),
+    ...SHAPES.map((id) => readOf(DST, id)),
+    ...targets.map((id) => readOf(DST, id)),
+    ...referenced.map((id) => readOf(DST, id)),
+    ...NEW_IDS.map((id) => write(DST, id)),
+  ];
+}
+
+const demandsOf = (seen) => seen.events.filter((event) => event.kind === 'demand')
+  .map(({operation, resource}) => ({operation, resource}));
+const mutationsOf = (seen) => seen.events.filter((event) => event.kind === 'call' && isMutation(event.method))
+  .map((event) => event.method);
+
+// Every read of a record of `dst` that had no `object/read` demand on that record before it.
+function readsWithoutDemand(seen) {
+  const found = [];
+  seen.events.forEach((event, index) => {
+    if (event.kind !== 'call' || isMutation(event.method) || event.imageId !== DST) return;
+    for (const id of event.ids) {
+      const demanded = seen.events.slice(0, index).some((earlier) => earlier.kind === 'demand'
+        && earlier.operation === OBJECT_READ_OPERATION && earlier.resource === objectResource(DST, id));
+      if (!demanded) found.push(`${event.method} ${id}`);
+    }
+  });
+  return found;
+}
+
+test('a caller holding exactly the demanded grants upgrades: every record is demanded before it is read or written', async () => {
+  await withFixture(async (fixture) => {
+    const expected = demandsOfUpgrade(fixture);
+    const seen = observe(fixture.runtime, expected);
+    const outcome = await upgrade(seen, fixture, {crypto: countingCrypto('new')});
+    assert.equal(outcome.error, undefined, `${outcome.error?.name}: ${outcome.error?.message}`);
+    assert.equal(outcome.result.upgraded, true);
+
+    assert.deepEqual(demandsOf(seen), expected);
+    assert.deepEqual(readsWithoutDemand(seen), []);
+    assert.deepEqual(seen.undemandedWrites(), []);
+    // A round is demanded whole before any record of it is read.
+    const lastShapeDemand = seen.events.findLastIndex((event) => event.kind === 'demand'
+      && SHAPES.some((id) => event.resource === objectResource(DST, id)));
+    const firstShapeRead = seen.events.findIndex((event) => event.kind === 'call' && event.ids.some((id) => SHAPES.includes(id)));
+    assert.ok(lastShapeDemand < firstShapeRead, 'the three Shape demands precede the first Shape read');
+
+    // The writes are one batch and the head. The list demanded is the list written, and no demand
+    // comes after the first write.
+    assert.deepEqual(mutationsOf(seen), ['createRecords', 'putObject']);
+    assert.deepEqual(seen.calls('createRecords').map((call) => [...call.ids].sort()), [NEW_IDS]);
+    assert.deepEqual(seen.calls('putObject').map((call) => call.ids), [[HEAD_A]]);
+    const firstWrite = seen.events.findIndex((event) => event.kind === 'call' && isMutation(event.method));
+    assert.deepEqual(seen.events.slice(firstWrite).filter((event) => event.kind === 'demand'), []);
+
+    const after = await readManagedProjectInstallationState({images: fixture.runtime.images, targetImageId: DST, projectId: A});
+    assert.equal(after.installation.releaseId, fixture.a2.release.releaseId);
+  });
+});
+
+test('one missing grant refuses the whole upgrade: the refused record is not read and nothing is written', async () => {
+  const count = await withFixture(async (fixture) => demandsOfUpgrade(fixture).length);
+  for (let missing = 0; missing < count; missing += 1) {
+    await withFixture(async (fixture) => {
+      const expected = demandsOfUpgrade(fixture);
+      const refused = expected[missing];
+      const refusedId = parseObjectResource(refused.resource).objectId;
+      const label = `without ${refused.operation} on ${DST}/${refusedId} (demand ${missing + 1} of ${count})`;
+      const seen = observe(fixture.runtime, expected.filter((demand, index) => index !== missing));
+      const outcome = await upgrade(seen, fixture, {crypto: countingCrypto('new')});
+      assert.equal(outcome.error?.name, 'AuthorityError', label);
+      assert.deepEqual({operation: outcome.error.operation, resource: outcome.error.resource}, refused, label);
+      // It is refused at that demand: everything before it was demanded, nothing after it.
+      assert.deepEqual(demandsOf(seen), expected.slice(0, missing + 1), label);
+      assert.deepEqual(readsWithoutDemand(seen), [], label);
+      const callsNamingRefused = seen.events.filter((event) => event.kind === 'call' && event.ids.includes(refusedId));
+      assert.deepEqual(callsNamingRefused, [], label);
+      assert.deepEqual(mutationsOf(seen), [], label);
+      assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength, label);
+    });
+  }
+});
+
+test('(a) a caller that may read the head, the snapshot and the member records is told the installed release; one that may not read the snapshot is not', async () => {
+  await withFixture(async (fixture) => {
+    const installationReads = demandsOfUpgrade(fixture).slice(0, 3 + fixture.a.state.installation.members.length);
+
+    // A stale expectation: the installed release id is in the snapshot record, which this caller
+    // may read.
+    const stale = observe(fixture.runtime, installationReads);
+    const conflict = await upgrade(stale, fixture, {expectedReleaseId: 'a-guess'});
+    assert.equal(conflict.error?.name, 'ManagedProjectInstallationConflictError');
+    assert.equal(conflict.error.currentReleaseId, fixture.a1.release.releaseId);
+    assert.deepEqual(demandsOf(stale), installationReads);
+    assert.deepEqual(readsWithoutDemand(stale), []);
+    assert.deepEqual(mutationsOf(stale), []);
+
+    // A replay of the installed release returns the installation those records hold.
+    const replayed = observe(fixture.runtime, installationReads);
+    const replay = await upgrade(replayed, fixture, {release: fixture.a1.release, material: fixture.a1.material});
+    assert.equal(replay.result?.upgraded, false, `${replay.error?.name}: ${replay.error?.message}`);
+    assert.deepEqual(replay.result.installation, fixture.a.state.installation);
+    assert.deepEqual(demandsOf(replayed), installationReads);
+    assert.deepEqual(readsWithoutDemand(replayed), []);
+    assert.deepEqual(mutationsOf(replayed), []);
+
+    // Write and read on the head alone: refused at the snapshot, before the release id is read.
+    const headOnly = observe(fixture.runtime, installationReads.slice(0, 2));
+    const refusal = await upgrade(headOnly, fixture, {expectedReleaseId: 'a-guess'});
+    assert.equal(refusal.error?.name, 'AuthorityError');
+    assert.deepEqual({operation: refusal.error.operation, resource: refusal.error.resource}, installationReads[2]);
+    assert.ok(!told(refusal).includes(fixture.a1.release.releaseId));
+    assert.deepEqual(headOnly.calls('getRecord').map((call) => call.ids), [[HEAD_A]]);
+  });
+});
+
+test('a missing installation Shape is refused, not created, by the authorized upgrade', async () => {
+  await withFixture(async (fixture) => {
+    const seen = observe(fixture.runtime, demandsOfUpgrade(fixture));
+    // A store that does not hold the member Shape.
+    const images = new Proxy(seen.images, {
+      get(target, property) {
+        if (property !== 'getRecord') return target[property];
+        return async (imageId, objectId) => (
+          objectId === PROJECT_INSTALLATION_MEMBER_SHAPE_ID ? null : await target.getRecord(imageId, objectId)
+        );
+      },
+    });
+    const outcome = await upgrade({require: seen.require, images}, fixture, {crypto: countingCrypto('new')});
+    assert.equal(outcome.error?.name, 'ManagedProjectInstallationError', `${outcome.error?.name}: ${outcome.error?.message}`);
+    assert.deepEqual(mutationsOf(seen), []);
+    assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength);
+  });
+});
+
+// The upgrade publishes in two steps: one batch of new records, then the head. When another
+// upgrade moves the head in between, the batch has already been written (unreachable from the
+// head) and the seam reads the winner's installation to answer. That read is under demands too.
+test('a head that moved during the upgrade is re-read under demands: the winner\'s snapshot is demanded before it is read', async () => {
+  await withFixture(async (fixture) => {
+    const expected = demandsOfUpgrade(fixture);
+    const seen = observe(fixture.runtime, expected);
+    let raced = false;
+    const images = new Proxy(seen.images, {
+      get(target, property) {
+        if (property !== 'putObject') return target[property];
+        return async (...args) => {
+          if (!raced) {
+            raced = true;
+            await upgradeManagedProjectRelease({
+              images: fixture.runtime.images,
+              targetImageId: DST,
+              release: fixture.a2.release,
+              material: fixture.a2.material,
+              crypto: countingCrypto('winner'),
+            });
+          }
+          return await target.putObject(...args);
+        };
+      },
+    });
+    const outcome = await upgrade({require: seen.require, images}, fixture, {crypto: countingCrypto('new')});
+    const winner = await readManagedProjectInstallationState({images: fixture.runtime.images, targetImageId: DST, projectId: A});
+    assert.ok(winner.snapshotId.startsWith('winner-'), 'the other upgrade won the head');
+
+    assert.equal(outcome.error?.name, 'AuthorityError', `${outcome.error?.name}: ${outcome.error?.message}`);
+    assert.deepEqual({operation: outcome.error.operation, resource: outcome.error.resource}, readOf(DST, winner.snapshotId));
+    assert.deepEqual(demandsOf(seen), [...expected, readOf(DST, winner.snapshotId)]);
+    assert.deepEqual(seen.events.filter((event) => event.kind === 'call' && event.ids.includes(winner.snapshotId)), []);
+    assert.ok(!told(outcome).includes(fixture.a2.release.releaseId));
+  });
+});
+
+// The reuse discovery and the import preparation of an authorized upgrade read through this
+// reader. They read nothing outside the demanded closure today, so the refusal is not reachable
+// through the seam; it is what keeps a later change from reading past what was demanded.
+test('the reader of a demanded closure serves the records that were demanded and refuses any other read', async () => {
+  await withFixture(async (fixture) => {
+    const target = fixture.a.state.installation.members[0].target;
+    const rounds = [];
+    const reader = await observeRecordsInDemandRounds({
+      images: fixture.runtime.images,
+      targets: [target],
+      demandRead: (identities) => rounds.push(identities.map(({objectId}) => objectId)),
+      refuse: (imageId, objectId) => {
+        throw new Error(`refused ${imageId}/${objectId}`);
+      },
+    });
+    assert.deepEqual(rounds.flat().sort(), [...fixture.a.closure.keys()].sort());
+    assert.equal((await reader.getRecord(DST, target.objectId)).id, target.objectId);
+    await assert.rejects(reader.getRecord(DST, HEAD_B), {message: `refused ${DST}/${HEAD_B}`});
   });
 });
