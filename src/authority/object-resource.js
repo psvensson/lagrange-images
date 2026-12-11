@@ -66,18 +66,45 @@ function parseObjectResource(resource) {
 // included, names that object only; nothing about an Image follows from it. The name is a single
 // base64url part with no separator, so it can never equal an object resource (exactly one
 // separator) or a foreign-runtime resource (one or two).
+//
+// The name must be injective over every id it accepts. A lone surrogate has no UTF-8 encoding:
+// encoding it replaces it with U+FFFD, so an id holding one and the id holding U+FFFD in its
+// place would share a name, and a grant on one would authorize the other. Such an id is refused
+// here, never repaired (the older resource names above do not refuse yet, bead
+// `lagrange-images-d9ga`).
 function imageResource(imageId) {
-  return encodePart(requiredText(imageId, 'image resource imageId'));
+  const text = requiredText(imageId, 'image resource imageId');
+  if (!isWellFormedText(text)) {
+    throw new TypeError('image resource imageId must be well-formed Unicode text');
+  }
+  return encodePart(text);
 }
 
+function isWellFormedText(text) {
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The exact inverse: a name is accepted only if it is what `imageResource` returns for the id
+// it decodes to.
 function parseImageResource(resource) {
   const text = requiredText(resource, 'image resource');
   if (text.includes(OBJECT_RESOURCE_SEPARATOR)) throw new TypeError(`invalid ${IMAGE_RESOURCE_V0}: ${resource}`);
   const decoded = base64urlDecode(text);
-  if (decoded.length === 0 || base64urlEncode(decoded) !== text) {
+  const imageId = utf8DecodeLossy(decoded);
+  if (imageId.length === 0 || encodePart(imageId) !== text) {
     throw new TypeError(`invalid ${IMAGE_RESOURCE_V0} imageId`);
   }
-  return Object.freeze({imageId: utf8DecodeLossy(decoded)});
+  return Object.freeze({imageId});
 }
 
 function canonicalForeignTargetText(target) {

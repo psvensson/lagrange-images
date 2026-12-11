@@ -587,10 +587,11 @@ async function mergeBranches({
     throw new TypeError('beforeApply must be a function');
   }
 
-  // The target Image head, read before anything the plan is made from (ADR 0107). Every write to
-  // the target Image, an advance of one of its branches included, appends to its history and
-  // moves this revision, so comparing it again just before the first mutation tells whether the
-  // target is still the state the plan was made for.
+  // The target Image head, read before anything the plan is made from (ADR 0107). In an Image
+  // whose records all reside on its home backend, every write, an advance of one of its branches
+  // included, appends to its history and moves this revision, so comparing it again just before
+  // the first mutation tells whether the target is still the state the plan was made for. A
+  // write to a record that resides on a peer does not move it (bead lagrange-images-7pe2).
   const observedHead = normalizeRevisionNumber(
     await images.frontier(imageId),
     'image head frontier',

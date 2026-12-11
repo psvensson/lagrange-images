@@ -46,6 +46,12 @@ exist, and a demand made after the read is too late.
 one separator and a foreign-runtime resource one or two, so an Image resource can never equal
 either.
 
+The name is injective over the ids it accepts. An id with a lone surrogate has no UTF-8 encoding;
+encoding it would replace the surrogate with U+FFFD and give two ids one name. `imageResource`
+refuses such an id instead, and `parseImageResource` refuses a name that is not the encoding of
+well-formed text. The older resource names do not refuse yet (bead `lagrange-images-d9ga`); the
+new one does not inherit that.
+
 The grant means: this caller may read the Image's head revision and its event history, and so
 every record the Image holds or has held, at any revision. It is deliberately broad, it is
 explicit, and nothing implies it. In particular no set of `object/read` grants adds up to it.
@@ -95,9 +101,10 @@ The plan is computed once, from the branch heads and frontiers read for it. It i
 after authorization, so a source branch that advances meanwhile adds nothing to the merge.
 
 `mergeBranches` reads the target Image's head revision before anything the plan is made from,
-and again just before the first mutation. Every write to the target Image appends to its history
-and moves that revision. If it moved, during planning or during authorization, the merge is
-refused with `BranchConflictError` and nothing is written. A branch head is a record of its
+and again in a check just before the first mutation. In an Image whose records all reside on its
+home backend, every write appends to the Image's history and moves that revision. If it moved,
+during planning or during authorization, the merge is refused with `BranchConflictError` and
+nothing is written. A branch head is a record of its
 Image, so an advance of the target branch, of the base branch or of a source branch in the same
 Image is refused the same way. A source branch in another Image may advance freely: the plan was
 made from the frontier read for it.
@@ -105,21 +112,35 @@ made from the frontier read for it.
 The final branch advance is also conditional on the branch head version read for the plan, so it
 cannot replace an advance made after the merge began writing.
 
+### What this establishes, and what it does not
+
+Two things are established: every authority demand an applying merge needs is admitted before its
+first mutation, and the plan applied is the plan that was authorized.
+
+The head recheck is a check followed by sequential writes. It refuses a target that changed
+before the check. It does not make the apply atomic and does not eliminate concurrent-writer
+races: see "Not decided here".
+
 ## Consequences
 
 - A caller that diffed or merged branches with branch-head grants alone is now refused. It needs
   `image-history/read` on each Image involved, and for an applying merge `object/write` on each
   record the plan may write or remove.
-- The unauthorised `mergeBranches` refuses a merge whose target Image changed between planning
-  and applying. Before, it applied the plan onto the changed state.
+- The unauthorised `mergeBranches` refuses a merge whose target Image changed between its first
+  read and its pre-apply check. Before, it applied the plan onto the changed state.
 
 ## Not decided here
 
 - **Apply atomicity.** The apply is a sequence of separate writes: each record, then the removals,
   then the branch advance. All authorization now precedes the first of them, so the apply never
-  starts writing and then meets a missing grant. A storage failure or another writer after the
-  first write can still leave some records written and the branch not advanced. Bead
-  `lagrange-images-7pe2`.
+  starts writing and then meets a missing grant. The pre-apply check and the writes are not one
+  atomic step: a storage failure, or another writer after that check, can still leave some
+  records written and the branch not advanced, or an object written by that writer overwritten.
+  Bead `lagrange-images-7pe2`.
+- **Images with records on peers.** A write to a record that resides on a peer appends to the
+  peer's history, not the home one, so it does not move the revision the check compares. Merging
+  such an Image is already not faithful, because history replay drops relocated records. Same
+  bead.
 - **Other seams that read an Image head revision under an object grant**, for example creating or
   advancing a branch. Bead `lagrange-images-vo7f`.
 

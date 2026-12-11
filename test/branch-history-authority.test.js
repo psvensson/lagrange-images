@@ -103,11 +103,13 @@ function observe(runtime, grants, {onDemand = null, onAccess = null} = {}) {
       return async (...args) => {
         // A concurrent writer started by an earlier demand finishes before the next access.
         await Promise.all(pending.splice(0));
-        if (onAccess) await onAccess({method: String(property), mutating: MUTATING.test(String(property))});
         // The record ids a call names: the second argument is an id, a record with an id, or a
         // list of ids.
         const named = args[1];
         const ids = Array.isArray(named) ? named : [typeof named === 'string' ? named : named?.id ?? null];
+        if (onAccess) {
+          await onAccess({method: String(property), mutating: MUTATING.test(String(property)), imageId: args[0], ids});
+        }
         events.push({
           kind: 'access',
           method: String(property),
@@ -234,6 +236,23 @@ test('an Image resource names one Image and is never an object resource', () => 
   assert.ok(!imageResource('a.b').includes('.'), 'an Image resource has no separator; an object resource has one');
   assert.throws(() => parseImageResource(objectResource('a', 'b')), TypeError);
   assert.throws(() => imageResource(''), TypeError);
+});
+
+test('an Image resource name is injective: ill-formed ids are refused, never replaced', () => {
+  // A lone surrogate has no UTF-8 encoding. Encoding it anyway yields U+FFFD, the same bytes as
+  // the id that really is U+FFFD, and a grant on one Image would then authorize the other.
+  const REPLACEMENT = '\uFFFD';
+  for (const illFormed of ['\uD800', '\uDC00', 'a\uD800b', 'a\uDFFF', '\uDC00\uD800']) {
+    assert.throws(() => imageResource(illFormed), TypeError, JSON.stringify(illFormed));
+  }
+  assert.equal(imageResource(REPLACEMENT), '77-9');
+  assert.deepEqual(parseImageResource('77-9'), {imageId: REPLACEMENT});
+  // A well-formed surrogate pair is ordinary text.
+  assert.deepEqual(parseImageResource(imageResource('a\u{1F600}b')), {imageId: 'a\u{1F600}b'});
+  // A name that is not the encoding of any accepted id: invalid UTF-8, or not canonical base64url.
+  for (const name of ['_w', '7b-A', '77-9=', 'YQ==']) {
+    assert.throws(() => parseImageResource(name), TypeError, name);
+  }
 });
 
 for (const withheld of [MAIN, FEATURE]) {
@@ -432,10 +451,27 @@ test('a source branch that advances during authorization does not broaden the me
   });
 });
 
-// Another writer changes the target while the merge is prepared: during planning, at the merge's
-// first history read (after it has read the target branch head), or during authorization. Either
-// way the plan no longer describes the target, and the merge is refused before it writes.
+// Another writer changes the target while the merge is prepared: right after the merge has read
+// the target branch head (its very next call), during planning at its first history read, or
+// during authorization. Each time the plan no longer describes the target, and the merge is
+// refused before it writes. The first moment pins that the Image head is observed before the
+// branch heads are read, not merely before the histories.
 for (const [moment, hooks] of [
+  ['the head reads', (writer) => {
+    const state = {fired: false, sawTargetHead: false};
+    state.options = {
+      onAccess: async ({imageId, ids}) => {
+        if (state.fired) return;
+        if (!state.sawTargetHead) {
+          state.sawTargetHead = imageId === MAIN && ids.includes(head('main'));
+          return;
+        }
+        state.fired = true;
+        await writer();
+      },
+    };
+    return state;
+  }],
   ['planning', (writer) => {
     const state = {fired: false};
     state.options = {
