@@ -51,8 +51,11 @@ successful rollback as `ApplicationDatabaseError` `QUERY_FAILED` with the thrown
 conflict. So on real Core a record `VersionConflictError` would reach callers wrapped, although
 callers match it by name (for example `src/graph/ensure-records.js:116`). The SQLite stand-in
 rethrows it unwrapped (`test/support/sqlite-application-runtime.js:64-70`). This was found by
-reading code and was never seen on real Core. It is outside this decision and is recorded as
-separate work.
+reading code. A bounded observation on real Core `fdfeb23` then confirmed it (2026-12-11, Bead
+`lagrange-images-btel`): a record version conflict and an arbitrary callback error both arrive in
+that envelope with the thrown instance as `cause`. It is outside this decision. The version
+conflict is repaired separately (PR #407, ADR 0032 amendment); the other callback errors are
+recorded as `lagrange-images-zl7n`.
 
 ### What Core supplies today
 
@@ -549,7 +552,7 @@ Falsification. Apply each mutation alone; it must turn the named proof red.
   - with placement's dispatch retry turned on as well, attempt counts multiply;
   - callers see a new error type only when a re-run happened;
   - reports that read `error.code` read `error.cause.code` in that case.
-- The wrapped `VersionConflictError` noted in Context is not addressed here.
+- The wrapped `VersionConflictError` noted in Context is not addressed here; PR #407 repairs it.
 
 ## Open decisions for the owner
 
