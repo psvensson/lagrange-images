@@ -378,14 +378,34 @@ test('authorizedExportProjectFileProjection and authorizedImportProjectFileProje
       /AuthorityError|not authorized/i,
     );
 
-    // Granting read on Project object AND member targets allows export
+    // The Project and its member targets alone do not allow export: the targets' dependency
+    // closure and the object's Shape are records of their own (bead lagrange-images-vhr2).
+    const targetGrants = [
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', projectObjectId(projectId))},
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'st-counter-src')},
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-math-asd')},
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'settings-obj')},
+    ];
+    await assert.rejects(
+      authorizedExportProjectFileProjection({
+        authority: runtime.authority,
+        authorityContext: runtime.authority.issue({principal: 'targets-only', grants: targetGrants}),
+        images: runtime.images,
+        imageId: 'auth-img',
+        projectId,
+      }),
+      {name: 'AuthorityError'},
+    );
+
+    // Granting read on the Project object, the member targets AND every record they reference
+    // allows export
     const readCtx = runtime.authority.issue({
       principal: 'exporter',
       grants: [
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', projectObjectId(projectId))},
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'st-counter-src')},
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-math-asd')},
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'settings-obj')},
+        ...targetGrants,
+        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-math-src')},
+        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-utils-src')},
+        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'settings-shape')},
       ],
     });
     const exported = await authorizedExportProjectFileProjection({
