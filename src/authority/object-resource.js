@@ -1,4 +1,4 @@
-import {base64urlDecode, base64urlEncode, utf8DecodeLossy, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlDecode, base64urlEncode, utf8DecodeStrict, utf8EncodeStrict} from '../support/portable-bytes.js';
 
 // Canonical authority resource names for image objects, per ADR 0039 decision 5.
 //
@@ -27,14 +27,32 @@ function requiredText(value, label) {
   return value;
 }
 
-function encodePart(value) {
-  return base64urlEncode(utf8Encode(value));
+// The encoding must be injective over everything it accepts, not only over the separator: a
+// lone UTF-16 surrogate has no UTF-8 encoding, and an encoder that replaces it with U+FFFD gives
+// the id holding the surrogate and the id holding U+FFFD one name. Ill-formed text is therefore
+// refused (ADR 0108), never replaced: a grant names exactly one identity.
+function encodePart(value, label) {
+  return base64urlEncode(utf8EncodeStrict(requiredText(value, label), label));
+}
+
+// The exact inverse of `encodePart`: a part is accepted only if it is what `encodePart` returns
+// for the text it decodes to.
+function decodePart(part, label) {
+  let text = null;
+  try {
+    const decoded = base64urlDecode(part);
+    if (base64urlEncode(decoded) === part) text = utf8DecodeStrict(decoded);
+  } catch {
+    text = null;
+  }
+  if (text === null || text.length === 0) throw new TypeError(`invalid ${label}`);
+  return text;
 }
 
 function objectResource(imageId, objectId) {
-  return encodePart(requiredText(imageId, 'object resource imageId'))
+  return encodePart(imageId, 'object resource imageId')
     + OBJECT_RESOURCE_SEPARATOR
-    + encodePart(requiredText(objectId, 'object resource objectId'));
+    + encodePart(objectId, 'object resource objectId');
 }
 
 // Provided so a host or test can confirm what a resource names, never so a caller can build
@@ -46,14 +64,9 @@ function parseObjectResource(resource) {
   if (index < 0 || text.indexOf(OBJECT_RESOURCE_SEPARATOR, index + 1) >= 0) {
     throw new TypeError(`invalid ${OBJECT_RESOURCE_V0}: ${resource}`);
   }
-  const decode = (part, label) => {
-    const decoded = base64urlDecode(part);
-    if (base64urlEncode(decoded) !== part) throw new TypeError(`invalid ${OBJECT_RESOURCE_V0} ${label}`);
-    return utf8DecodeLossy(decoded);
-  };
   return Object.freeze({
-    imageId: decode(text.slice(0, index), 'imageId'),
-    objectId: decode(text.slice(index + 1), 'objectId'),
+    imageId: decodePart(text.slice(0, index), `${OBJECT_RESOURCE_V0} imageId`),
+    objectId: decodePart(text.slice(index + 1), `${OBJECT_RESOURCE_V0} objectId`),
   });
 }
 
@@ -72,11 +85,12 @@ function canonicalForeignTargetText(target) {
 }
 
 function foreignRuntimeCallResource(imageId, definitionId, target = null) {
-  const base = encodePart(requiredText(imageId, 'foreign runtime resource imageId'))
+  const base = encodePart(imageId, 'foreign runtime resource imageId')
     + OBJECT_RESOURCE_SEPARATOR
-    + encodePart(requiredText(definitionId, 'foreign runtime resource definitionId'));
+    + encodePart(definitionId, 'foreign runtime resource definitionId');
   if (target === null || target === undefined) return base;
-  return base + OBJECT_RESOURCE_SEPARATOR + encodePart(canonicalForeignTargetText(target));
+  return base + OBJECT_RESOURCE_SEPARATOR
+    + encodePart(canonicalForeignTargetText(target), 'foreign runtime call resource target');
 }
 
 function parseForeignRuntimeCallResource(resource) {
@@ -85,12 +99,7 @@ function parseForeignRuntimeCallResource(resource) {
   if (parts.length !== 2 && parts.length !== 3) {
     throw new TypeError(`invalid ${FOREIGN_RUNTIME_RESOURCE_V0}: ${resource}`);
   }
-  const decode = (part, label) => {
-    if (part.length === 0) throw new TypeError(`invalid ${FOREIGN_RUNTIME_RESOURCE_V0} ${label}`);
-    const decoded = base64urlDecode(part);
-    if (base64urlEncode(decoded) !== part) throw new TypeError(`invalid ${FOREIGN_RUNTIME_RESOURCE_V0} ${label}`);
-    return utf8DecodeLossy(decoded);
-  };
+  const decode = (part, label) => decodePart(part, `${FOREIGN_RUNTIME_RESOURCE_V0} ${label}`);
   const imageId = decode(parts[0], 'imageId');
   const definitionId = decode(parts[1], 'definitionId');
   const targetText = parts.length === 3 ? decode(parts[2], 'target') : null;

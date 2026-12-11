@@ -1,4 +1,4 @@
-import {base64Decode, base64Encode} from '../support/portable-bytes.js';
+import {base64Decode, base64Encode, isWellFormedText} from '../support/portable-bytes.js';
 import {VALUE_KIND} from './kinds.js';
 
 const freeze = (record) => Object.freeze(record);
@@ -65,8 +65,17 @@ function requiredText(value, label) {
   return value;
 }
 
+// A reference names an Image and an object, so both parts obey the identifier text rule
+// (ADR 0108): ill-formed Unicode is refused, never replaced. A ref that could be stored but not
+// named as an authority resource would make every later traversal of it fail.
+function identifierText(value, label) {
+  const text = requiredText(value, label);
+  if (!isWellFormedText(text)) throw invalid(`${label} must be well-formed Unicode text (it holds a lone surrogate)`);
+  return text;
+}
+
 function objectRef(imageId, objectId) {
-  return freeze({kind: VALUE_KIND.REF, imageId: requiredText(imageId, 'imageId'), objectId: requiredText(objectId, 'objectId')});
+  return freeze({kind: VALUE_KIND.REF, imageId: identifierText(imageId, 'imageId'), objectId: identifierText(objectId, 'objectId')});
 }
 
 function pinnedRef(imageId, objectId, revision) {
@@ -74,7 +83,7 @@ function pinnedRef(imageId, objectId, revision) {
   if (typeof revision === 'number' && !Number.isSafeInteger(revision)) throw invalid('numeric revision must be a safe integer');
   const text = String(revision);
   if (text.length === 0) throw invalid('revision must not be empty');
-  return freeze({kind: VALUE_KIND.PINNED_REF, imageId: requiredText(imageId, 'imageId'), objectId: requiredText(objectId, 'objectId'), revision: text});
+  return freeze({kind: VALUE_KIND.PINNED_REF, imageId: identifierText(imageId, 'imageId'), objectId: identifierText(objectId, 'objectId'), revision: text});
 }
 
 function sameKeys(value, names) {

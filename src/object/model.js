@@ -1,3 +1,4 @@
+import {requireWellFormedText} from '../support/portable-bytes.js';
 import {canonicalizeValue, isObjectRef, isReference} from '../value/index.js';
 
 const SHAPE_INDEXED = Object.freeze({
@@ -38,6 +39,12 @@ function requiredText(value, label) {
   return value;
 }
 
+// A record's id and Image id are identifiers (ADR 0108): non-empty, well-formed Unicode text.
+// Refused here, at construction, so no ill-formed id is ever stored.
+function requiredIdentifier(value, label) {
+  return requireWellFormedText(requiredText(value, label), label);
+}
+
 function normalizeShapeSlots(slots) {
   if (!Array.isArray(slots)) throw new TypeError('shape slots must be an array');
   const seen = new Set();
@@ -71,8 +78,8 @@ function createShapeRecord(input) {
   const {id, imageId, slots = [], metadata = {}, updatedAt = null} = input ?? {};
   const record = {
     kind: 'shape',
-    id: requiredText(id, 'shape id'),
-    imageId: requiredText(imageId, 'shape imageId'),
+    id: requiredIdentifier(id, 'shape id'),
+    imageId: requiredIdentifier(imageId, 'shape imageId'),
     slots: normalizeShapeSlots(slots),
     metadata: normalizeMetadata(metadata, 'shape metadata'),
     updatedAt,
@@ -120,8 +127,8 @@ function createObjectRecord(input) {
   const {id, imageId, shape, behavior = null, slots = {}, metadata = {}, updatedAt = null} = input ?? {};
   const record = {
     kind: 'object',
-    id: requiredText(id, 'object id'),
-    imageId: requiredText(imageId, 'object imageId'),
+    id: requiredIdentifier(id, 'object id'),
+    imageId: requiredIdentifier(imageId, 'object imageId'),
     shape: normalizeRef(shape, 'object shape'),
     behavior: behavior === null ? null : normalizeRef(behavior, 'object behavior'),
     slots: normalizeObjectSlots(slots),
