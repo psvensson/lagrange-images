@@ -847,22 +847,33 @@ function mergePlanForeignReads(mergePlan, targetImageId) {
   return reads.sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
 }
 
+// The plan actions in which only the TARGET branch changed the record since the base: the source
+// branch still holds the base content there.
+const TARGET_ONLY_ACTIONS = new Set(['added-left', 'modified-left', 'removed-left']);
+
 // The working records of the target Image that a plan must not be applied over (ADR 0109).
 //
-// A plan is made from the target BRANCH frontier (`leftRecords`) and the source branch frontier
-// (`rightRecords`), and it is applied to the Image's working state, which is what the Image holds
-// at its head (`workingRecords`). The head differs from the target branch frontier whenever a
-// record was changed after the branch was last advanced.
+// A plan is made from the base, the target BRANCH frontier (`leftRecords`) and the source branch
+// frontier (`rightRecords`), and it is applied to the Image's working state, which is what the
+// Image holds at its head (`workingRecords`). The head differs from the target branch frontier
+// whenever a record was changed after the branch was last advanced.
 //
 // A working record DIVERGES when its content at the head differs from its content at the target
-// branch frontier, unless the plan decides that record (writes or removes it) and the head holds
-// either what the plan leaves there or what the source branch holds there. A record that exists
-// on one side only counts as different. So:
+// branch frontier, unless
+//   (a) the plan decides that record (writes or removes it) and the head already holds what the
+//       plan leaves there; or
+//   (b) the plan decides that record, the SOURCE branch changed it since the base (the plan's
+//       action for it is not one of TARGET_ONLY_ACTIONS), and the head holds what the source
+//       branch frontier holds there.
+// A record that exists on one side only counts as different. So:
 //   - a record nobody changed since the target branch frontier never diverges;
 //   - a record already in its merged state never diverges (nothing is written for it);
-//   - a record the plan decides, holding the source branch's content, does not diverge: that
-//     content is an input of this merge, as it is whenever the source branch is a later frontier
-//     of the same Image, and the plan's answer replaces it;
+//   - a record the source changed, holding the source's content, does not diverge: that content
+//     is an input of this merge, as it is when the source branch is a later frontier of the same
+//     Image, and the plan's answer replaces it;
+//   - a record only the target branch changed is never excused by (b). The source's content is
+//     then just the base content, so a working record holding it is a working revert,
+//     re-creation or deletion of its own, which the plan would silently undo;
 //   - anything else is a working change that is on neither branch or that the plan does not
 //     decide. Applying over it would overwrite it, and advancing the branch past it would take
 //     into the branch a change nobody merged.
@@ -883,13 +894,18 @@ function mergePlanWorkingDivergence(mergePlan, {leftRecords, rightRecords, worki
     planned.set(record.id, rehomeRecordToImage(record, record.imageId ?? null, targetImageId));
   }
   for (const id of mergePlan.removedIds) planned.set(id, null);
+  const targetOnly = new Set(
+    mergePlan.appliedChanges.filter(({action}) => TARGET_ONLY_ACTIONS.has(action)).map(({id}) => id),
+  );
   const same = (a, b) => (a === null || b === null ? a === b : canonicalJson(a) === canonicalJson(b));
   return [...new Set([...left.keys(), ...working.keys(), ...planned.keys()])]
     .sort(compareText)
     .filter((id) => {
       const now = working.get(id) ?? null;
       if (same(now, left.get(id) ?? null)) return false;
-      return !(planned.has(id) && (same(now, planned.get(id)) || same(now, right.get(id) ?? null)));
+      if (!planned.has(id)) return true;
+      if (same(now, planned.get(id))) return false;
+      return targetOnly.has(id) || !same(now, right.get(id) ?? null);
     });
 }
 

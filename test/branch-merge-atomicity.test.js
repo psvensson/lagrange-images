@@ -41,14 +41,16 @@ const note = (imageId, id, label) => ({
 // MAIN holds `keep`, `change` and `drop` when FEATURE is forked from its branch `main`. FEATURE
 // then changes `change`, adds `fresh` and removes `drop`; MAIN adds `local`. Merging `feature`
 // into `main` writes `change` and `fresh`, removes `drop` and advances `main`. `create` builds
-// the backend; left out, it is the mock.
-async function withFixture(body, {create = null} = {}) {
+// the backend; left out, it is the mock. `baseIds` are further records MAIN holds before the fork,
+// and `targetChanges` further changes MAIN makes before it advances `main`: those are on the
+// target branch and not on the source.
+async function withFixture(body, {create = null, baseIds = [], targetChanges = async () => {}} = {}) {
   const runtime = await createRuntime({backend: create ? {instance: create()} : {mode: 'mock'}});
   try {
     const {images} = runtime;
     await images.createImage({id: MAIN});
     await images.putShape(MAIN, {id: 'note-shape', slots: [{id: 'label', name: 'label'}]});
-    for (const id of ['keep', 'change', 'drop']) await images.putObject(MAIN, note(MAIN, id, `base-${id}`));
+    for (const id of ['keep', 'change', 'drop', ...baseIds]) await images.putObject(MAIN, note(MAIN, id, `base-${id}`));
     await createProject({images, imageId: MAIN, projectId: 'app', name: 'app'});
     await createBranch({images, imageId: MAIN, name: 'main'});
     await createBranch({images, imageId: MAIN, name: 'other'});
@@ -61,6 +63,7 @@ async function withFixture(body, {create = null} = {}) {
     await images.sweepRecords(FEATURE, ['drop']);
     await advanceBranch({images, imageId: FEATURE, name: 'feature'});
     await images.putObject(MAIN, note(MAIN, 'local', 'main-local'));
+    await targetChanges(images);
     await advanceBranch({images, imageId: MAIN, name: 'main'});
     return await body(runtime);
   } finally {
@@ -680,6 +683,195 @@ for (const [backendName, create] of BACKENDS) {
       assert.deepEqual(await rawState(runtime), before);
     }, {create});
   });
+  test(`${backendName}: a merge that would change the kind of a target record is refused with nothing written`, async () => {
+    // The source removed the record at `x` and put an Object there. The plan carries that Object
+    // for `x`; published as an update it would replace the target's Shape or lexical environment.
+    const kindFixture = async ({base, source}, body) => {
+      const runtime = await createRuntime({backend: {instance: create()}});
+      try {
+        const {images} = runtime;
+        await images.createImage({id: MAIN});
+        await images.putShape(MAIN, {id: 'note-shape', slots: [{id: 'label', name: 'label'}]});
+        await base(images);
+        await createBranch({images, imageId: MAIN, name: 'main'});
+        await forkImageFromBranch({
+          images, imageId: MAIN, branchName: 'main', targetImageId: FEATURE, createBranchName: 'feature',
+        });
+        await source(images);
+        await advanceBranch({images, imageId: FEATURE, name: 'feature'});
+        return await body(runtime);
+      } finally {
+        await runtime.close();
+      }
+    };
+    const becomesObject = async (images) => {
+      await images.sweepRecords(FEATURE, ['x']);
+      await images.putObject(FEATURE, note(FEATURE, 'x', 'now-an-object'));
+    };
+    const CASES = {
+      'a lexical environment': {
+        base: (images) => images.putLexicalEnvironment(MAIN, {id: 'x', bindings: {}}),
+        // Control: a change within the kind.
+        within: async (images) => {
+          const x = await images.getLexicalEnvironment(FEATURE, 'x');
+          await images.putLexicalEnvironment(FEATURE, {id: 'x', bindings: {}, metadata: {note: 'changed'}}, {expectedVersion: x._version});
+        },
+      },
+      'a Shape that a target Object is made of': {
+        base: async (images) => {
+          await images.putShape(MAIN, {id: 'x', slots: []});
+          await images.putObject(MAIN, {id: 'user', shape: objectRef(MAIN, 'x'), slots: {}});
+        },
+        // Control: another record of the source changes; the Shape stays.
+        within: (images) => images.putObject(FEATURE, note(FEATURE, 'added', 'feature-added')),
+      },
+    };
+    for (const [label, {base, within}] of Object.entries(CASES)) {
+      // eslint-disable-next-line no-await-in-loop
+      await kindFixture({base, source: within}, async (runtime) => {
+        const before = await rawState(runtime);
+        assert.equal((await merge(runtime.images)).applied, true, `control for ${label}`);
+        assert.notDeepEqual(await rawState(runtime), before);
+        assert.equal(recordOf(await rawState(runtime), 'x').kind, recordOf(before, 'x').kind);
+      });
+      // eslint-disable-next-line no-await-in-loop
+      await kindFixture({base, source: becomesObject}, async (runtime) => {
+        const before = await rawState(runtime);
+        await assert.rejects(
+          merge(runtime.images),
+          (error) => error instanceof TypeError && /record already exists with another kind/.test(error.message),
+          label,
+        );
+        assert.deepEqual(await rawState(runtime), before, label);
+      });
+    }
+  });
+
+  // The source branch's content excuses a working record only where the SOURCE changed that
+  // record since the base. Where only the target branch changed it (the plan's `added-left`,
+  // `modified-left` and `removed-left`), the source still holds the base content, and a working
+  // record holding it is a working change of its own: a revert, a re-creation or a deletion that
+  // the merge would silently undo.
+  const targetOnly = async (images) => {
+    const keep = await images.getObject(MAIN, 'keep');
+    await images.putObject(MAIN, note(MAIN, 'keep', 'main-keep'), {expectedVersion: keep._version});
+    await images.sweepRecords(MAIN, ['gone-here']);
+  };
+  // `gone-here` is in both Images at the fork; only the target branch removes it.
+  const withTargetOnlyChanges = (body) => withFixture(body, {create, baseIds: ['gone-here'], targetChanges: targetOnly});
+  const TARGET_ONLY_WORKING_CHANGES = {
+    'a revert of a record only the target branch modified': {
+      change: async (images) => {
+        const keep = await images.getObject(MAIN, 'keep');
+        await images.putObject(MAIN, note(MAIN, 'keep', 'base-keep'), {expectedVersion: keep._version});
+      },
+      diverged: ['keep'],
+    },
+    'a re-creation of a record only the target branch removed': {
+      change: (images) => images.putObject(MAIN, note(MAIN, 'gone-here', 'base-gone-here')),
+      diverged: ['gone-here'],
+    },
+    'a deletion of a record only the target branch added': {
+      change: (images) => images.sweepRecords(MAIN, ['local']),
+      diverged: ['local'],
+    },
+  };
+  for (const [label, {change, diverged}] of Object.entries(TARGET_ONLY_WORKING_CHANGES)) {
+    test(`${backendName}: working divergence (${label}) is refused although the source branch holds that content`, async () => {
+      // Control: the same fixture without the working change applies, and leaves the target
+      // branch's own changes as they are.
+      await withTargetOnlyChanges(async (runtime) => {
+        const {images} = runtime;
+        assert.equal((await merge(images)).applied, true);
+        assert.equal((await images.getObject(MAIN, 'keep')).slots.label.value, 'main-keep');
+        assert.equal(await images.getObject(MAIN, 'gone-here'), null);
+        assert.equal((await images.getObject(MAIN, 'local')).slots.label.value, 'main-local');
+        assert.equal((await images.getObject(MAIN, 'change')).slots.label.value, 'feature-change');
+      });
+      await withTargetOnlyChanges(async (runtime) => {
+        const {images} = runtime;
+        await change(images);
+        const before = await rawState(runtime);
+        const counting = countingImages(images);
+        await assert.rejects(merge(counting.images), (error) => {
+          named('BranchDivergenceError')(error);
+          assert.deepEqual(error.divergedIds, diverged);
+          return true;
+        });
+        assert.equal(counting.writeCount(), 0, 'no mutating call was made');
+        assert.deepEqual(await rawState(runtime), before);
+      });
+    });
+  }
+
+  test(`${backendName}: a working record equal to what the source changed it to is not divergence`, async () => {
+    // The positive side of the same rule: `change` was modified by the source, and the working
+    // record already holds the source's content.
+    await withTargetOnlyChanges(async (runtime) => {
+      const {images} = runtime;
+      const current = await images.getObject(MAIN, 'change');
+      await images.putObject(MAIN, note(MAIN, 'change', 'feature-change'), {expectedVersion: current._version});
+      assert.equal((await merge(images)).applied, true);
+      assert.equal((await images.getObject(MAIN, 'change'))._version, current._version + 1, 'not written again');
+    });
+  });
+
+  test(`${backendName}: inside one Image, work the plan reads as changed by the target only is not overwritten with the target branch's content`, async () => {
+    // main is created; x is changed in the working records; feature is created and so starts
+    // from that x; y is changed and feature advanced. With the base the merge takes for a source
+    // in the same Image, the plan reads x as changed by the TARGET only and would write main's
+    // old x over the working x.
+    // `earlier` says where the earlier work on x is: nowhere, before `feature` was created, or on
+    // `feature` itself, committed by an advance before its last one (the base is then that
+    // earlier advance, again later than `main`).
+    const flow = async (earlier, body) => {
+      const runtime = await createRuntime({backend: {instance: create()}});
+      try {
+        const {images} = runtime;
+        await images.createImage({id: MAIN});
+        await images.putShape(MAIN, {id: 'note-shape', slots: [{id: 'label', name: 'label'}]});
+        await images.putObject(MAIN, note(MAIN, 'x', 'x-at-main'));
+        await images.putObject(MAIN, note(MAIN, 'y', 'y-at-main'));
+        await createBranch({images, imageId: MAIN, name: 'main'});
+        const put = async (id, label) => {
+          const current = await images.getObject(MAIN, id);
+          await images.putObject(MAIN, note(MAIN, id, label), {expectedVersion: current._version});
+        };
+        if (earlier === 'before the source branch existed') await put('x', 'x-work');
+        await createBranch({images, imageId: MAIN, name: 'feature'});
+        if (earlier === 'on the source branch, before its previous advance') {
+          await put('x', 'x-work');
+          await advanceBranch({images, imageId: MAIN, name: 'feature'});
+        }
+        await put('y', 'y-work');
+        await advanceBranch({images, imageId: MAIN, name: 'feature'});
+        return await body(runtime, () => mergeBranches({images, imageId: MAIN, targetBranch: 'main', sourceBranch: 'feature'}));
+      } finally {
+        await runtime.close();
+      }
+    };
+    // Control: without the earlier work the merge applies, and publishes the advance alone.
+    await flow('nowhere', async (runtime, mergeFeature) => {
+      const frontier = await runtime.images.frontier(MAIN);
+      assert.equal((await mergeFeature()).applied, true);
+      assert.equal(await runtime.images.frontier(MAIN), frontier + 1);
+      assert.equal((await runtime.images.getObject(MAIN, 'y')).slots.label.value, 'y-work');
+    });
+    for (const earlier of ['before the source branch existed', 'on the source branch, before its previous advance']) {
+      // eslint-disable-next-line no-await-in-loop
+      await flow(earlier, async (runtime, mergeFeature) => {
+        const before = await rawState(runtime);
+        await assert.rejects(
+          mergeFeature(),
+          (error) => named('BranchDivergenceError')(error) && error.divergedIds.join() === 'x',
+          earlier,
+        );
+        assert.deepEqual(await rawState(runtime), before, earlier);
+        assert.equal((await runtime.images.getObject(MAIN, 'x')).slots.label.value, 'x-work');
+      });
+    }
+  });
+
   test(`${backendName}: a working record holding the source branch's content is replaced only where the plan decides it`, async () => {
     // Inside one Image: `main` holds keep = left, the working record and the branch `side` hold
     // keep = right, and both changed it since `other`. The merge of `side` into `main` conflicts
