@@ -1,0 +1,44 @@
+{
+  "schema": "images-decision-allocation-fixture/v1",
+  "capacity": {"east": 10, "west": 8, "zero": 0, "empty": 4},
+  "requests": [
+    {"id": "w5", "group": "west", "priority": 70, "score": 80, "units": 3},
+    {"id": "e2", "group": "east", "priority": 80, "score": 90, "units": 5},
+    {"id": "z2", "group": "zero", "priority": 80, "score": 79, "units": 1},
+    {"id": "w2", "group": "west", "priority": 90, "score": 80, "units": 9},
+    {"id": "e4", "group": "east", "priority": 60, "score": 99, "units": 2},
+    {"id": "w4", "group": "west", "priority": 70, "score": 85, "units": 5},
+    {"id": "e1", "group": "east", "priority": 90, "score": 75, "units": 6},
+    {"id": "w1", "group": "west", "priority": 100, "score": 69, "units": 1},
+    {"id": "z1", "group": "zero", "priority": 90, "score": 80, "units": 1},
+    {"id": "w3", "group": "west", "priority": 80, "score": 70, "units": 8},
+    {"id": "e3", "group": "east", "priority": 70, "score": 82, "units": 4},
+    {"id": "w6", "group": "west", "priority": 60, "score": 80, "units": 1}
+  ],
+  "revisions": [
+    {
+      "id": "v1",
+      "minimumScore": 70,
+      "expected": {
+        "decisions": [
+          ["e1", "accepted", 4], ["e2", "capacity", 4], ["e3", "accepted", 0], ["e4", "capacity", 0],
+          ["w1", "ineligible", 8], ["w2", "capacity", 8], ["w3", "accepted", 0], ["w4", "capacity", 0], ["w5", "capacity", 0], ["w6", "capacity", 0],
+          ["z1", "capacity", 0], ["z2", "capacity", 0]
+        ],
+        "remaining": {"east": 0, "west": 0, "zero": 0, "empty": 4}
+      }
+    },
+    {
+      "id": "v2",
+      "minimumScore": 80,
+      "expected": {
+        "decisions": [
+          ["e1", "ineligible", 10], ["e2", "accepted", 5], ["e3", "accepted", 1], ["e4", "capacity", 1],
+          ["w1", "ineligible", 8], ["w2", "capacity", 8], ["w3", "ineligible", 8], ["w4", "accepted", 3], ["w5", "accepted", 0], ["w6", "capacity", 0],
+          ["z1", "capacity", 0], ["z2", "ineligible", 0]
+        ],
+        "remaining": {"east": 1, "west": 0, "zero": 0, "empty": 4}
+      }
+    }
+  ]
+}
