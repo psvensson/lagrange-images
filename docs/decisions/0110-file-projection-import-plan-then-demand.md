@@ -138,9 +138,10 @@ conditional write. Step 3 covers each of these that a caller's files can select:
   and the ids minted from the default provider (next sections).
 
 The import lists these references by hand. `resolvedReferencesOfRecord`
-(`src/graph/references.js` on branch `agent/fix-36l5-20261211`, not on main) is the one listing of
-what the Image service resolves at put time. When the two changes meet, the import's listing moves
-to it.
+(`src/graph/references.js`, bead `lagrange-images-36l5`, on main since `ad1fe2e`) is the one
+listing of what the Image service resolves at put time, pinned by
+`test/put-validation-authority.test.js`. The import does not use it yet. Moving the import's
+listing to it is a follow-up and is not done here.
 
 ### The Project's own storage
 
