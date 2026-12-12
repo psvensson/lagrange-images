@@ -27,9 +27,10 @@ function requireObjectsInCanonicalOrder(require, operation, identities) {
     distinct.push({imageId, objectId});
   }
   distinct.sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
-  for (const {imageId, objectId} of distinct) {
-    require({operation, resource: objectResource(imageId, objectId)});
-  }
+  // Every name is built before the first demand, so an identity that cannot be named (ADR 0108)
+  // refuses the whole list before anything is demanded.
+  const demands = distinct.map(({imageId, objectId}) => ({operation, resource: objectResource(imageId, objectId)}));
+  for (const demand of demands) require(demand);
 }
 
 // Read, in demand rounds, every record reachable from `targets` through non-pinned references

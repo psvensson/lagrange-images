@@ -459,6 +459,22 @@ pooled instance != activation state
 - v0 grants are exact-match `{operation, resource}` pairs. Do not add wildcards, inheritance, resource trees or deny rules without a new decision.
 - Authority belongs to the individual call, never to a long-lived runtime instance. A shared foreign runtime may serve many authorities; a host operation resolves against the active call's context, and no active context means no host authority.
 
+### General authority invariants
+
+Owner direction, 2026-12-11. These hold for every authorized seam, existing or new. A seam that cannot meet one is redesigned or recorded as a defect; it is not excepted.
+
+- **References confer identity, not permission.** A ref, an id argument, a member target, a dependency edge, a `derivedFrom` origin or a branch head's frontier names something. Holding, reading or being handed one grants nothing on what it names.
+- **Read authority never implicitly becomes execution or mutation authority.** Running code needs its own execute grant and writing needs its own write grant, each demanded for itself. `object/read` on a Block, a class or a namespace authorizes reading that object and nothing else (ADR 0104).
+- **Every traversal stays within explicitly granted authority.** A seam that follows references demands each newly discovered record before it reads it, a whole round before any record of the round (ADR 0104, ADR 0106). A grant on one object is not authority over its closure, its Image or its history. Reading a whole Image or its history needs a capability that says so.
+- **Resource identity is collision-free over its admitted domain.** A resource name is injective over every identifier it accepts. An identifier it cannot name injectively is refused at the canonical boundary; it is never normalized, repaired or mapped to a replacement character, and an existing grant is never reinterpreted. Identities are compared as tuples; nothing is joined with a separator (ADR 0039, `requireObjectsInCanonicalOrder`, `TupleMap`).
+- **Authorized material is the exact material consumed.** What a seam demanded on and observed is what it uses. It does not read the same thing again after authorization, and it does not recompute a plan it was authorized for (ADR 0106).
+- **All required mutation authority is established before effects begin.** Every write, creation, removal and advance an operation will make is demanded before its first mutation. An operation never starts writing and then meets a missing grant.
+- **Multi-record publication does not expose partial application state.** A change that spans several records commits as one conditional publication or not at all, through the backend transaction contract (ADR 0032). A check followed by sequential writes is not that, and must not be described as atomic.
+
+Before adding a capability, a resource kind or a helper, read `docs/ownership.md` and the ADRs for the owner that already exists, and use it.
+
+Known places where these do not hold yet are Beads, not exceptions: `lagrange-images-wnxa`, `lagrange-images-s0jj`, `lagrange-images-mkea`, `lagrange-images-awai`, `lagrange-images-36l5`, `lagrange-images-d9ga`, `lagrange-images-7pe2`, `lagrange-images-o2u7`, `lagrange-images-p63z`, `lagrange-images-vo7f`, `lagrange-images-unek`.
+
 ### Component host imports
 
 - A binding declaration decides which host interfaces are *wired*; it never decides authorization (ADR 0038). `undeclared != unauthorized`.
@@ -470,8 +486,9 @@ pooled instance != activation state
 
 ### Image object projection
 
+- An identifier is non-empty **well-formed** Unicode text (ADR 0108). A lone surrogate has no UTF-8 encoding and `TextEncoder` replaces it with U+FFFD, so an encoder built on `utf8Encode` is not injective. Derive every new identity (resource name, object id, token, storage key) with `utf8EncodeStrict` (object ids derived from language names do not yet, bead `lagrange-images-pi05`), and refuse ill-formed ids where they enter with `requireWellFormedText`. Never replace, normalize or escape.
 - Never name an authority resource by concatenating identifiers. `imageId`/`objectId` do not forbid a separator, so `a/b` + `c` and `a` + `b/c` collide. Build every object resource with `objectResource()` (ADR 0039).
-- The same rule applies to *every* keyed lookup on a multi-part identity, not just to authority resource names. Image ids, object ids, representations, policy ids, roles and authority operations are all arbitrary non-empty text, so NUL is no safer a separator than `/` — and a raw NUL in source renders as a space in most tools, which is how three of these survived review. For an in-memory key, use `TupleMap`/`TupleSet` from `src/support/tuple-map.js`; never join and never `split` a composite key back apart. Reach for `objectResource()` only when a single *durable* string is genuinely required.
+- The same rule applies to *every* keyed lookup on a multi-part identity, not just to authority resource names. Image ids, object ids, representations, policy ids, roles and authority operations are all arbitrary non-empty text (ids: well-formed, ADR 0108), so NUL is no safer a separator than `/` — and a raw NUL in source renders as a space in most tools, which is how three of these survived review. For an in-memory key, use `TupleMap`/`TupleSet` from `src/support/tuple-map.js`; never join and never `split` a composite key back apart. Reach for `objectResource()` only when a single *durable* string is genuinely required.
 - `object/read` is whole-object authority. A projection's field mapping is typing policy, not a field-level capability, and does not attenuate anything.
 - A projection never follows a ref: authority for one object must not imply authority for what it points at. A mapped ref slot is rejected.
 - `image-projection-binding/v1` is structural by stable slot ID. Shape identity is not part of compatibility; a nominal restriction would be a later version with an explicit shape edge.

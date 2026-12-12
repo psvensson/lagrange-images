@@ -199,7 +199,7 @@ import {
   referencesOfValue,
   textValue,
 } from './value/scalars.js';
-import {objectResource, parseObjectResource} from './authority/object-resource.js';
+import {imageResource, objectResource, parseImageResource, parseObjectResource} from './authority/object-resource.js';
 import {objectVersionToken} from './object/version-token.js';
 import {
   IMAGE_SHAPE_MIGRATION_PLAN_V1,
@@ -569,7 +569,9 @@ export {
   objectRef,
   textValue,
   referencesOfValue,
+  imageResource,
   objectResource,
+  parseImageResource,
   parseObjectResource,
   objectVersionToken,
   IMAGE_SHAPE_MIGRATION_PLAN_V1,
