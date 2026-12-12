@@ -24,8 +24,9 @@ import {
   textValue,
   upgradeManagedProjectRelease,
 } from '../src/runtime.js';
+import {records} from '../src/image/storage-layout.js';
 import {observeRecordsInDemandRounds} from '../src/project/object-demands.js';
-import {countedIds, countingCrypto} from './support/managed-upgrade-grants.js';
+import {countingCrypto, mintingCrypto} from './support/managed-upgrade-grants.js';
 
 // Witnesses for bead lagrange-images-awai (ADR 0113). Before the repair the authorized
 // managed-Project upgrade demanded `object/write` on the installation head and nothing else, and
@@ -36,7 +37,7 @@ import {countedIds, countingCrypto} from './support/managed-upgrade-grants.js';
 //
 // Each of the first ten tests asserts the CORRECT behaviour for a caller that holds `object/write`
 // on its own installation head and nothing else. The two controls passed before the repair too.
-// The tests after them, added with the repair, give the caller grants.
+// The tests after them, added with the repair, give the caller grants and use a wider fixture.
 
 const DST = 'dst';
 const A = 'project-a';
@@ -345,76 +346,249 @@ test('(b) the closure of an installed member target is not read without a demand
 // else is now refused at the second demand, so the witnesses above cannot tell the later demands
 // apart. The tests below give the caller grants.
 
+// A wider target for these tests. Project A is installed with TWO members, so the member-record
+// round and both closure rounds hold more than one record:
+//
+//   app/config -> cfg (cfg-shape)                                changed by release a2
+//   app/pair   -> pair (pair-shape) -> left, right (cfg-shape)   unchanged by a2, so reused
+//
+// Release a2 also adds the member lib/kernel. Project B is installed beside it, as above.
+async function putPair(images, imageId) {
+  await images.putShape(imageId, {id: 'pair-shape', slots: [{id: 'left', name: 'left'}, {id: 'right', name: 'right'}]});
+  for (const side of ['left', 'right']) {
+    await images.putObject(imageId, {id: side, shape: objectRef(imageId, 'cfg-shape'), slots: {label: textValue(side)}});
+  }
+  await images.putObject(imageId, {
+    id: 'pair',
+    shape: objectRef(imageId, 'pair-shape'),
+    slots: {left: objectRef(imageId, 'left'), right: objectRef(imageId, 'right')},
+  });
+}
+
+async function withWideFixture(body) {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const images = runtime.images;
+    for (const id of ['src-a1', 'src-a2', 'src-b', DST]) await images.createImage({id});
+    await putConfig(images, 'src-a1', 'a-v1');
+    await putPair(images, 'src-a1');
+    const a1 = await captureRelease(images, 'src-a1', A, [['app/config', 'cfg'], ['app/pair', 'pair']]);
+    await putConfig(images, 'src-a2', 'a-v2');
+    await putPair(images, 'src-a2');
+    await images.putCodeArtifact('src-a2', kernel);
+    const a2 = await captureRelease(images, 'src-a2', A, [['app/config', 'cfg'], ['app/pair', 'pair'], ['lib/kernel', 'kernel']]);
+    await images.putCodeArtifact('src-b', kernel);
+    const b1 = await captureRelease(images, 'src-b', B, [['b/kernel', 'kernel']]);
+    await installManagedProjectRelease({
+      images, targetImageId: DST, release: a1.release, material: a1.material, provenance: {note: INSTALLER_NOTE},
+    });
+    await installManagedProjectRelease({images, targetImageId: DST, release: b1.release, material: b1.material});
+    const fixture = {
+      runtime, a1, a2, b1,
+      a: await installationRecords(images, A),
+      b: await installationRecords(images, B),
+      historyLength: (await images.history(DST)).length,
+    };
+    return await body(fixture);
+  } finally {
+    await runtime.close();
+  }
+}
+
 // The three installation Shapes, in canonical order.
 const SHAPES = [
   PROJECT_INSTALLATION_HEAD_SHAPE_ID,
   PROJECT_INSTALLATION_MEMBER_SHAPE_ID,
   PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID,
 ];
-// The upgrade of Project A to a2 writes six new records: three imported graph records, two member
-// records and one snapshot. The caller picks their ids through `countingCrypto('new')`.
-const NEW_IDS = countedIds('new', 6);
+// The upgrade of the wide Project A to a2 writes six new records: two imported graph records (the
+// changed cfg and the kernel), three member records and one snapshot. The caller picks their ids
+// through `mintingCrypto(NEW_IDS)`. They are minted in this order, which is not canonical order.
+const NEW_IDS = ['new-d', 'new-b', 'new-f', 'new-a', 'new-e', 'new-c'];
 
-// Every demand of the upgrade of Project A from a1 to a2, in order: the head for writing, then
-// for reading; the snapshot; the member records; the installation Shapes; the installed member
-// targets; what those reference; and every record of the batch. Each round is in canonical order.
-function demandsOfUpgrade(fixture) {
+// Every demand of the upgrade of the wide Project A from a1 to a2, round by round, in order. Each
+// round is in canonical order. The closure of the two installed member targets is two rounds deep.
+function roundsOfUpgrade(fixture, newIds = NEW_IDS) {
   const {state, own, closure} = fixture.a;
   const memberRecords = [...own.keys()].filter((id) => id !== state.snapshotId).sort();
   const targets = state.installation.members.map((member) => member.target.objectId).sort();
   const referenced = [...closure.keys()].filter((id) => !targets.includes(id)).sort();
+  const batch = [...newIds].sort();
+  const reads = (ids) => ids.map((id) => readOf(DST, id));
   return [
-    write(DST, HEAD_A),
-    readOf(DST, HEAD_A),
-    readOf(DST, state.snapshotId),
-    ...memberRecords.map((id) => readOf(DST, id)),
-    ...SHAPES.map((id) => readOf(DST, id)),
-    ...targets.map((id) => readOf(DST, id)),
-    ...referenced.map((id) => readOf(DST, id)),
-    ...NEW_IDS.map((id) => write(DST, id)),
+    {name: 'the head, for writing', ids: [HEAD_A], demands: [write(DST, HEAD_A)]},
+    {name: 'the head, for reading', ids: [HEAD_A], demands: reads([HEAD_A])},
+    {name: 'the snapshot', ids: [state.snapshotId], demands: reads([state.snapshotId])},
+    {name: 'the member records', ids: memberRecords, demands: reads(memberRecords)},
+    {name: 'the installation Shapes', ids: SHAPES, demands: reads(SHAPES)},
+    {name: 'the installed member targets', ids: targets, demands: reads(targets)},
+    {name: 'the records the targets reference', ids: referenced, demands: reads(referenced)},
+    {name: 'the batch, for reading', ids: batch, demands: reads(batch)},
+    {name: 'the batch, for writing', ids: batch, demands: batch.map((id) => write(DST, id))},
   ];
 }
+const demandsOfUpgrade = (fixture, newIds) => roundsOfUpgrade(fixture, newIds).flatMap((round) => round.demands);
 
 const demandsOf = (seen) => seen.events.filter((event) => event.kind === 'demand')
   .map(({operation, resource}) => ({operation, resource}));
 const mutationsOf = (seen) => seen.events.filter((event) => event.kind === 'call' && isMutation(event.method))
   .map((event) => event.method);
+const readDemandedBefore = (events, index, id) => events.slice(0, index).some((earlier) => earlier.kind === 'demand'
+  && earlier.operation === OBJECT_READ_OPERATION && earlier.resource === objectResource(DST, id));
 
-// Every read of a record of `dst` that had no `object/read` demand on that record before it.
+// Every read of a record of `dst` through the ImageService that had no `object/read` demand on
+// that record before it.
 function readsWithoutDemand(seen) {
   const found = [];
   seen.events.forEach((event, index) => {
     if (event.kind !== 'call' || isMutation(event.method) || event.imageId !== DST) return;
     for (const id of event.ids) {
-      const demanded = seen.events.slice(0, index).some((earlier) => earlier.kind === 'demand'
-        && earlier.operation === OBJECT_READ_OPERATION && earlier.resource === objectResource(DST, id));
-      if (!demanded) found.push(`${event.method} ${id}`);
+      if (!readDemandedBefore(seen.events, index, id)) found.push(`${event.method} ${id}`);
     }
   });
   return found;
 }
 
+// `observe` wraps the ImageService in a Proxy, so it sees the calls the upgrade makes and not the
+// reads the service makes on itself: `createRecords` reads the record at every candidate id and
+// every record a candidate references. Those reach the backend. This records, into the same
+// ordered log, every `get` and `scan` of the records of `dst` that reaches the backend, whoever
+// makes it. The methods are replaced ON the backend object, because the service, its locator and
+// its remote resolution each hold their own reference to it. Returns a function that stops it.
+function recordBackendReads(runtime, events) {
+  const backend = runtime.images.backend;
+  const collection = records(DST);
+  const note = (method, args) => {
+    if (args[0] === collection) events.push({kind: 'backend', method, id: method === 'get' ? args[1] : null});
+  };
+  const patched = [];
+  const patch = (method, replacement) => {
+    patched.push({method, original: backend[method], hadOwn: Object.hasOwn(backend, method)});
+    backend[method] = replacement(backend[method]);
+  };
+  for (const method of ['get', 'scan']) {
+    patch(method, (original) => function recorded(...args) {
+      note(method, args);
+      return original.apply(this, args);
+    });
+  }
+  // A scoped transaction is frozen, so its reads are recorded on a view that inherits from it.
+  patch('transaction', (original) => function recorded(callback) {
+    return original.call(this, (transaction) => {
+      const view = Object.create(transaction);
+      for (const method of ['get', 'scan']) {
+        const scoped = transaction[method];
+        if (typeof scoped !== 'function') continue;
+        Object.defineProperty(view, method, {
+          value: (...args) => {
+            note(method, args);
+            return scoped.apply(transaction, args);
+          },
+        });
+      }
+      return callback(view);
+    });
+  });
+  return () => {
+    for (const {method, original, hadOwn} of patched) {
+      if (hadOwn) backend[method] = original;
+      else delete backend[method];
+    }
+  };
+}
+
+// The upgrade, with every backend read of `dst` during it recorded in `seen.events`.
+async function upgradeRecorded(seen, fixture, options = {}) {
+  const stop = recordBackendReads(fixture.runtime, seen.events);
+  try {
+    return await upgrade(seen, fixture, options);
+  } finally {
+    stop();
+  }
+}
+
+const backendReadsOf = (seen, id) => seen.events.filter((event) => event.kind === 'backend' && event.id === id);
+
+// Every record of `dst` read at the backend that had no `object/read` demand on it before.
+function backendReadsWithoutDemand(seen) {
+  const found = new Set();
+  seen.events.forEach((event, index) => {
+    if (event.kind !== 'backend' || event.method !== 'get') return;
+    if (!readDemandedBefore(seen.events, index, event.id)) found.add(event.id);
+  });
+  return [...found].sort();
+}
+
+test('control: the backend recorder sees a read the Image service makes on itself, which the ImageService observer does not', async () => {
+  await withWideFixture(async (fixture) => {
+    const seen = observe(fixture.runtime, []);
+    const stop = recordBackendReads(fixture.runtime, seen.events);
+    try {
+      await seen.images.createRecords(DST, [{kind: 'shape', id: 'probe-shape', slots: [{id: 'x', name: 'x'}]}]);
+    } finally {
+      stop();
+    }
+    // The observer saw one call, and no read.
+    assert.deepEqual(seen.events.filter((event) => event.kind === 'call').map((event) => event.method), ['createRecords']);
+    // The service read the record at the candidate id before it inserted there.
+    assert.ok(backendReadsOf(seen, 'probe-shape').length > 0, 'the read of the candidate id was not recorded');
+    // After stop() nothing more is recorded.
+    const recorded = seen.events.length;
+    await fixture.runtime.images.getRecord(DST, 'probe-shape');
+    assert.equal(seen.events.length, recorded);
+  });
+});
+
 test('a caller holding exactly the demanded grants upgrades: every record is demanded before it is read or written', async () => {
-  await withFixture(async (fixture) => {
-    const expected = demandsOfUpgrade(fixture);
+  await withWideFixture(async (fixture) => {
+    const rounds = roundsOfUpgrade(fixture);
+    const expected = rounds.flatMap((round) => round.demands);
     const seen = observe(fixture.runtime, expected);
-    const outcome = await upgrade(seen, fixture, {crypto: countingCrypto('new')});
+    const outcome = await upgradeRecorded(seen, fixture, {crypto: mintingCrypto(NEW_IDS)});
     assert.equal(outcome.error, undefined, `${outcome.error?.name}: ${outcome.error?.message}`);
     assert.equal(outcome.result.upgraded, true);
+    // The unchanged member is reused, so the import preparation reads existing records too.
+    assert.deepEqual(outcome.result.reusedMemberKeys, ['app/pair']);
 
     assert.deepEqual(demandsOf(seen), expected);
+    // No read without a demand: neither one the upgrade makes through the ImageService, nor one
+    // the ImageService makes on itself while it validates the batch. The Image is never listed.
     assert.deepEqual(readsWithoutDemand(seen), []);
-    assert.deepEqual(seen.undemandedWrites(), []);
-    // A round is demanded whole before any record of it is read.
-    const lastShapeDemand = seen.events.findLastIndex((event) => event.kind === 'demand'
-      && SHAPES.some((id) => event.resource === objectResource(DST, id)));
-    const firstShapeRead = seen.events.findIndex((event) => event.kind === 'call' && event.ids.some((id) => SHAPES.includes(id)));
-    assert.ok(lastShapeDemand < firstShapeRead, 'the three Shape demands precede the first Shape read');
+    assert.deepEqual(backendReadsWithoutDemand(seen), []);
+    assert.deepEqual(seen.events.filter((event) => event.kind === 'backend' && event.method === 'scan'), []);
+    assert.deepEqual([...seen.calls('listObjects'), ...seen.calls('listRecords')], []);
+    for (const id of NEW_IDS) {
+      assert.ok(backendReadsOf(seen, id).length > 0, `the Image service read the record at batch id ${id}`);
+    }
 
-    // The writes are one batch and the head. The list demanded is the list written, and no demand
-    // comes after the first write.
+    // A round is demanded whole before any record of it is read, and the rounds that can hold
+    // several records do here.
+    for (const round of rounds.filter((each) => each.demands[0].operation === OBJECT_READ_OPERATION)) {
+      const lastDemand = seen.events.findLastIndex((event) => event.kind === 'demand'
+        && round.demands.some((demand) => demand.operation === event.operation && demand.resource === event.resource));
+      const firstRead = seen.events.findIndex((event) => (event.kind === 'backend' && round.ids.includes(event.id))
+        || (event.kind === 'call' && event.imageId === DST && event.ids.some((id) => round.ids.includes(id))));
+      assert.ok(firstRead >= 0, `${round.name}: read`);
+      assert.ok(lastDemand < firstRead, `${round.name}: every demand of the round precedes its first read`);
+    }
+    assert.deepEqual(
+      rounds.map((round) => round.ids.length),
+      [1, 1, 1, 2, 3, 2, 4, 6, 6],
+      'the member-record round, both closure rounds and the batch hold several records',
+    );
+
+    // The reuse discovery and the import preparation read the observed closure, not the Image:
+    // every record of it is fetched through the ImageService exactly once.
+    for (const id of fixture.a.closure.keys()) {
+      const reads = seen.calls('getRecord').filter((call) => call.imageId === DST && call.ids.includes(id));
+      assert.equal(reads.length, 1, `closure record ${id} is read from the Image once`);
+    }
+
+    // The writes are one batch and the head. The list demanded is the list written (the batch
+    // is in minting order, the demands in canonical order), and no demand comes after the first
+    // write.
     assert.deepEqual(mutationsOf(seen), ['createRecords', 'putObject']);
-    assert.deepEqual(seen.calls('createRecords').map((call) => [...call.ids].sort()), [NEW_IDS]);
+    assert.deepEqual(seen.calls('createRecords').map((call) => call.ids), [NEW_IDS]);
     assert.deepEqual(seen.calls('putObject').map((call) => call.ids), [[HEAD_A]]);
     const firstWrite = seen.events.findIndex((event) => event.kind === 'call' && isMutation(event.method));
     assert.deepEqual(seen.events.slice(firstWrite).filter((event) => event.kind === 'demand'), []);
@@ -425,63 +599,105 @@ test('a caller holding exactly the demanded grants upgrades: every record is dem
 });
 
 test('one missing grant refuses the whole upgrade: the refused record is not read and nothing is written', async () => {
-  const count = await withFixture(async (fixture) => demandsOfUpgrade(fixture).length);
+  const count = await withWideFixture(async (fixture) => demandsOfUpgrade(fixture).length);
   for (let missing = 0; missing < count; missing += 1) {
-    await withFixture(async (fixture) => {
+    await withWideFixture(async (fixture) => {
       const expected = demandsOfUpgrade(fixture);
       const refused = expected[missing];
       const refusedId = parseObjectResource(refused.resource).objectId;
       const label = `without ${refused.operation} on ${DST}/${refusedId} (demand ${missing + 1} of ${count})`;
       const seen = observe(fixture.runtime, expected.filter((demand, index) => index !== missing));
-      const outcome = await upgrade(seen, fixture, {crypto: countingCrypto('new')});
+      const outcome = await upgradeRecorded(seen, fixture, {crypto: mintingCrypto(NEW_IDS)});
       assert.equal(outcome.error?.name, 'AuthorityError', label);
       assert.deepEqual({operation: outcome.error.operation, resource: outcome.error.resource}, refused, label);
       // It is refused at that demand: everything before it was demanded, nothing after it.
       assert.deepEqual(demandsOf(seen), expected.slice(0, missing + 1), label);
       assert.deepEqual(readsWithoutDemand(seen), [], label);
-      const callsNamingRefused = seen.events.filter((event) => event.kind === 'call' && event.ids.includes(refusedId));
-      assert.deepEqual(callsNamingRefused, [], label);
+      assert.deepEqual(backendReadsWithoutDemand(seen), [], label);
+      if (refused.operation === OBJECT_READ_OPERATION) {
+        // The refused record was never read, by the upgrade or by the Image service.
+        assert.deepEqual(seen.events.filter((event) => event.kind === 'call' && event.ids.includes(refusedId)), [], label);
+        assert.deepEqual(backendReadsOf(seen, refusedId), [], label);
+      }
       assert.deepEqual(mutationsOf(seen), [], label);
       assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength, label);
     });
   }
 });
 
+test('a caller that may write an occupied id but not read it is refused before the Image service reads the record there', async () => {
+  await withWideFixture(async (fixture) => {
+    // The caller mints, as the id of its first new record, the id of a record of Project B's
+    // installation. It holds object/write on that id and no object/read.
+    const occupied = fixture.b.state.snapshotId;
+    const ids = [occupied, ...NEW_IDS.slice(1)];
+    const expected = demandsOfUpgrade(fixture, ids);
+    const refused = readOf(DST, occupied);
+    const refusedAt = expected.findIndex((demand) => demand.operation === refused.operation && demand.resource === refused.resource);
+    const seen = observe(fixture.runtime, expected.filter((demand, index) => index !== refusedAt));
+    const outcome = await upgradeRecorded(seen, fixture, {crypto: mintingCrypto(ids)});
+    assert.equal(outcome.error?.name, 'AuthorityError', `${outcome.error?.name}: ${outcome.error?.message}`);
+    assert.deepEqual({operation: outcome.error.operation, resource: outcome.error.resource}, refused);
+    assert.deepEqual(demandsOf(seen), expected.slice(0, refusedAt + 1));
+    // Nothing was read at that id, so nothing about its occupant is told, and nothing is written.
+    assert.deepEqual(backendReadsOf(seen, occupied), []);
+    assert.deepEqual(backendReadsWithoutDemand(seen), []);
+    assert.deepEqual(mutationsOf(seen), []);
+    assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength);
+  });
+
+  // With object/read on the occupied id as well, the Image service's own refusal of the insert
+  // reaches the caller. It is about a record the caller may read. Nothing is written.
+  await withWideFixture(async (fixture) => {
+    const occupied = fixture.b.state.snapshotId;
+    const ids = [occupied, ...NEW_IDS.slice(1)];
+    const seen = observe(fixture.runtime, demandsOfUpgrade(fixture, ids));
+    const outcome = await upgradeRecorded(seen, fixture, {crypto: mintingCrypto(ids)});
+    assert.equal(outcome.error?.name, 'VersionConflictError', `${outcome.error?.name}: ${outcome.error?.message}`);
+    assert.deepEqual(backendReadsWithoutDemand(seen), []);
+    assert.deepEqual(mutationsOf(seen), ['createRecords']);
+    assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength);
+  });
+});
+
 test('(a) a caller that may read the head, the snapshot and the member records is told the installed release; one that may not read the snapshot is not', async () => {
-  await withFixture(async (fixture) => {
+  await withWideFixture(async (fixture) => {
     const installationReads = demandsOfUpgrade(fixture).slice(0, 3 + fixture.a.state.installation.members.length);
 
     // A stale expectation: the installed release id is in the snapshot record, which this caller
     // may read.
     const stale = observe(fixture.runtime, installationReads);
-    const conflict = await upgrade(stale, fixture, {expectedReleaseId: 'a-guess'});
+    const conflict = await upgradeRecorded(stale, fixture, {expectedReleaseId: 'a-guess'});
     assert.equal(conflict.error?.name, 'ManagedProjectInstallationConflictError');
     assert.equal(conflict.error.currentReleaseId, fixture.a1.release.releaseId);
     assert.deepEqual(demandsOf(stale), installationReads);
     assert.deepEqual(readsWithoutDemand(stale), []);
+    assert.deepEqual(backendReadsWithoutDemand(stale), []);
     assert.deepEqual(mutationsOf(stale), []);
 
     // A replay of the installed release returns the installation those records hold.
     const replayed = observe(fixture.runtime, installationReads);
-    const replay = await upgrade(replayed, fixture, {release: fixture.a1.release, material: fixture.a1.material});
+    const replay = await upgradeRecorded(replayed, fixture, {release: fixture.a1.release, material: fixture.a1.material});
     assert.equal(replay.result?.upgraded, false, `${replay.error?.name}: ${replay.error?.message}`);
     assert.deepEqual(replay.result.installation, fixture.a.state.installation);
     assert.deepEqual(demandsOf(replayed), installationReads);
     assert.deepEqual(readsWithoutDemand(replayed), []);
+    assert.deepEqual(backendReadsWithoutDemand(replayed), []);
     assert.deepEqual(mutationsOf(replayed), []);
 
     // Write and read on the head alone: refused at the snapshot, before the release id is read.
     const headOnly = observe(fixture.runtime, installationReads.slice(0, 2));
-    const refusal = await upgrade(headOnly, fixture, {expectedReleaseId: 'a-guess'});
+    const refusal = await upgradeRecorded(headOnly, fixture, {expectedReleaseId: 'a-guess'});
     assert.equal(refusal.error?.name, 'AuthorityError');
     assert.deepEqual({operation: refusal.error.operation, resource: refusal.error.resource}, installationReads[2]);
     assert.ok(!told(refusal).includes(fixture.a1.release.releaseId));
     assert.deepEqual(headOnly.calls('getRecord').map((call) => call.ids), [[HEAD_A]]);
+    assert.deepEqual(backendReadsOf(headOnly, fixture.a.state.snapshotId), []);
   });
 });
 
 test('a missing installation Shape is refused, not created, by the authorized upgrade', async () => {
-  await withFixture(async (fixture) => {
+  await withWideFixture(async (fixture) => {
     const seen = observe(fixture.runtime, demandsOfUpgrade(fixture));
     // A store that does not hold the member Shape.
     const images = new Proxy(seen.images, {
@@ -492,7 +708,7 @@ test('a missing installation Shape is refused, not created, by the authorized up
         );
       },
     });
-    const outcome = await upgrade({require: seen.require, images}, fixture, {crypto: countingCrypto('new')});
+    const outcome = await upgrade({require: seen.require, images}, fixture, {crypto: mintingCrypto(NEW_IDS)});
     assert.equal(outcome.error?.name, 'ManagedProjectInstallationError', `${outcome.error?.name}: ${outcome.error?.message}`);
     assert.deepEqual(mutationsOf(seen), []);
     assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength);
@@ -503,7 +719,7 @@ test('a missing installation Shape is refused, not created, by the authorized up
 // upgrade moves the head in between, the batch has already been written (unreachable from the
 // head) and the seam reads the winner's installation to answer. That read is under demands too.
 test('a head that moved during the upgrade is re-read under demands: the winner\'s snapshot is demanded before it is read', async () => {
-  await withFixture(async (fixture) => {
+  await withWideFixture(async (fixture) => {
     const expected = demandsOfUpgrade(fixture);
     const seen = observe(fixture.runtime, expected);
     let raced = false;
@@ -525,7 +741,7 @@ test('a head that moved during the upgrade is re-read under demands: the winner\
         };
       },
     });
-    const outcome = await upgrade({require: seen.require, images}, fixture, {crypto: countingCrypto('new')});
+    const outcome = await upgrade({require: seen.require, images}, fixture, {crypto: mintingCrypto(NEW_IDS)});
     const winner = await readManagedProjectInstallationState({images: fixture.runtime.images, targetImageId: DST, projectId: A});
     assert.ok(winner.snapshotId.startsWith('winner-'), 'the other upgrade won the head');
 
@@ -540,40 +756,59 @@ test('a head that moved during the upgrade is re-read under demands: the winner\
 // The reuse discovery and the import preparation of an authorized upgrade read through this
 // reader. They read nothing outside the demanded closure today, so the refusal is not reachable
 // through the seam; it is what keeps a later change from reading past what was demanded.
-test('the reader of a demanded closure serves the records that were demanded and refuses any other read', async () => {
-  await withFixture(async (fixture) => {
-    const target = fixture.a.state.installation.members[0].target;
+test('the reader of a demanded closure is told each round whole, serves the records that were demanded and refuses any other read', async () => {
+  await withWideFixture(async (fixture) => {
+    const targets = fixture.a.state.installation.members.map((member) => member.target);
+    const targetIds = targets.map((target) => target.objectId).sort();
+    const referenced = [...fixture.a.closure.keys()].filter((id) => !targetIds.includes(id)).sort();
+    // What the walk is told, and what it then reads before it is told the next round.
     const rounds = [];
+    const images = {
+      getRecord: async (imageId, objectId) => {
+        rounds.at(-1).reads.push(objectId);
+        return await fixture.runtime.images.getRecord(imageId, objectId);
+      },
+    };
     const reader = await observeRecordsInDemandRounds({
-      images: fixture.runtime.images,
-      targets: [target],
-      demandRead: (identities) => rounds.push(identities.map(({objectId}) => objectId)),
+      images,
+      targets,
+      demandRead: (identities) => rounds.push({told: identities.map(({objectId}) => objectId).sort(), reads: []}),
       refuse: (imageId, objectId) => {
         throw new Error(`refused ${imageId}/${objectId}`);
       },
     });
-    assert.deepEqual(rounds.flat().sort(), [...fixture.a.closure.keys()].sort());
-    assert.equal((await reader.getRecord(DST, target.objectId)).id, target.objectId);
+    // Two rounds, each told whole before any record of it is read, each record read once.
+    assert.deepEqual(
+      rounds.filter((round) => round.told.length > 0).map((round) => ({told: round.told, reads: [...round.reads].sort()})),
+      [{told: targetIds, reads: targetIds}, {told: referenced, reads: referenced}],
+    );
+    assert.ok(targetIds.length >= 2 && referenced.length >= 2, 'both rounds hold several records');
+
+    const readsBefore = rounds.flatMap((round) => round.reads).length;
+    assert.equal((await reader.getRecord(DST, targetIds[0])).id, targetIds[0]);
+    assert.equal(rounds.flatMap((round) => round.reads).length, readsBefore, 'an observed record is served without another read');
     await assert.rejects(reader.getRecord(DST, HEAD_B), {message: `refused ${DST}/${HEAD_B}`});
   });
 });
 
 test('(c) the authorized upgrade refuses reuseAcrossInstallations before any read, whatever the caller holds; the trusted-host upgrade keeps it', async () => {
-  await withFixture(async (fixture) => {
+  await withWideFixture(async (fixture) => {
     // Every grant of the upgrade, and object/read on every record of Project B's installation.
     const everything = [
       ...demandsOfUpgrade(fixture),
       ...[HEAD_B, ...fixture.b.own.keys(), ...fixture.b.closure.keys()].map((id) => readOf(DST, id)),
     ];
     const seen = observe(fixture.runtime, everything);
-    const outcome = await upgrade(seen, fixture, {reuseAcrossInstallations: true, crypto: countingCrypto('new')});
+    const outcome = await upgradeRecorded(seen, fixture, {reuseAcrossInstallations: true, crypto: mintingCrypto(NEW_IDS)});
     assert.equal(outcome.error?.name, 'TypeError', `${outcome.error?.name}: ${outcome.error?.message}`);
     assert.match(outcome.error.message, /reuseAcrossInstallations/);
-    // The two head demands and nothing else: no listing, no read, no write.
+    // The two head demands and nothing else: no listing, no read (none reached the backend), no
+    // write.
     assert.deepEqual(seen.events, [{kind: 'demand', ...write(DST, HEAD_A)}, {kind: 'demand', ...readOf(DST, HEAD_A)}]);
     assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength);
 
-    // The trusted host, which demands nothing, still reuses Project B's installed kernel.
+    // The trusted host, which demands nothing, still reuses Project B's installed kernel (and
+    // Project A's own unchanged member).
     const trusted = await upgradeManagedProjectRelease({
       images: fixture.runtime.images,
       targetImageId: DST,
@@ -581,7 +816,10 @@ test('(c) the authorized upgrade refuses reuseAcrossInstallations before any rea
       material: fixture.a2.material,
       reuseAcrossInstallations: true,
     });
-    assert.deepEqual(trusted.provenance.reusedInstallations, [{projectId: B, releaseId: fixture.b1.release.releaseId}]);
-    assert.deepEqual(trusted.reusedMemberKeys, ['lib/kernel']);
+    assert.deepEqual(trusted.provenance.reusedInstallations, [
+      {projectId: A, releaseId: fixture.a1.release.releaseId},
+      {projectId: B, releaseId: fixture.b1.release.releaseId},
+    ]);
+    assert.deepEqual(trusted.reusedMemberKeys, ['app/pair', 'lib/kernel']);
   });
 });

@@ -9,11 +9,9 @@ import {ensureShape} from '../graph/ensure-records.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
-import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {
   canonicalizeValue,
   isObjectRef,
-  isPinnedRef,
   objectRef,
   textValue,
 } from '../value/index.js';

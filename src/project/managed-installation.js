@@ -665,10 +665,16 @@ async function upgradeManagedProjectReleaseInternal({
 
   // 1. Atomically publish any new graph records + the new installation member and snapshot records.
   // Until the deterministic head is updated below, these records are unreachable from the head.
-  // Under demands every record of this batch is demanded before the batch: the list demanded is
-  // the list written. Nothing has been written before this point.
+  // Under demands every record of this batch is demanded before the batch, for reading and then
+  // for writing: `createRecords` reads the record at each candidate id before it inserts, and what
+  // it finds there (an occupant's version, kind or binding layout) decides its answer. The list
+  // demanded is the list written. Nothing has been written before this point.
   const batch = [...plan.recordInputs, ...memberRecords, snapshot];
-  if (demands) demands.write(batch.map((record) => ({imageId: targetImageId, objectId: record.id})));
+  if (demands) {
+    const batchIdentities = batch.map((record) => ({imageId: targetImageId, objectId: record.id}));
+    demands.read(batchIdentities);
+    demands.write(batchIdentities);
+  }
   await images.createRecords(targetImageId, batch);
 
   // 2. Atomically advance the deterministic head via CAS at expectedVersion: existingState.headVersion.
