@@ -95,22 +95,27 @@ nothing. It remains the trusted-host path.
    - A member key the existing Project does not link: the member record id that key names, alone,
      before the working-state owner reads it.
    - With a supplied `crypto`: one round, at the end of RESOLVE, of every id minted from it. The
-     Image service reads the record at such an id when it inserts there.
+     Image service reads the record at such an id when it inserts there, and RESOLVE reads it to
+     compare the planned record's edges with what is stored.
 
    Within a round each distinct `(imageId, objectId)` is demanded once, in canonical order over the
    raw ids, through `requireObjectsInCanonicalOrder`, and the whole round is demanded before any
    record of it is read. A record is demanded once in the rounds of an import. If a file names the
    Project object, or a closure reaches it, it is demanded again there as a record like any other
-   (as in ADR 0106). The rounds are made by one round observer, which the export now uses too. A
-   closure walk follows the references of a record an earlier round already observed, so what
-   such a record leads to is still demanded as a round.
+   (as in ADR 0106). The rounds are made by `observeRecordsInDemandRounds` in
+   `src/project/object-demands.js`, the one helper the export, the import and the managed
+   upgrade use. A closure walk follows the references of a record an earlier round already
+   observed, so what such a record leads to is still demanded as a round.
 4. **Every record the plan creates or updates at an id the caller's files select**: `object/write`,
    in canonical order, after RESOLVE and before the first write. One demand per id, whether or not
    a record exists there. The Project object's write was demanded in step 2 and is not repeated.
    A record at an id minted in RESOLVE from the default crypto provider is not demanded. An id
    minted from a supplied `crypto` is caller-selected and is demanded (see the owner's decisions
    below).
-5. **APPLY.**
+5. **Every new or changed edge to a record the import does not create**: `object/edge-write` on
+   the target, in canonical order, after the write demands and before the first write (see
+   "Edges").
+6. **APPLY.**
 
 One refused demand at any step refuses the import. Nothing has been written at that point and
 nothing is returned. A record whose read demand was refused has not been read.
@@ -214,6 +219,130 @@ main it demands `object/read` and `object/write` on every id of its batch whatev
 it. Reconciling the two seams to this one rule, through this helper, is bead
 `lagrange-images-1q19`.
 
+### Edges
+
+A record the plan writes holds references: edges. Storing an edge to a record is an authority of
+its own, apart from writing the record that holds the edge and from reading its target (ADR 0062,
+ADR 0065, ADR 0067). At the end of RESOLVE the plan enumerates every reference of every record it
+will write with the canonical enumeration, `referencesOfRecord` (`src/graph/references.js`). Each
+planned record is first normalized by its model owner (`createObjectRecord`, `createShapeRecord`,
+`createCodeArtifactRecord`, `createLexicalEnvironmentRecord`, `createBlockRecord`), so the import
+has no edge enumeration of its own. Each edge is classified against the record storage holds at
+the same id:
+
+| classification | when | demand |
+| --- | --- | --- |
+| unchanged | the stored record holds the same reference at the same position of the enumeration | none |
+| infrastructure | the edge is one of the edges of the Project representation listed below | none |
+| created | the target is a record this import creates: the plan writes it, and RESOLVE found no record at its id | none (see "Edges to records the import creates") |
+| demanded | every other new or changed edge | `object/edge-write` on the target |
+
+The demand is `OBJECT_EDGE_WRITE_OPERATION` on `objectResource(imageId, targetObjectId)`: the
+operation and the resource of the creation and mutation lanes, imported from
+`src/callable/image-creation-binding.js`. The demanded targets go through
+`requireObjectsInCanonicalOrder`, each once, after the write demands and before the first write.
+The target of an edge is not read to classify it, so the refusal is the same whether or not a
+record is there. Where the import or the Image service also reads the target (step 3),
+`object/read` on it is demanded separately, as before.
+
+The position of a reference is its index in the enumeration. A reference added or removed earlier
+in a record shifts the later ones; they then count as changed and are demanded. The rule errs
+toward demanding. A record the import rewrites is not a record it creates: an edge to it is
+demanded.
+
+By kind of edge:
+
+| edge | who sets it | a new or changed edge is |
+| --- | --- | --- |
+| Shape, behavior, slot reference or indexed reference of an object in a member's bundle | the bundle file | created if the import creates the target, otherwise demanded |
+| dependency of a CodeArtifact | the manifest, or the bundle file | created if the import creates the artifact it names, otherwise demanded (and read, step 3) |
+| `derivedFrom` origin of a CodeArtifact | the manifest, or the bundle file | created or demanded by the same rule; the origin is not read |
+| content reference of a CodeArtifact; parent and bindings of a LexicalEnvironment; code and environment of a Block | the bundle file | created or demanded by the same rule |
+| target of a member record | the manifest (an artifact id) or the bundle (its root) | created if the import creates the target, otherwise demanded |
+| namespace of the Project object | the manifest | demanded, unless it names the "none" marker or a member record of this Project (below) |
+| the Project object to its Shape, to the "none" marker and to its member records; a member record to the member Shape | the working-state owner | infrastructure |
+| any reference the stored record already holds at the same position | nobody: it is kept | unchanged |
+
+### Edges of the Project representation
+
+The working-state owner (`src/project/working-state.js`) writes the Project object and its member
+records, through the plan. A file cannot select one of them as a destination (see "Destinations a
+file cannot select"). These edges of those records, and no others, are exempt from
+`object/edge-write`. The list is `isInfrastructureEdge` in `src/project/file-projection.js`.
+
+| edge | why its owner contract justifies it | what the caller's input can do to it |
+| --- | --- | --- |
+| the Project object to `lagrange-project/project/v1`, its Shape | the working-state owner gives every Project object this Shape | nothing. No input names the Shape of a Project. |
+| the Project object to a member record of this Project (its indexed part) | the indexed part is the Project's list of member records (ADR 0080). A member record sits at the id its key derives, and the import demands `object/read` and `object/write` on that id when the Project does not link it yet. | choose the key, and so an id of the form `project/<projectId>/member/<key>`. No input puts another id there. |
+| the Project object to `lagrange-project/none/v1` | the owner's marker for "no namespace" | the namespace slot is the manifest's choice. Any other record named there is demanded, with one exception: a member record of this Project, which the same Project object links in any case. |
+| a member record to `lagrange-project/member/v1`, its Shape | the working-state owner gives every member record this Shape | nothing. No input names the Shape of a member record. The member's target is the file's choice and is demanded. |
+
+Witness ("the edges of the Project representation are not demanded, and a file cannot point one
+of them at another record"):
+
+- An import that adds a member demands no `object/edge-write`. Neither does an import that
+  creates a Project in an Image that already holds the representation records: the new Project
+  object names the existing Project Shape and the existing marker.
+- A namespace naming an arbitrary record, or the member Shape (a representation record that is
+  not on the Project object's list), is refused without `object/edge-write` on it and imports
+  with it. A namespace naming one of the Project's own member records is not demanded.
+- A member whose target is an existing record outside the Project is refused without
+  `object/edge-write` on it and imports with it.
+- A manifest that names a Shape, an indexed part or a member record id of its own changes
+  nothing: after the import the Project object's links are the ids its keys derive, and the
+  Shapes are the owner's.
+- A record that is not a member record of this Project gets no exemption for naming the member
+  Shape: another Project's member record, carried in a subproject member's bundle and mapped to
+  an id the caller chose, is refused without `object/edge-write` on the member Shape and imports
+  with it.
+
+The removal of a member shifts the links after it in the Project object's indexed part; those
+count as changed and fall under the exemption for links (the role, removal and namespace
+witness).
+
+A member record id is a record the stored Project object links, or the id a manifest key derives.
+The first rests on the stored indexed part being what the working-state owner wrote (bead
+`lagrange-images-ij3q`, under "Not established"). The second can equal the id of another record,
+because the id scheme is not collision-free; the import demands `object/read` and `object/write`
+on such an id before it reads or writes there.
+
+### Edges to records the import creates
+
+An edge whose target the same import creates is classified `created` and is not demanded. ADR 0067
+exempts an edge to a fresh object only inside the transaction that creates the object. APPLY is a
+sequence of separate writes, not one publication, so this import does not meet that condition and
+does not claim that exemption. The behaviour is kept for now and blocks the pull request leaving
+draft (see "What blocks leaving draft"). The exemption becomes valid when APPLY publishes the
+plan's writes as one atomic publication through the owner of bead `lagrange-images-7pe2`
+(`publishRecordChangesAtFrontier`, PR #419, not merged and not used here). `applyImportPlan`
+takes the plan's one list of writes, so that change replaces that function and nothing else.
+
+### Creation
+
+Allocating an id, creating a record, storing an edge and executing code are four different
+authorities (the owner, 2026-12-12). This import demands nothing for creation as such. A record
+created at an id the caller's files select is under `object/write` on that id, as approved on
+2026-12-11. A record created at an id the default provider allocated is under no demand of its
+own. Neither demand looks at the kind of the record, and a bundle can hold a Block or a
+CodeArtifact.
+
+No operation is added here. The contract for it, a bounded heterogeneous Project materialization,
+is being designed separately (ADR 0046, ADR 0062, ADR 0067, ADR 0074); `object/write` on the
+Project object is not widened and the class-scoped `object/create` is not generalized. What this
+decision adds is the place for the demand: RESOLVE returns `creations`, one entry per record the
+import creates, with its image id, object id, kind and `executable` (true for a Block and a
+CodeArtifact). `importManifestIntoImage` hands it to `admitCreations` after the edge demands and
+before APPLY. Both callers pass a function that does nothing. The same list decides which edges
+are classified `created`.
+
+The import evaluates no code. It stores a Block and a CodeArtifact as records. Witness ("the
+import stores executable definitions and evaluates none"): a member whose closure holds a Block
+and its CodeArtifact is imported into an empty Image of a runtime whose executor, invocation
+service, compilation service, code executor and compiler registries, dispatchers, foreign
+runtimes and toolchains have every method tapped; the import makes no call to any of them.
+Control: the stored Block is then invoked and executed through the same runtime, returns its
+result, and the tap records the calls.
+
 ### The owner's decisions
 
 Recorded on bead `lagrange-images-wnxa`, 2026-12-11:
@@ -225,9 +354,9 @@ Recorded on bead `lagrange-images-wnxa`, 2026-12-11:
   edge-write contract.** This import does not change the creation lanes that demand
   `object/create` on a class. A record at an id the import minted from the default crypto provider
   is the owner's allocation: nothing the caller passes selects its UUID, nobody can hold a grant
-  on it, its write is insert-only, and it is not demanded by id. Writing a reference needs no
-  grant on the record it names: a `derivedFrom` origin and a namespace are stored as edges and are
-  not read.
+  on it, its write is insert-only, and it is not demanded by id. This document first read the
+  edge-write contract as "writing a reference needs no grant on the record it names". That
+  reading was wrong and is replaced by the edge decision of 2026-12-12 below.
 - **No second persistence mechanism.** APPLY replays the plan through the Image service. It will
   reuse the atomic publication owner of bead `lagrange-images-7pe2` when that exists; none is built
   here.
@@ -244,8 +373,33 @@ Recorded on the same bead, 2026-12-12:
   default-provider exemption requires trusted composition, fresh allocation, insert-only behaviour
   and safe collision handling: see "Allocating a new id". The import and the managed upgrade are
   to be reconciled to one rule (bead `lagrange-images-1q19`).
-- **One demand-round helper.** The export, the import and the managed upgrade are to use one
-  helper in `src/project/object-demands.js`.
+- **One demand-round helper.** The export, the import and the managed upgrade use the one
+  helper in `src/project/object-demands.js`, `observeRecordsInDemandRounds`.
+
+Recorded on the same bead, later on 2026-12-12:
+
+- **Four authorities.** Allocation, creation, graph-edge authority and execution authority are
+  distinct. Owner-minted allocation is permission to allocate an identity. It is not permission
+  to create records of arbitrary kinds. Caller-controlled destinations and crypto providers do
+  not acquire owner-allocation privileges.
+- **Executable definitions.** An authorized Project import may materialize Blocks and
+  CodeArtifacts without execute authority, provided their creation is explicitly authorized and
+  no code is evaluated. A bounded heterogeneous Project materialization contract is to be
+  designed. `object/write` on the Project is not to be overloaded, and the class-scoped
+  `object/create` not generalized, without an explicit decision.
+- **Graph edges.** A new caller-selected edge to an existing record requires `object/edge-write`
+  on its target: a namespace link, a `derivedFrom` origin, a slot reference, an indexed reference
+  and every other caller-controlled relationship, enumerated by the canonical reference
+  enumeration. New or changed edges are told apart from unchanged ones. Where the target is read,
+  `object/read` is required separately. A canonical infrastructure relationship may be justified
+  by its owner contract if the exception is documented and a caller cannot steer it toward an
+  arbitrary object.
+- **Fresh records.** ADR 0067's rule for an edge to a fresh object is local to the transaction
+  that creates the object. Its exception is not extended to a RESOLVE and APPLY that are not one
+  atomic publication. The import is to use the publication owner of bead `lagrange-images-7pe2`,
+  not a second transaction owner.
+- **Draft.** The pull request stays draft until the creation and edge-authority findings are
+  resolved, or what the import exposes is narrowed to a subset shown to be safe.
 
 With the default provider, the import of a bundle without an id mapping, and the `<id>@<uuid>`
 fallback, work under authority. The records are created under the demands on the Project object
@@ -262,10 +416,6 @@ For the owner to confirm:
    write-only caller can no longer import.
 3. **A dependency needs `object/read`**, because the Image service reads it. The caller learns
    from the import whether it is a CodeArtifact.
-4. **Default-minted creation admits any record kind a bundle can hold**, Blocks included, on the
-   Project and member-record grants alone.
-5. **The import stores edges to records the caller holds no grant on** (a namespace, a
-   `derivedFrom` origin), with no demand.
 
 ## What this establishes, and what it does not
 
@@ -280,7 +430,8 @@ tap the storage backend, so they see the reads the Image service makes for itsel
 - The records read with no demand of their own during a whole import, RESOLVE, APPLY and the
   descriptor read after it, are exactly these: the four representation records, the records the
   stored Project object's indexed part names, and the ids minted in RESOLVE from the default
-  crypto provider, which the Image service reads to find them free. This is asserted for six imports: one that adds a CodeArtifact
+  crypto provider, which RESOLVE reads to find them free and the Image service reads when it
+  inserts there. This is asserted for six imports: one that adds a CodeArtifact
   member to an existing Project, one into an empty Image, one of a bundle without an id mapping,
   one that updates an object in place, one that creates three objects in one batch, and one that
   changes a member's role, removes another member and names a namespace.
@@ -301,12 +452,35 @@ tap the storage backend, so they see the reads the Image service makes for itsel
 - A file cannot select the Project object, a representation record, a linked member record or a
   derived member record id as a destination, with every grant held. An identical object at such
   an id is not written, so a subproject member still imports.
+- A new or changed edge to a record the import does not create is demanded with
+  `object/edge-write` on its target before the first write: a dependency, a `derivedFrom` origin,
+  a namespace, a member's target, the Shape of a new object, a slot reference moved to another
+  record. Each is refused without the grant, with nothing written, and imports with it. The
+  `derivedFrom` origin and the namespace are not read.
+- An edge the stored record already holds at the same position is not demanded: a member whose
+  records are rewritten with the references they had demands no `object/edge-write`.
+- The edges of the Project representation are not demanded, and no manifest field points one of
+  them at another record.
+- The import evaluates no code: with a Block and its CodeArtifact in a member's closure, no
+  method of the runtime's executing, invoking, compiling or dispatching services is called.
 - Each refusal of authority has a control in which the same files, with the grants added, reach
   the record.
 - The writes made are the plan's writes and no others.
 - A caller holding every demanded grant gets the result the unauthorised import gives.
 
-Not established:
+### What blocks leaving draft
+
+1. **No creation demand.** The import creates records, of any kind a bundle can hold, Blocks and
+   CodeArtifacts included, under `object/write` on the id when the files select it and under no
+   demand of their own when the default provider allocated it. The owner's rule is that creation
+   is explicitly authorized. The operation is not designed yet; `creations` and `admitCreations`
+   are where it attaches.
+2. **Edges to records the import creates are not demanded**, and the only rule that would exempt
+   them (ADR 0067) needs the creation and the edge in one atomic publication.
+3. **APPLY is not atomic** (first item below). Item 2 is resolved by publishing the plan through
+   the owner of bead `lagrange-images-7pe2`.
+
+### Not established
 
 - **APPLY is not atomic.** It is a sequence of separate storage writes. A storage failure, another
   writer after the first write, or a write the Image service refuses (a dependency the caller may
@@ -333,10 +507,15 @@ Not established:
 - **The representation records tell a caller whether the Image holds a Project.** They are read
   with no demand. A caller holding the grants on its own Project is asked for `object/write` on
   them only when they are missing, and gets a conflict if one differs from the module's.
-- **No creation authority for default-minted ids.** A caller holding the grants on its Project
-  and on the member record can make the import create records, of any kind a bundle can hold,
-  Blocks included, at ids the import mints. Nothing but that member reaches them. Whether that
-  needs an authority of its own is the owner's to decide.
+- **No creation authority.** See "What blocks leaving draft", item 1.
+- **Edge kinds no witness executes.** The classification is one rule over `referencesOfRecord`,
+  and the witnesses execute it for an object's Shape and slot references, a CodeArtifact's
+  dependency and `derivedFrom`, a Block's code, a member record's target and the Project
+  object's namespace and links. A behavior reference, an indexed reference of a bundle object, a
+  content reference, and a LexicalEnvironment's parent and bindings are covered by the rule and
+  were not executed.
+- **`creations` is not visible outside the module.** Its use for the `created` classification is
+  witnessed. Its `kind` and `executable` fields have no consumer yet and no witness.
 - **A collision that arises after RESOLVE.** If another writer takes a default-allocated id
   between RESOLVE's check and the insert, the insert fails as the storage conflict of that write,
   which is not this import's message, and earlier writes of the plan stay applied.
@@ -367,12 +546,16 @@ Not established:
   needs `object/read` on the Project object, `object/read` on every record its files select
   (dependencies and the member record ids of new keys included), and `object/write` on every
   record the import creates or updates at an id its files select, its member records included.
+- It also needs `object/edge-write` on every existing record that a new or changed edge of the
+  import names: a dependency, a `derivedFrom` origin, a namespace, a member's existing target,
+  the Shape of a new object, a reference moved inside a member's records. An import that only
+  rewrites records with the references they had, or creates a closure of new records, needs none.
 - The first import into an Image that holds no Project yet also writes the Project
   representation's four records, and needs `object/write` on each.
 - `test/project-file-projection.test.js` asserted that `object/write` on the Project object was
   enough to import a whole Project into an empty Image. It now asserts that the Project grants
   alone are refused with nothing written, and that the import succeeds with the full grant set.
-- The unauthorised import behaves as before, with five differences:
+- The unauthorised import behaves as before, with these differences:
   1. An import that fails in RESOLVE has written nothing. Before, a file missing for a later
      member was found after earlier members had been written.
   2. A concurrent identical insert is not adopted at APPLY (see "No convergence at APPLY").
@@ -386,6 +569,10 @@ Not established:
      version when a subproject member is imported).
   5. A default-allocated id that is already in use refuses the import in RESOLVE, before any
      write. Before, the insert failed at APPLY.
+  6. RESOLVE passes each planned record through its model owner to enumerate its edges, so a
+     record its model owner rejects fails in RESOLVE with nothing written, where it failed at its
+     own write before. No witness executes this. The edge demands themselves ask nothing on this
+     path.
 
 ## Falsification
 
@@ -453,6 +640,40 @@ them, and they were not part of a mutation run.
 | `object/read` on the ids minted from a supplied `crypto` | 1 | id minted from a supplied crypto |
 
 The diff of `src` and `test` was byte-identical before and after this round too.
+
+### Fourth round, destinations, allocation, edges and the one round helper (35 tests)
+
+Run on commit `f648c35` plus the source and witnesses of the commit that adds the edge demands,
+before `origin/main` `ad1fe2e` was merged. That merge touches neither of the two mutated files
+nor the witness file. Rows marked "three files" were run on the import, export and managed
+upgrade witness files (67 tests); the others on the import witness file.
+
+| guard removed | red | witnesses that went red |
+| --- | --- | --- |
+| the destination rule (a file's write at a record of the Project's representation admitted) | 3 | destination rule; subproject member (the marker is rewritten); representation edges (its forged-member case) |
+| an identical object at such an id dropped (refused like any other) | 2 | subproject member; representation edges (its forged-member case) |
+| the collision check in RESOLVE | 1 | default-allocated id already in use |
+| a passed `crypto` never allocates for the owner (the default provider's own object, passed, counted as the owner's) | 1 | id minted from a supplied crypto |
+| the `<id>@<uuid>` fallback follows the provider (exempt whatever the provider) | 1 | id minted from a supplied crypto |
+| the `object/edge-write` demand | 5 | dependency (and `derivedFrom`); moved reference; role, removal and namespace; representation edges; the demand rounds |
+| edge demands before the first write (demanded after APPLY) | 5 | the same five |
+| the unchanged classification (every edge counts as new) | 5 | subproject member; moved reference (its kept case); role, removal and namespace; control: owner edits its own object; representation edges |
+| unchanged means the same position (same target anywhere in the record) | 1 | moved reference |
+| the infrastructure exemption (none) | 5 | dependency; role, removal and namespace; controls; representation edges; the demand rounds |
+| the exemption limited to the listed edges (any edge of a Project record exempt) | 2 | role, removal and namespace; representation edges |
+| the exemption limited to the listed edges (any edge between two Project records exempt) | 1 | representation edges (namespace naming the member Shape) |
+| the Project object to its Shape exempt | 1 | representation edges (a Project created beside an existing one) |
+| the Project object to the "none" marker exempt | 1 | representation edges (the same case) |
+| the Project object to its member records exempt | 2 | role, removal and namespace; representation edges |
+| a member record to the member Shape exempt | 4 | dependency; controls; representation edges; the demand rounds |
+| that exemption limited to this Project's member records (any record naming the member Shape exempt) | 1 | representation edges (its forged-member case) |
+| the created classification (an edge to a record the import creates demanded) | 12 | every witness whose import creates a record another new record names |
+| created means no record was stored there (any record the plan writes counts as created) | 2 | moved reference; representation edges |
+| a closure walk follows records an earlier round observed, in the one helper (three files) | 1 | the demand rounds (import). The export and the upgrade make one walk each and are not affected. |
+| demand before read inside a round, in the one helper (three files) | 31 | 15 of the import's witnesses, 12 of the export's, 4 of the managed upgrade's |
+| the helper's reader refuses a record that was not observed (three files) | 1 | the managed upgrade file's witness of the reader |
+
+The diff of `src` and `test` was byte-identical before and after this round.
 
 Not falsified by a witness: the plan's handling of versions between its own writes is exercised
 only by the imports that create a Project and add members (`test/project-file-projection.test.js`,

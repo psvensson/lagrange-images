@@ -1,4 +1,6 @@
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION} from '../authority/object-resource.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../callable/image-creation-binding.js';
+import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRecord} from '../execution/model.js';
 import {
   assertGraphBundleV1,
   contentIdentityForBundle,
@@ -7,6 +9,7 @@ import {
 } from '../graph/bundle.js';
 import {ensureShape, objectProjection} from '../graph/ensure-records.js';
 import {referencesOfRecord} from '../graph/references.js';
+import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
 import {TupleMap} from '../support/tuple-map.js';
@@ -837,6 +840,20 @@ async function importGraphBundleMemberClosure({
 
 // --- The import plan: what RESOLVE read and the writes APPLY will make (ADR 0110) ---
 
+// The record model owners, by kind. A planned record is normalized by its owner before
+// `referencesOfRecord` enumerates its edges, so the plan has no edge enumeration of its own.
+const RECORD_MODEL = Object.freeze({
+  shape: createShapeRecord,
+  object: createObjectRecord,
+  'code-artifact': createCodeArtifactRecord,
+  'lexical-environment': createLexicalEnvironmentRecord,
+  block: createBlockRecord,
+});
+// Record kinds that are executable material. The import stores them and evaluates none.
+const EXECUTABLE_KINDS = Object.freeze(new Set(['block', 'code-artifact']));
+const sameReference = (a, b) => Boolean(a && b)
+  && a.kind === b.kind && a.imageId === b.imageId && a.objectId === b.objectId && a.revision === b.revision;
+
 // A record the plan will write has no stored version yet. A later step that conditions on such a
 // record carries this token, and APPLY replaces it with the version the record was stored at.
 class PlannedVersion {}
@@ -896,15 +913,21 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     if (!planned.has([imageId, objectId])) await observer.observe([{imageId, objectId}]);
     return await current(imageId, objectId);
   }
-  async function isProjectStorage(imageId, objectId) {
+  // A member record id of this Project: one the stored Project object links, or the id a
+  // manifest key derives.
+  async function isMemberRecordId(imageId, objectId) {
     if (imageId !== project.imageId) return false;
-    if (objectId === project.objectId || PROJECT_REPRESENTATION_IDS.has(objectId)) return true;
     if (linked === null) {
       const record = await fromStorage(project.imageId, project.objectId);
       const indexed = record?.kind === 'object' && Array.isArray(record.indexed) ? record.indexed : [];
       linked = new Set(indexed.map((reference) => reference?.objectId));
     }
-    return linked.has(objectId);
+    return linked.has(objectId) || project.memberRecordIds.has(objectId);
+  }
+  async function isProjectStorage(imageId, objectId) {
+    if (imageId !== project.imageId) return false;
+    if (objectId === project.objectId || PROJECT_REPRESENTATION_IDS.has(objectId)) return true;
+    return (await isMemberRecordId(imageId, objectId)) && linked.has(objectId);
   }
   async function projectStorageRecord(imageId, objectId) {
     return (await isProjectStorage(imageId, objectId))
@@ -912,8 +935,19 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
       : await demandedRecord(imageId, objectId);
   }
   async function isProjectOwned(imageId, objectId) {
-    return (await isProjectStorage(imageId, objectId))
-      || (imageId === project.imageId && project.memberRecordIds.has(objectId));
+    return (await isProjectStorage(imageId, objectId)) || (await isMemberRecordId(imageId, objectId));
+  }
+  // The edges the working-state owner's representation consists of (ADR 0110, "Edges of the
+  // Project representation"): the Project object to its Shape, to the "none" marker and to its
+  // member records; a member record to the member Shape. No other edge is infrastructure,
+  // whatever record holds it.
+  async function isInfrastructureEdge(from, to) {
+    if (from.imageId !== project.imageId || to.imageId !== project.imageId) return false;
+    if (from.objectId === project.objectId) {
+      return to.objectId === PROJECT_SHAPE_ID || to.objectId === PROJECT_NONE_ID
+        || (await isMemberRecordId(to.imageId, to.objectId));
+    }
+    return to.objectId === PROJECT_MEMBER_SHAPE_ID && (await isMemberRecordId(from.imageId, from.objectId));
   }
   // Decide a write the caller's files select. Null admits it; a record means the write is dropped
   // because that identical record is already there.
@@ -933,6 +967,59 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     if (ownerAllocated) ownerMinted.set([imageId, id], {imageId, objectId: id});
     else callerMinted.push({imageId, objectId: id});
     return id;
+  }
+  // Every edge of every record the plan writes, in the order of the canonical enumeration
+  // (`referencesOfRecord`), classified against the record storage holds at the same id:
+  //   unchanged       the stored record holds the same reference at the same place in that
+  //                   enumeration. Nothing is demanded.
+  //   infrastructure  one of the edges the Project representation consists of
+  //                   (`isInfrastructureEdge`). Only the working-state owner writes the records
+  //                   that hold them, and the caller's input cannot point one of them at a
+  //                   record outside that list.
+  //   created         a new or changed edge to a record this plan creates (`creations`). Not
+  //                   demanded: see ADR 0110, "Edges to records the import creates".
+  //   demanded        a new or changed edge to any other record: `object/edge-write` on the
+  //                   target, whether or not the import reads it or it exists.
+  async function classifyEdges(creations) {
+    const created = new TupleMap(2);
+    for (const creation of creations) created.set([creation.imageId, creation.objectId], creation);
+    const edges = [];
+    for (const record of planned.values()) {
+      const {_version: _planned, ...fields} = record;
+      const after = referencesOfRecord(RECORD_MODEL[record.kind](fields));
+      // eslint-disable-next-line no-await-in-loop
+      const storedRecord = await fromStorage(record.imageId, record.id);
+      const before = storedRecord ? referencesOfRecord(storedRecord) : [];
+      const from = {imageId: record.imageId, objectId: record.id};
+      for (const [index, target] of after.entries()) {
+        let classification = 'demanded';
+        if (sameReference(before[index], target)) {
+          classification = 'unchanged';
+        // eslint-disable-next-line no-await-in-loop
+        } else if (await isInfrastructureEdge(from, target)) {
+          classification = 'infrastructure';
+        } else if (created.has([target.imageId, target.objectId])) {
+          classification = 'created';
+        }
+        edges.push({
+          from,
+          to: {imageId: target.imageId, objectId: target.objectId},
+          classification,
+        });
+      }
+    }
+    return edges;
+  }
+  // The records the plan creates: no record is stored at the id. `executable` marks material that
+  // can be run. Nothing demands creation authority yet; this is where such a demand attaches.
+  async function creations() {
+    const created = [];
+    for (const record of planned.values()) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await fromStorage(record.imageId, record.id)) continue;
+      created.push({imageId: record.imageId, objectId: record.id, kind: record.kind, executable: EXECUTABLE_KINDS.has(record.kind)});
+    }
+    return created;
   }
   async function refuseOccupiedAllocations() {
     for (const {imageId, objectId} of ownerMinted.values()) {
@@ -986,13 +1073,17 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     mint,
     isOwnerMinted: (imageId, objectId) => ownerMinted.has([imageId, objectId]),
     refuseOccupiedAllocations,
+    classifyEdges,
+    creations,
     callerMinted,
     writes,
   });
 }
 
 // APPLY: exactly the writes of the plan, in the order RESOLVE planned them, each one the call
-// RESOLVE recorded. The writes are separate storage operations, not one transaction.
+// RESOLVE recorded. The writes are separate storage operations, not one transaction. `writes` is
+// the one change list of the import: publishing it as one atomic publication (bead
+// `lagrange-images-7pe2`) replaces this function and nothing else.
 async function applyImportPlan(images, writes) {
   const storedVersions = new Map();
   for (const {method, imageId, args, records} of writes) {
@@ -1195,16 +1286,22 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
     );
   }
 
-  // The Image service reads the record at an id when it inserts there. An id made from a supplied
-  // `crypto` is the caller's choice, so it is demanded to read here, as one round. The plan holds
-  // the record, so RESOLVE itself reads nothing at that id.
+  // The Image service reads the record at an id when it inserts there, and the edge
+  // classification below reads it to compare. An id made from a supplied `crypto` is the caller's
+  // choice, so it is demanded to read here, as one round.
   await plan.observe(plan.callerMinted);
   // An id the default provider allocated is not demanded. If a record is already there the
   // import stops here, before any write.
   await plan.refuseOccupiedAllocations();
+  // Every id the plan writes at has now been read under a demand, or is the Project's own
+  // storage, or is an owner-allocated id found free.
+  const creations = await plan.creations();
+  const edges = await plan.classifyEdges(creations);
 
   return {
     writes: plan.writes,
+    edges,
+    creations,
     isOwnerMinted: plan.isOwnerMinted,
     outcome: {
       projectRef,
@@ -1225,8 +1322,10 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
 // on such an id, its write is insert-only, and it is not demanded. An id minted from a supplied
 // `crypto` is caller-selected and is demanded. The reported descriptor is read back after the
 // writes.
-async function importManifestIntoImage({images, imageId, files, manifest, crypto, demandRead, demandWrite}) {
-  const {writes, isOwnerMinted, outcome} = await resolveProjectFileProjectionImport({
+async function importManifestIntoImage({
+  images, imageId, files, manifest, crypto, demandRead, demandWrite, demandEdgeWrite, admitCreations,
+}) {
+  const {writes, edges, creations, isOwnerMinted, outcome} = await resolveProjectFileProjectionImport({
     images, imageId, files, manifest, crypto, demandRead,
   });
   demandWrite(
@@ -1234,6 +1333,12 @@ async function importManifestIntoImage({images, imageId, files, manifest, crypto
       .flatMap((write) => write.records.map((record) => ({imageId: write.imageId, objectId: record.id})))
       .filter((identity) => !isOwnerMinted(identity.imageId, identity.objectId)),
   );
+  // A new or changed edge to a record this import does not create needs `object/edge-write` on
+  // its target, the operation and resource of the creation and mutation lanes (ADR 0062, 0065).
+  demandEdgeWrite(edges.filter((edge) => edge.classification === 'demanded').map((edge) => edge.to));
+  // Creation authority is not demanded yet (ADR 0110, what blocks leaving draft). `creations`
+  // names every record the plan creates, its kind and whether it is executable material.
+  admitCreations(creations);
   await applyImportPlan(images, writes);
 
   const descriptor = await readProjectDescriptor({
@@ -1284,6 +1389,8 @@ async function importProjectFileProjection({
     crypto,
     demandRead: () => {},
     demandWrite: () => {},
+    demandEdgeWrite: () => {},
+    admitCreations: () => {},
   });
 }
 
@@ -1649,6 +1756,9 @@ async function authorizedImportProjectFileProjection({
     demandWrite: (identities) => demandWrite(identities.filter(
       (identity) => identity.imageId !== project.imageId || identity.objectId !== project.objectId,
     )),
+    demandEdgeWrite: demand(OBJECT_EDGE_WRITE_OPERATION),
+    // No creation authority exists to demand yet; see ADR 0110, what blocks leaving draft.
+    admitCreations: () => {},
   });
 }
 
