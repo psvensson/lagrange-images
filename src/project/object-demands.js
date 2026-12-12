@@ -1,5 +1,6 @@
 import {objectResource} from '../authority/object-resource.js';
 import {referencesOfRecord} from '../graph/references.js';
+import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {isPinnedRef} from '../value/index.js';
 
@@ -33,43 +34,97 @@ function requireObjectsInCanonicalOrder(require, operation, identities) {
   for (const demand of demands) require(demand);
 }
 
-// Read, in demand rounds, every record reachable from `targets` through non-pinned references
-// (`referencesOfRecord`): the rule of ADR 0104 and ADR 0106. A round is every distinct
-// (imageId, objectId) the previous round named that has not been observed yet. `demandRead` gets
-// the whole round before any record of it is read. Each record is demanded once and read once.
-// The result serves the observed records and nothing else: `refuse` is called for any other read
-// and must throw, so a consumer reading through it cannot traverse a graph that differs from the
-// one that was authorized.
-async function observeRecordsInDemandRounds({images, targets, demandRead, refuse}) {
+// Read records in demand rounds: the rule of ADR 0104 and ADR 0106, and the one helper the
+// authorized export, the authorized import and the managed upgrade share.
+//
+// A round is a set of distinct (imageId, objectId) that have not been observed yet. `demandRead`
+// gets the whole round before any record of it is read. Each record is demanded once and read
+// once, through `read` (by default `images.getRecord`).
+//
+// The call first walks the closure of `targets`: every record reachable from them through
+// non-pinned references (`referencesOfRecord`), round by round. It returns:
+//   - `getRecord`, which serves the observed records and nothing else. `refuse` is called for any
+//     other read and must throw, so a consumer reading through it cannot traverse a graph that
+//     differs from the one that was authorized.
+//   - `observe(identities)`, which observes the given identities as one more round.
+//   - `observeClosure(targets)`, which walks one more closure. A record an earlier round observed
+//     is not demanded again, but its references are still followed, so the records it leads to
+//     arrive as a round.
+async function observeRecordsInDemandRounds({
+  images,
+  read = (imageId, objectId) => images.getRecord(imageId, objectId),
+  targets = [],
+  demandRead,
+  refuse,
+}) {
   const observed = new TupleMap(2);
-  let frontier = targets;
-  while (frontier.length > 0) {
+  async function observe(identities) {
     const round = [];
     const inRound = new TupleSet(2);
-    for (const {imageId, objectId} of frontier) {
+    for (const {imageId, objectId} of identities) {
       if (observed.has([imageId, objectId]) || inRound.has([imageId, objectId])) continue;
       inRound.add([imageId, objectId]);
       round.push({imageId, objectId});
     }
     demandRead(round);
-    frontier = [];
     for (const {imageId, objectId} of round) {
       // eslint-disable-next-line no-await-in-loop
-      const record = await images.getRecord(imageId, objectId);
-      observed.set([imageId, objectId], record ?? null);
-      if (record) {
-        for (const reference of referencesOfRecord(record)) {
-          if (!isPinnedRef(reference)) frontier.push(reference);
-        }
-      }
+      observed.set([imageId, objectId], (await read(imageId, objectId)) ?? null);
     }
   }
+  async function observeClosure(from) {
+    const followed = new TupleSet(2);
+    let frontier = from;
+    while (frontier.length > 0) {
+      // eslint-disable-next-line no-await-in-loop
+      await observe(frontier);
+      const next = [];
+      for (const {imageId, objectId} of frontier) {
+        if (followed.has([imageId, objectId])) continue;
+        followed.add([imageId, objectId]);
+        const record = observed.get([imageId, objectId]);
+        if (!record) continue;
+        for (const reference of referencesOfRecord(record)) {
+          if (!isPinnedRef(reference)) next.push(reference);
+        }
+      }
+      frontier = next;
+    }
+  }
+  await observeClosure(targets);
   return Object.freeze({
     async getRecord(imageId, objectId) {
       if (!observed.has([imageId, objectId])) refuse(imageId, objectId);
       return observed.get([imageId, objectId]);
     },
+    observe,
+    observeClosure,
   });
 }
 
-export {observeRecordsInDemandRounds, requireObjectsInCanonicalOrder};
+// Allocate the id of a record an authorized seam is about to create, and say who selected it
+// (ADR 0110). This is the one place that decides "owner-allocated or caller-selected".
+//
+// `ownerAllocated` is true only for an id made from a UUID of the installed default provider, with
+// no `crypto` passed. A `crypto` the seam was given is its caller's, whatever object it is, the
+// default provider's own object included: its `uuid()` returns what that caller wants, so an id
+// made from it is caller-selected and is demanded like an id the caller wrote in its input.
+//
+// A seam may leave an owner-allocated id out of its demands only if all four hold:
+//   (a) trusted composition: the UUID came from `getDefaultCryptoProvider()`, the provider the
+//       host installed. Decided here.
+//   (b) fresh: the UUID is drawn now, for this record. `idOf` may put seam text around it (a
+//       prefix from the caller's input, say); nothing the caller passes fixes the UUID itself.
+//       Decided here.
+//   (c) insert-only: the seam creates the record at the id and never updates a record there.
+//   (d) safe collision handling: if a record already sits at the id, the seam fails closed,
+//       overwrites nothing and says nothing about the occupant.
+// (c) and (d) are the seam's to keep.
+function allocateRecordId({crypto, idOf = (uuid) => uuid} = {}) {
+  if (crypto === undefined || crypto === null) {
+    return Object.freeze({id: idOf(getDefaultCryptoProvider().uuid()), ownerAllocated: true});
+  }
+  return Object.freeze({id: idOf(crypto.uuid()), ownerAllocated: false});
+}
+
+export {allocateRecordId, observeRecordsInDemandRounds, requireObjectsInCanonicalOrder};

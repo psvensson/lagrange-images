@@ -1,0 +1,1577 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  NEUTRAL_EXPRESSION_V0,
+  OBJECT_READ_OPERATION,
+  OBJECT_WRITE_OPERATION,
+  PROJECT_MEMBER_SHAPE_ID,
+  PROJECT_SHAPE_ID,
+  addProjectMember,
+  authorizedImportProjectFileProjection,
+  createProject,
+  createRuntime,
+  exportProjectFileProjection,
+  importProjectFileProjection,
+  integerValue,
+  objectRef,
+  objectResource,
+  projectMemberObjectId,
+  projectObjectId,
+  textValue,
+} from '../src/runtime.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../src/callable/image-creation-binding.js';
+import {getDefaultCryptoProvider, setDefaultCryptoProvider} from '../src/support/default-crypto.js';
+import {createNodeCryptoProvider} from '../src/support/node-crypto-provider.js';
+
+// Witnesses for bead lagrange-images-wnxa. The authorized file-projection import demands
+// `object/write` on the Project object and nothing else, then reads and writes whatever records
+// the caller's files name. The rule these tests assert: a grant on one object is authority over
+// that object only; a reference or an id in a file confers identity, not permission; every
+// mutation is authorized before the first effect; a denial refuses the whole import before any
+// output or mutation.
+
+const IMG = 'img';
+const PROJECT = 'app'; // the caller's Project
+const OTHER_PROJECT = 'other'; // somebody else's Project in the same Image
+const CONFIG_MEMBER = 'data/config';
+
+const grant = (operation, objectId) => ({operation, resource: objectResource(IMG, objectId)});
+const write = (objectId) => grant(OBJECT_WRITE_OPERATION, objectId);
+const read = (objectId) => grant(OBJECT_READ_OPERATION, objectId);
+// A new or changed edge to an existing record needs this on its target (ADR 0062, ADR 0110).
+const edge = (objectId) => grant(OBJECT_EDGE_WRITE_OPERATION, objectId);
+
+// What the bead's scenario gives the caller: write on its own Project object, nothing else.
+const PROJECT_WRITE_ONLY = Object.freeze([write(projectObjectId(PROJECT))]);
+// Everything a correct import of the caller's own Project could demand: read and write on the
+// Project and on every record its members name. No grant on any record outside the Project.
+const OWN_RECORDS = Object.freeze(['root', 'dep', 'config', 'config-shape']);
+const PROJECT_OWNER = Object.freeze([projectObjectId(PROJECT), ...OWN_RECORDS].flatMap((id) => [read(id), write(id)]));
+
+const artifact = (id, extra = {}) => ({
+  id,
+  languageId: 'common-lisp',
+  representation: 'common-lisp/source-v0',
+  content: textValue(`content-of-${id}`),
+  ...extra,
+});
+
+async function seed(images) {
+  await images.createImage({id: IMG});
+  await images.putCodeArtifact(IMG, artifact('dep'));
+  await images.putCodeArtifact(IMG, artifact('root', {dependencies: [{role: 'component:dep', artifact: objectRef(IMG, 'dep')}]}));
+  await images.putShape(IMG, {id: 'config-shape', slots: [{id: 'label', name: 'label'}]});
+  await images.putObject(IMG, {id: 'config', shape: objectRef(IMG, 'config-shape'), slots: {label: textValue('content-of-config')}});
+  await createProject({images, imageId: IMG, projectId: PROJECT, name: 'app'});
+  await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'code/root', role: 'source', target: objectRef(IMG, 'root')});
+  await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: CONFIG_MEMBER, role: 'source', target: objectRef(IMG, 'config')});
+  // Records the caller holds no grant on: a plain object, a CodeArtifact, and another Project.
+  await images.putShape(IMG, {id: 'victim-shape', slots: [{id: 'secret', name: 'secret'}]});
+  await images.putObject(IMG, {id: 'victim', shape: objectRef(IMG, 'victim-shape'), slots: {secret: textValue('content-of-victim')}});
+  await images.putCodeArtifact(IMG, artifact('secret'));
+  await createProject({images, imageId: IMG, projectId: OTHER_PROJECT, name: 'other'});
+  await addProjectMember({images, imageId: IMG, projectId: OTHER_PROJECT, key: 'code/secret', role: 'source', target: objectRef(IMG, 'secret')});
+}
+
+const VICTIMS = Object.freeze(['victim', 'victim-shape', 'secret', projectObjectId(OTHER_PROJECT)]);
+
+async function withFixture(body) {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    await seed(runtime.images);
+    // The caller's own honest export is the valid projection every test starts from.
+    const exported = await exportProjectFileProjection({images: runtime.images, imageId: IMG, projectId: PROJECT});
+    return await body(runtime, exported);
+  } finally {
+    await runtime.close();
+  }
+}
+
+const recordsOf = async (runtime, ids) => Object.fromEntries(
+  await Promise.all(ids.map(async (id) => [id, await runtime.images.getRecord(IMG, id)])),
+);
+
+// One ordered log of demands and ImageService calls, so a test can tell demands from reads from
+// writes. A call is a mutation unless its method is a known read.
+const READ_METHOD = /^(get|list|history|frontier|requireRecordKind)/;
+const idsOf = (arg) => (Array.isArray(arg) ? arg : [arg]).map((entry) => (typeof entry === 'string' ? entry : entry?.id));
+
+// The Image service validates a record it stores by reading others (`putObject` reads the Shape,
+// `putCodeArtifact` the dependencies, `createRecords` the record at each new id), through its own
+// `getRecord`. A wrapper around the service does not see those reads, so the backend object itself
+// is tapped: the service, its locator and its remote resolution all hold that one object.
+// The tap records until `stop()`, so what a test reads afterwards to check the outcome is not
+// taken for a read of the import.
+const RECORDS = `image:${IMG}:objects`;
+function tapBackend(runtime, events) {
+  const {backend} = runtime.images;
+  let live = true;
+  const log = (method, collection, key) => {
+    if (live) events.push({kind: 'backend', method, collection, key});
+  };
+  const get = backend.get;
+  const scan = backend.scan;
+  const transaction = backend.transaction;
+  backend.get = function tappedGet(collection, key) {
+    log('get', collection, key);
+    return get.apply(this, arguments);
+  };
+  backend.scan = function tappedScan(collection) {
+    log('scan', collection, null);
+    return scan.apply(this, arguments);
+  };
+  backend.transaction = function tappedTransaction(work) {
+    return transaction.call(this, (scoped) => work({
+      ...scoped,
+      get(collection, key) {
+        log('get', collection, key);
+        return scoped.get(collection, key);
+      },
+      put(collection, key, value, options) {
+        log('put', collection, key);
+        return scoped.put(collection, key, value, options);
+      },
+    }));
+  };
+  return () => {
+    live = false;
+  };
+}
+
+function observe(runtime, grants) {
+  const events = [];
+  const stop = tapBackend(runtime, events);
+  const context = runtime.authority.issue({principal: 'caller', grants});
+  const require = (demand) => {
+    events.push({kind: 'demand', operation: demand.operation, resource: demand.resource});
+    runtime.authority.require(context, demand);
+  };
+  const images = new Proxy(runtime.images, {
+    get(target, property) {
+      const value = target[property];
+      if (typeof value !== 'function') return value;
+      return async (...args) => {
+        events.push({kind: 'call', method: String(property), imageId: args[0], ids: idsOf(args[1])});
+        return await value.apply(target, args);
+      };
+    },
+  });
+  const calls = (wanted) => events
+    .filter((event) => event.kind === 'call' && wanted(event))
+    .flatMap((event) => event.ids.map((id) => `${event.method} ${event.imageId}/${id}`));
+  const recordAccess = (method) => events
+    .map((event, index) => ({...event, index}))
+    .filter((event) => event.kind === 'backend' && event.method === method && event.collection === RECORDS);
+  const demandedBefore = (operation, id, index) => events
+    .slice(0, index)
+    .some((event) => event.kind === 'demand' && event.operation === operation && event.resource === objectResource(IMG, id));
+  const distinct = (ids) => [...new Set(ids)].sort();
+  return {
+    require,
+    images,
+    events,
+    stop,
+    mutations: () => calls((event) => !READ_METHOD.test(event.method)),
+    callsNaming: (id) => calls((event) => event.ids.includes(id)),
+    // What reached the backend for the records of the Image, whoever asked.
+    recordsRead: () => distinct(recordAccess('get').map((event) => event.key)),
+    recordsWritten: () => distinct(recordAccess('put').map((event) => event.key)),
+    recordScans: () => recordAccess('scan').length,
+    readWithoutDemand: () => distinct(recordAccess('get')
+      .filter((event) => !demandedBefore(OBJECT_READ_OPERATION, event.key, event.index))
+      .map((event) => event.key)),
+    writtenWithoutDemand: () => distinct(recordAccess('put')
+      .filter((event) => !demandedBefore(OBJECT_WRITE_OPERATION, event.key, event.index))
+      .map((event) => event.key)),
+  };
+}
+
+// Run the authorized import and say how it ended: the error's name, or `returned`.
+async function attempt(seen, files, extra = {}) {
+  try {
+    const result = await authorizedImportProjectFileProjection({require: seen.require, images: seen.images, imageId: IMG, files, ...extra});
+    return {outcome: 'returned', result};
+  } catch (error) {
+    return {outcome: error.name === 'AuthorityError' ? 'AuthorityError' : `${error.name}: ${error.message}`, error};
+  } finally {
+    seen.stop();
+  }
+}
+
+// The exported files with the manifest (and the config member's bundle file) edited by `change`.
+function forge(exported, change, memberKey = CONFIG_MEMBER) {
+  const files = {...exported.files};
+  const manifest = JSON.parse(files[exported.manifestPath]);
+  const bundlePath = manifest.members.find((member) => member.key === memberKey).entryPath;
+  const payload = JSON.parse(files[bundlePath]);
+  const localIdOf = (objectId) => Object.keys(payload.localIdToObjectId).find((localId) => payload.localIdToObjectId[localId] === objectId);
+  change({files, manifest, payload, localIdOf, object: localIdOf('config'), shape: localIdOf('config-shape')});
+  files[bundlePath] = JSON.stringify(payload);
+  files[exported.manifestPath] = JSON.stringify(manifest);
+  return files;
+}
+
+// The config member's bundle with a new label, its object record mapped to `objectId`.
+const relabelledAt = (exported, objectId, shapeId = 'config-shape') => forge(exported, ({payload, object, shape}) => {
+  payload.bundle.records[object].slots.label = textValue('written-by-the-caller');
+  payload.localIdToObjectId[object] = objectId;
+  payload.localIdToObjectId[shape] = shapeId;
+});
+
+// A CodeArtifact member the caller adds to its manifest, at an artifact id of its choosing.
+const withArtifactMember = (exported, artifactId, content, dependencies = [], {key = 'code/extra', role = 'source', derivedFrom = []} = {}) => forge(exported, ({files, manifest}) => {
+  files['extra.src'] = content;
+  manifest.members.push({
+    key,
+    role,
+    projectionKind: 'code-artifact-closure',
+    targetObjectId: artifactId,
+    entryPath: 'extra.src',
+    artifacts: [{id: artifactId, filePath: 'extra.src', languageId: 'common-lisp', representation: 'common-lisp/source-v0', contentKind: 'text', dependencies, derivedFrom}],
+  });
+});
+
+// The records of the Project representation. The import reads them, and the member records the
+// Project object links, as the Project's own storage: under the demand on the Project object.
+const REPRESENTATION = Object.freeze([PROJECT_SHAPE_ID, PROJECT_MEMBER_SHAPE_ID, 'lagrange-project/none-shape/v1', 'lagrange-project/none/v1']);
+const sorted = (ids) => [...ids].sort();
+
+const memberRecord = (key) => projectMemberObjectId(PROJECT, key);
+// What an import of the seeded Project reads with no demand of its own: the Project's own storage.
+const SEEDED_STORAGE = Object.freeze(sorted([...REPRESENTATION, memberRecord('code/root'), memberRecord(CONFIG_MEMBER)]));
+
+test('control: the owner of a Project imports an edit of its own member object', async () => {
+  await withFixture(async (runtime, exported) => {
+    const before = await recordsOf(runtime, VICTIMS);
+    const seen = observe(runtime, PROJECT_OWNER);
+    const {outcome, result} = await attempt(seen, relabelledAt(exported, 'config'));
+    assert.equal(outcome, 'returned');
+    assert.deepEqual(result.updatedMemberKeys, [CONFIG_MEMBER]);
+    assert.deepEqual(result.unchangedMemberKeys, ['code/root']);
+    assert.equal((await runtime.images.getObject(IMG, 'config')).slots.label.value, 'written-by-the-caller');
+    assert.deepEqual(seen.mutations(), [`putObject ${IMG}/config`], 'only the member object is written');
+    assert.deepEqual(
+      {written: seen.recordsWritten(), writtenWithoutDemand: seen.writtenWithoutDemand(), readWithoutDemand: seen.readWithoutDemand()},
+      {written: ['config'], writtenWithoutDemand: [], readWithoutDemand: SEEDED_STORAGE},
+    );
+    assert.deepEqual(await recordsOf(runtime, VICTIMS), before);
+  });
+});
+
+for (const [what, victimId] of [
+  ["another Project's object", projectObjectId(OTHER_PROJECT)],
+  ['a plain object outside the Project', 'victim'],
+]) {
+  test(`a Project write grant does not overwrite ${what} named by localIdToObjectId`, async () => {
+    await withFixture(async (runtime, exported) => {
+      const before = await runtime.images.getRecord(IMG, victimId);
+      const seen = observe(runtime, PROJECT_WRITE_ONLY);
+      const {outcome} = await attempt(seen, relabelledAt(exported, victimId));
+      const after = await runtime.images.getRecord(IMG, victimId);
+      assert.deepEqual(
+        {outcome, mutations: seen.mutations(), victim: after},
+        {outcome: 'AuthorityError', mutations: [], victim: before},
+      );
+    });
+  });
+}
+
+test('a Project write grant does not create an object and a Shape at ids the caller chose', async () => {
+  await withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, PROJECT_WRITE_ONLY);
+    const {outcome} = await attempt(seen, relabelledAt(exported, 'planted', 'planted-shape'));
+    const created = await recordsOf(runtime, ['planted', 'planted-shape']);
+    assert.deepEqual(
+      {outcome, mutations: seen.mutations(), created: Object.keys(created).filter((id) => created[id])},
+      {outcome: 'AuthorityError', mutations: [], created: []},
+    );
+  });
+});
+
+test('a Project write grant does not create a CodeArtifact at an id the caller chose', async () => {
+  await withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, PROJECT_WRITE_ONLY);
+    const {outcome} = await attempt(seen, withArtifactMember(exported, 'planted-art', 'planted'));
+    assert.deepEqual(
+      {outcome, mutations: seen.mutations(), created: Boolean(await runtime.images.getRecord(IMG, 'planted-art'))},
+      {outcome: 'AuthorityError', mutations: [], created: false},
+    );
+  });
+});
+
+test('an import naming a CodeArtifact outside the Project is refused the same whatever that artifact holds', async () => {
+  // The caller guesses the content of `secret`, a CodeArtifact it holds no grant on. A right and a
+  // wrong guess (and a guess at an id that does not exist) must be indistinguishable: refused
+  // before the artifact is read, with nothing returned.
+  const probe = (artifactId, content) => withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, PROJECT_WRITE_ONLY);
+    const {outcome, result} = await attempt(seen, withArtifactMember(exported, artifactId, content));
+    return {
+      outcome,
+      reused: result?.reusedArtifactIds.includes(artifactId) ?? null,
+      created: result ? [...result.createdArtifactIds] : null,
+      calls: seen.callsNaming(artifactId),
+    };
+  });
+  const refused = {outcome: 'AuthorityError', reused: null, created: null, calls: []};
+  assert.deepEqual(
+    {
+      rightGuess: await probe('secret', 'content-of-secret'),
+      wrongGuess: await probe('secret', 'not-the-content'),
+      noSuchId: await probe('no-such-artifact', 'anything'),
+    },
+    {rightGuess: refused, wrongGuess: refused, noSuchId: refused},
+  );
+});
+
+test('a caller without object/read on the Project learns nothing of its existing members from an import', async () => {
+  // `object/write` authorizes causing a mutation, `object/read` observing state (ADR 0042). The
+  // caller replaces the member list with an empty one, which is its to write. Either the import
+  // demands `object/read` and is refused, or what it returns says nothing about what was there.
+  await withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, PROJECT_WRITE_ONLY);
+    const manifest = {...JSON.parse(exported.files[exported.manifestPath]), members: []};
+    const {outcome, result} = await attempt(seen, {[exported.manifestPath]: JSON.stringify(manifest)});
+    if (outcome === 'AuthorityError') return;
+    assert.equal(outcome, 'returned');
+    const returned = JSON.stringify(result);
+    assert.deepEqual(
+      ['code/root', CONFIG_MEMBER].filter((key) => returned.includes(key)),
+      [],
+      `the import returned existing member keys to a caller that may not read the Project: ${returned}`,
+    );
+  });
+});
+
+// --- Witnesses added with the repair (ADR 0110) ---
+//
+// The attackers above hold a Project write grant alone, and the repaired seam refuses them at its
+// first demand, `object/read` on the Project object. The callers below hold every grant on their
+// own Project and records, so each test reaches one later guard: the read demand on a record the
+// files name, the write demands before the first write, the rounds and their order.
+
+const owner = (...extra) => [...PROJECT_OWNER, ...extra];
+const demandsOf = (seen) => seen.events
+  .filter((event) => event.kind === 'demand')
+  .map(({operation, resource}) => ({operation, resource}));
+const edgeDemandsOf = (seen) => demandsOf(seen).filter((demand) => demand.operation === OBJECT_EDGE_WRITE_OPERATION);
+// Consecutive demands with no image call between them are one round.
+function roundsOf(seen) {
+  const rounds = [];
+  let open = null;
+  for (const event of seen.events) {
+    if (event.kind !== 'demand') {
+      open = null;
+      continue;
+    }
+    if (!open) {
+      open = [];
+      rounds.push(open);
+    }
+    open.push({operation: event.operation, resource: event.resource});
+  }
+  return rounds;
+}
+
+// A member the caller adds: two new CodeArtifacts, the root `alpha-art` depending on `zeta-art`
+// and on whatever `outside` names. The manifest lists the dependency first, so file order and
+// canonical order differ.
+const withTwoArtifactMember = (exported, outside = []) => forge(exported, ({files, manifest}) => {
+  files['zeta.src'] = 'zeta';
+  files['alpha.src'] = 'alpha';
+  const spec = (id, extra = {}) => ({
+    id, filePath: `${id.split('-')[0]}.src`, languageId: 'common-lisp', representation: 'common-lisp/source-v0', contentKind: 'text', ...extra,
+  });
+  manifest.members.push({
+    key: 'code/extra',
+    role: 'source',
+    projectionKind: 'code-artifact-closure',
+    targetObjectId: 'alpha-art',
+    entryPath: 'alpha.src',
+    artifacts: [spec('zeta-art'), spec('alpha-art', {dependencies: [{role: 'component:zeta', artifactId: 'zeta-art'}, ...outside]})],
+  });
+});
+
+// One more member of the caller's Project: the object `pair`, which references two others, so
+// that its closure has a round of more than one record.
+async function addPairMember(images) {
+  await images.putShape(IMG, {id: 'pair-shape', slots: [{id: 'left', name: 'left'}, {id: 'right', name: 'right'}]});
+  for (const id of ['zz-leaf', 'aa-leaf']) {
+    await images.putObject(IMG, {id, shape: objectRef(IMG, 'config-shape'), slots: {label: textValue(`content-of-${id}`)}});
+  }
+  await images.putObject(IMG, {id: 'pair', shape: objectRef(IMG, 'pair-shape'), slots: {left: objectRef(IMG, 'zz-leaf'), right: objectRef(IMG, 'aa-leaf')}});
+  await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'data/pair', role: 'source', target: objectRef(IMG, 'pair')});
+}
+
+test('control: the backend tap sees the reads the Image service makes to validate a write', async () => {
+  await withFixture(async (runtime) => {
+    const seen = observe(runtime, []);
+    await seen.images.putObject(IMG, {id: 'probe', shape: objectRef(IMG, 'config-shape'), slots: {label: textValue('probe')}});
+    seen.stop();
+    assert.deepEqual(seen.callsNaming('config-shape'), [], 'the wrapper around the service does not see the read of the Shape');
+    assert.deepEqual(
+      {read: seen.recordsRead(), readWithoutDemand: seen.readWithoutDemand(), written: seen.recordsWritten(), writtenWithoutDemand: seen.writtenWithoutDemand()},
+      {read: ['config-shape'], readWithoutDemand: ['config-shape'], written: ['probe'], writtenWithoutDemand: ['probe']},
+    );
+    await runtime.images.getRecord(IMG, 'victim');
+    assert.deepEqual(seen.recordsRead(), ['config-shape'], 'nothing is recorded after stop()');
+  });
+});
+
+test('the import demands the Project, then each round of records before reading it, then every write before the first write', async () => {
+  await withFixture(async (runtime) => {
+    const {images} = runtime;
+    await addPairMember(images);
+    // And one whose target references the CodeArtifact `lib`, which depends on two more. The
+    // member the caller adds names `lib` as a dependency, so `lib` is demanded and read before
+    // the walk over this member's closure reaches it.
+    for (const id of ['lib-base-a', 'lib-base-b']) await images.putCodeArtifact(IMG, artifact(id));
+    await images.putCodeArtifact(IMG, artifact('lib', {
+      dependencies: ['lib-base-b', 'lib-base-a'].map((id) => ({role: `component:${id}`, artifact: objectRef(IMG, id)})),
+    }));
+    await images.putObject(IMG, {id: 'tool', shape: objectRef(IMG, 'config-shape'), slots: {label: objectRef(IMG, 'lib')}});
+    await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'data/tool', role: 'source', target: objectRef(IMG, 'tool')});
+    const exported = await exportProjectFileProjection({images, imageId: IMG, projectId: PROJECT});
+
+    const before = await recordsOf(runtime, VICTIMS);
+    const seen = observe(runtime, owner(
+      read('alpha-art'), write('alpha-art'), read('zeta-art'), write('zeta-art'),
+      read(memberRecord('code/extra')), write(memberRecord('code/extra')),
+      read('pair'), read('pair-shape'), read('aa-leaf'), read('zz-leaf'),
+      read('tool'), read('lib'), read('lib-base-a'), read('lib-base-b'),
+      edge('lib'),
+    ));
+    const {outcome, result} = await attempt(seen, withTwoArtifactMember(exported, [{role: 'component:lib', artifactId: 'lib'}]));
+    assert.equal(outcome, 'returned');
+    assert.deepEqual(
+      {added: result.addedMemberKeys, unchanged: result.unchangedMemberKeys, created: result.createdArtifactIds},
+      {added: ['code/extra'], unchanged: ['code/root', CONFIG_MEMBER, 'data/pair', 'data/tool'], created: ['alpha-art', 'zeta-art']},
+    );
+    assert.deepEqual(roundsOf(seen), [
+      // The Project object, to read and to write, before anything is read.
+      [read(projectObjectId(PROJECT)), write(projectObjectId(PROJECT))],
+      // Each member in key order. A round is demanded whole, in canonical order, then read. The
+      // round of a CodeArtifact member holds its artifact ids and every dependency id they name.
+      [read('alpha-art'), read('lib'), read('zeta-art')],
+      // The member record id of a key the Project does not link yet.
+      [read(memberRecord('code/extra'))],
+      [read('dep'), read('root')],
+      // The existing target of the object member, then what it references (as the export does).
+      [read('config')],
+      [read('config-shape')],
+      [read('pair')],
+      [read('aa-leaf'), read('pair-shape'), read('zz-leaf')],
+      // `tool` references `lib` and `config-shape`, both demanded above and not demanded again;
+      // what `lib` references is still one round of this walk.
+      [read('tool')],
+      [read('lib-base-a'), read('lib-base-b')],
+      // Every record the plan creates or updates, in canonical order, before the first write. The
+      // Project object's write was demanded at the start. Then every new edge to a record the
+      // import does not create: `alpha-art` depends on the existing `lib`. Its edge to `zeta-art`,
+      // and the new member record's edge to `alpha-art`, go to records this import creates. The
+      // new member record's edge to its Shape and the Project object's edge to the new member
+      // record are the Project representation's own, and are not demanded.
+      [write('alpha-art'), write(memberRecord('code/extra')), write('zeta-art'), edge('lib')],
+    ]);
+    // No record the files name or reference reaches the backend before its own demand: the only
+    // records read without one are the Project's own storage. Nothing is written without one.
+    assert.deepEqual(
+      {readWithoutDemand: seen.readWithoutDemand(), writtenWithoutDemand: seen.writtenWithoutDemand(), scans: seen.recordScans()},
+      {
+        readWithoutDemand: sorted([...REPRESENTATION, ...['code/root', CONFIG_MEMBER, 'data/pair', 'data/tool'].map(memberRecord)]),
+        writtenWithoutDemand: [],
+        scans: 0,
+      },
+    );
+    // No write happens before the last demand, and the writes are exactly the plan's.
+    const lastDemand = seen.events.findLastIndex((event) => event.kind === 'demand');
+    const firstMutation = seen.events.findIndex((event) => event.kind === 'call' && !READ_METHOD.test(event.method));
+    const firstPut = seen.events.findIndex((event) => event.kind === 'backend' && event.method === 'put');
+    assert.ok(firstMutation > lastDemand && firstPut > lastDemand, 'every demand precedes the first write');
+    assert.deepEqual(seen.mutations(), [
+      `putCodeArtifact ${IMG}/zeta-art`,
+      `putCodeArtifact ${IMG}/alpha-art`,
+      `putObject ${IMG}/${memberRecord('code/extra')}`,
+      `putObject ${IMG}/${projectObjectId(PROJECT)}`,
+    ]);
+    assert.deepEqual(seen.recordsWritten(), sorted(['alpha-art', 'zeta-art', memberRecord('code/extra'), projectObjectId(PROJECT)]));
+    assert.deepEqual(await recordsOf(runtime, VICTIMS), before);
+  });
+});
+
+test("a Project's member record is written only under its own object/write demand", async () => {
+  await withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, owner(read('alpha-art'), write('alpha-art'), read('zeta-art'), write('zeta-art'), read(memberRecord('code/extra'))));
+    const {outcome} = await attempt(seen, withTwoArtifactMember(exported));
+    const created = await recordsOf(runtime, ['alpha-art', 'zeta-art', memberRecord('code/extra')]);
+    assert.deepEqual(
+      {outcome, refusedAt: demandsOf(seen).at(-1), mutations: seen.mutations(), created: Object.keys(created).filter((id) => created[id])},
+      {outcome: 'AuthorityError', refusedAt: write(memberRecord('code/extra')), mutations: [], created: []},
+    );
+  });
+});
+
+test('the Project object is demanded to read and to write before any read, whether or not it exists', async () => {
+  const everyRead = [projectObjectId(PROJECT), ...OWN_RECORDS, ...VICTIMS].map(read);
+  const events = (grants, projectId) => withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, grants);
+    const manifest = {...JSON.parse(exported.files[exported.manifestPath]), projectId};
+    const {outcome} = await attempt(seen, {...exported.files, [exported.manifestPath]: JSON.stringify(manifest)});
+    return {outcome, events: seen.events};
+  });
+  const demand = (grant) => ({kind: 'demand', ...grant});
+  for (const projectId of [PROJECT, 'no-such-project']) {
+    const id = projectObjectId(projectId);
+    // No grant: refused at the first demand. Read on everything but no write: refused at the
+    // second. Neither caller reads anything, so neither learns whether the Project exists.
+    assert.deepEqual(await events([], projectId), {outcome: 'AuthorityError', events: [demand(read(id))]});
+    assert.deepEqual(
+      await events([...everyRead, read(id)], projectId),
+      {outcome: 'AuthorityError', events: [demand(read(id)), demand(write(id))]},
+    );
+  }
+});
+
+for (const [what, victimId] of [
+  ["another Project's object", projectObjectId(OTHER_PROJECT)],
+  ['a plain object outside the Project', 'victim'],
+]) {
+  test(`the owner of a Project does not read ${what} named by localIdToObjectId without object/read on it`, async () => {
+    await withFixture(async (runtime, exported) => {
+      const before = await runtime.images.getRecord(IMG, victimId);
+      const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER))));
+      const {outcome} = await attempt(seen, relabelledAt(exported, victimId));
+      assert.deepEqual(
+        {outcome, refusedAt: demandsOf(seen).at(-1), calls: seen.callsNaming(victimId), mutations: seen.mutations(), victim: await runtime.images.getRecord(IMG, victimId)},
+        {outcome: 'AuthorityError', refusedAt: read(victimId), calls: [], mutations: [], victim: before},
+      );
+    });
+  });
+
+  test(`object/read on ${what} does not admit overwriting it: the import is refused before any write`, async () => {
+    await withFixture(async (runtime, exported) => {
+      const before = await runtime.images.getRecord(IMG, victimId);
+      const seen = observe(runtime, owner(read(victimId), write(memberRecord(CONFIG_MEMBER))));
+      const {outcome} = await attempt(seen, relabelledAt(exported, victimId));
+      assert.deepEqual(
+        {outcome, refusedAt: demandsOf(seen).at(-1), mutations: seen.mutations(), victim: await runtime.images.getRecord(IMG, victimId)},
+        {outcome: 'AuthorityError', refusedAt: write(victimId), mutations: [], victim: before},
+      );
+    });
+  });
+}
+
+test('every write of the plan is demanded before the first one: a refusal for a later write leaves an earlier one unwritten', async () => {
+  // The plan writes the Shape `planted-shape` first and the object `planted` after it. The caller
+  // may write the Shape and may not write the object.
+  await withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, owner(
+      read('planted'), read('planted-shape'), write('planted-shape'), write(memberRecord(CONFIG_MEMBER)),
+    ));
+    const {outcome} = await attempt(seen, relabelledAt(exported, 'planted', 'planted-shape'));
+    const created = await recordsOf(runtime, ['planted', 'planted-shape']);
+    assert.deepEqual(
+      {outcome, refusedAt: demandsOf(seen).at(-1), mutations: seen.mutations(), created: Object.keys(created).filter((id) => created[id])},
+      {outcome: 'AuthorityError', refusedAt: write('planted'), mutations: [], created: []},
+    );
+    // The ids the file maps its records to were demanded as one round, before either was read.
+    assert.deepEqual(roundsOf(seen).slice(-2), [[read('planted'), read('planted-shape')], [write('planted')]]);
+  });
+});
+
+test('the owner of a Project learns nothing of a CodeArtifact outside it, or of a Shape, that its files name', async () => {
+  const probe = (files, namedId) => withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, owner(write(memberRecord('code/extra')), write(memberRecord(CONFIG_MEMBER))));
+    const {outcome, result} = await attempt(seen, files(exported));
+    return {outcome, refusedAt: demandsOf(seen).at(-1), returned: result ?? null, calls: seen.callsNaming(namedId), mutations: seen.mutations()};
+  });
+  const refusedAt = (id) => ({outcome: 'AuthorityError', refusedAt: read(id), returned: null, calls: [], mutations: []});
+  assert.deepEqual(
+    {
+      rightGuess: await probe((exported) => withArtifactMember(exported, 'secret', 'content-of-secret'), 'secret'),
+      wrongGuess: await probe((exported) => withArtifactMember(exported, 'secret', 'not-the-content'), 'secret'),
+      noSuchId: await probe((exported) => withArtifactMember(exported, 'no-such-artifact', 'anything'), 'no-such-artifact'),
+      // A Shape that differs from the one in the file would be a conflict naming its layout.
+      shapeLayout: await probe((exported) => relabelledAt(exported, 'config', 'victim-shape'), 'victim-shape'),
+    },
+    {
+      rightGuess: refusedAt('secret'),
+      wrongGuess: refusedAt('secret'),
+      noSuchId: refusedAt('no-such-artifact'),
+      shapeLayout: refusedAt('victim-shape'),
+    },
+  );
+});
+
+test("the comparison with a member's existing target reads that target's closure only under demand", async () => {
+  // The caller may read the object `config` and not its Shape. The import would export the
+  // existing target to compare it with the file, which reads the Shape.
+  await withFixture(async (runtime, exported) => {
+    const withoutShapeRead = PROJECT_OWNER.filter((grant) => grant.operation !== OBJECT_READ_OPERATION || grant.resource !== read('config-shape').resource);
+    const seen = observe(runtime, withoutShapeRead);
+    const {outcome} = await attempt(seen, {...exported.files});
+    assert.deepEqual(
+      {outcome, refusedAt: demandsOf(seen).at(-1), calls: seen.callsNaming('config-shape'), mutations: seen.mutations()},
+      {outcome: 'AuthorityError', refusedAt: read('config-shape'), calls: [], mutations: []},
+    );
+  });
+});
+
+// The config member's bundle with a new label and no id mapping: every record is minted an id.
+const unmapped = (exported) => forge(exported, ({payload, object}) => {
+  payload.bundle.records[object].slots.label = textValue('written-by-the-caller');
+  delete payload.localIdToObjectId;
+});
+// The caller's own artifact `root` with an edited source file.
+const editedRoot = (exported) => forge(exported, ({files, manifest}) => {
+  const root = manifest.members.find((member) => member.key === 'code/root').artifacts.find((spec) => spec.id === 'root');
+  files[root.filePath] = 'edited-by-the-caller';
+});
+// The revision id the import derives from that edit, learned from the trusted-host import.
+const revisionIdOfEditedRoot = async () => {
+  const trusted = await withFixture(async (runtime, exported) => importProjectFileProjection({images: runtime.images, imageId: IMG, files: editedRoot(exported)}));
+  assert.equal(trusted.createdArtifactIds.length, 1);
+  return trusted.createdArtifactIds[0];
+};
+
+test('the revision id minted for a changed CodeArtifact is part of the plan: demanded to read, then to write', async () => {
+  // The caller edits the source file of its own artifact `root`. An existing CodeArtifact is never
+  // overwritten: the import mints a revision id from the new content and creates the record there.
+  const edited = (exported) => forge(exported, ({files, manifest}) => {
+    const root = manifest.members.find((member) => member.key === 'code/root').artifacts.find((spec) => spec.id === 'root');
+    files[root.filePath] = 'edited-by-the-caller';
+  });
+  // What the trusted-host import does with these files, in a fixture of its own.
+  const trusted = await withFixture(async (runtime, exported) => importProjectFileProjection({images: runtime.images, imageId: IMG, files: edited(exported)}));
+  assert.equal(trusted.createdArtifactIds.length, 1);
+  const [revisionId] = trusted.createdArtifactIds;
+  assert.notEqual(revisionId, 'root');
+
+  const run = (extra) => withFixture(async (runtime, exported) => {
+    // The new revision keeps the dependency on the existing `dep`: a new edge to it.
+    const seen = observe(runtime, owner(write(memberRecord('code/root')), edge('dep'), ...extra));
+    const {outcome, result} = await attempt(seen, edited(exported));
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      calls: seen.callsNaming(revisionId),
+      mutations: seen.mutations(),
+      created: result ? [...result.createdArtifactIds] : null,
+      root: (await runtime.images.getRecord(IMG, 'root')).content.value,
+    };
+  });
+  assert.deepEqual(
+    {
+      noGrant: await run([]),
+      readOnly: await run([read(revisionId)]),
+      readAndWrite: await run([read(revisionId), write(revisionId)]),
+    },
+    {
+      noGrant: {outcome: 'AuthorityError', refusedAt: read(revisionId), calls: [], mutations: [], created: null, root: 'content-of-root'},
+      readOnly: {
+        outcome: 'AuthorityError', refusedAt: write(revisionId), calls: [`getRecord ${IMG}/${revisionId}`], mutations: [], created: null, root: 'content-of-root',
+      },
+      readAndWrite: {
+        outcome: 'returned',
+        refusedAt: null,
+        calls: [`getRecord ${IMG}/${revisionId}`, `putCodeArtifact ${IMG}/${revisionId}`],
+        mutations: [`putCodeArtifact ${IMG}/${revisionId}`, `putObject ${IMG}/${memberRecord('code/root')}`],
+        created: [revisionId],
+        root: 'content-of-root',
+      },
+    },
+  );
+
+  // When a different CodeArtifact already holds that revision id, the import mints one more id
+  // itself, from a UUID. No file decides that id, so it is the owner's allocation: the record is
+  // created there with no demand naming it, and the member record's write is still demanded.
+  const collided = await withFixture(async (runtime, exported) => {
+    await runtime.images.putCodeArtifact(IMG, artifact(revisionId));
+    const seen = observe(runtime, owner(write(memberRecord('code/root')), edge('dep'), read(revisionId)));
+    const {outcome, result} = await attempt(seen, edited(exported));
+    return {outcome, created: result?.createdArtifactIds, writtenWithoutDemand: seen.writtenWithoutDemand(), written: seen.recordsWritten()};
+  });
+  assert.equal(collided.outcome, 'returned');
+  assert.equal(collided.created.length, 1);
+  assert.match(collided.created[0], /^root@[0-9a-f]{8}-[0-9a-f-]{27}$/);
+  assert.deepEqual(collided.writtenWithoutDemand, collided.created);
+  assert.deepEqual(collided.written, sorted([...collided.created, memberRecord('code/root')]));
+});
+
+test('records a bundle without an id mapping creates are stored at ids the import mints, under the demands on the Project and the member record', async () => {
+  // Without `localIdToObjectId` the import mints a new id for every record of the bundle. The
+  // caller's files do not select those ids, so no demand names them (ADR 0110). What the caller
+  // does select is demanded: the member record that will point at the new root.
+  const run = (extra, mapping = undefined) => withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const victims = await recordsOf(runtime, VICTIMS);
+    const seen = observe(runtime, owner(...extra));
+    const files = forge(exported, ({payload, object}) => {
+      payload.bundle.records[object].slots.label = textValue('written-by-the-caller');
+      if (mapping) payload.localIdToObjectId = mapping(object);
+      else delete payload.localIdToObjectId;
+    });
+    const {outcome, result} = await attempt(seen, files);
+    const known = new Set(before.map((record) => record.id));
+    const created = (await runtime.images.listRecords(IMG)).filter((record) => !known.has(record.id));
+    assert.deepEqual(await recordsOf(runtime, VICTIMS), victims);
+    assert.equal((await runtime.images.getObject(IMG, 'config')).slots.label.value, 'content-of-config');
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      updated: result?.updatedMemberKeys ?? null,
+      target: result?.descriptor.members.find((member) => member.key === CONFIG_MEMBER).target.objectId ?? null,
+      created,
+      seen,
+    };
+  });
+
+  const refused = await run([]);
+  assert.deepEqual(
+    {outcome: refused.outcome, refusedAt: refused.refusedAt, created: refused.created, written: refused.seen.recordsWritten()},
+    {outcome: 'AuthorityError', refusedAt: write(memberRecord(CONFIG_MEMBER)), created: [], written: []},
+  );
+
+  const imported = await run([write(memberRecord(CONFIG_MEMBER))]);
+  assert.deepEqual({outcome: imported.outcome, updated: imported.updated}, {outcome: 'returned', updated: [CONFIG_MEMBER]});
+  const mintedIds = sorted(imported.created.map((record) => record.id));
+  assert.deepEqual(imported.created.map((record) => record.kind).sort(), ['object', 'shape']);
+  for (const id of mintedIds) assert.match(id, /^[0-9a-f]{8}-[0-9a-f-]{27}$/);
+  assert.ok(mintedIds.includes(imported.target), 'the member points at the new root');
+  assert.deepEqual(
+    {
+      written: imported.seen.recordsWritten(),
+      writtenWithoutDemand: imported.seen.writtenWithoutDemand(),
+      readWithoutDemand: imported.seen.readWithoutDemand(),
+    },
+    {
+      written: sorted([...mintedIds, memberRecord(CONFIG_MEMBER)]),
+      writtenWithoutDemand: mintedIds,
+      // The Project's own storage, and the minted ids: the Image service reads each to find it free.
+      readWithoutDemand: sorted([...SEEDED_STORAGE, ...mintedIds]),
+    },
+  );
+
+  // The ids are fresh: the same files, imported again, are minted other ids.
+  const again = await run([write(memberRecord(CONFIG_MEMBER))]);
+  assert.deepEqual(again.created.map((record) => record.id).filter((id) => mintedIds.includes(id)), []);
+
+  // Nothing in the files decides a minted id. A mapping that names an id for one record only does
+  // not map the bundle, so every record is minted an id and the named one is not touched.
+  const steered = await run([write(memberRecord(CONFIG_MEMBER))], (object) => ({[object]: 'victim'}));
+  assert.equal(steered.outcome, 'returned');
+  assert.equal(steered.created.length, 2);
+  for (const {id} of steered.created) assert.match(id, /^[0-9a-f]{8}-[0-9a-f-]{27}$/);
+  assert.deepEqual(
+    {victimRead: steered.seen.recordsRead().includes('victim'), writtenWithoutDemand: steered.seen.writtenWithoutDemand()},
+    {victimRead: false, writtenWithoutDemand: sorted(steered.created.map((record) => record.id))},
+  );
+});
+
+test('an id minted from a crypto the caller supplies is caller-selected: demanded to read and to write like an id in a file', async () => {
+  // The exemption above holds for the installed default provider only. Whoever passes `crypto`
+  // decides what `uuid()` returns, and so decides where the import creates its records.
+  const run = (uuids, extra) => withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER)), ...extra));
+    const files = unmapped(exported);
+    let minted = 0;
+    const crypto = {...createNodeCryptoProvider(), uuid: () => uuids[minted++ % uuids.length]};
+    const {outcome} = await attempt(seen, files, {crypto});
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      read: seen.recordsRead().filter((id) => uuids.includes(id)),
+      written: seen.recordsWritten(),
+      writtenWithoutDemand: seen.writtenWithoutDemand(),
+      readWithoutDemand: outcome === 'returned' ? seen.readWithoutDemand() : null,
+    };
+  });
+  const refusedAt = (demand, readIds = []) => ({outcome: 'AuthorityError', refusedAt: demand, read: readIds, written: [], writtenWithoutDemand: [], readWithoutDemand: null});
+  const FREE = ['free-a', 'free-b'];
+  assert.deepEqual(
+    {
+      // An id another caller's record occupies, and ids nothing occupies: refused the same way,
+      // before the Image service reads the id to find it free.
+      occupied: await run(['victim'], []),
+      free: await run(FREE, []),
+      // Read on the ids does not admit creating records there.
+      readOnly: await run(FREE, FREE.map(read)),
+      // With read and write on both, the import creates its two records at them.
+      granted: await run(FREE, FREE.flatMap((id) => [read(id), write(id)])),
+    },
+    {
+      occupied: refusedAt(read('victim')),
+      free: refusedAt(read('free-a')),
+      // The ids were demanded to read, and were then read to compare the planned edges.
+      readOnly: refusedAt(write('free-a'), FREE),
+      granted: {
+        outcome: 'returned',
+        refusedAt: null,
+        read: FREE,
+        written: sorted([...FREE, memberRecord(CONFIG_MEMBER)]),
+        writtenWithoutDemand: [],
+        readWithoutDemand: SEEDED_STORAGE,
+      },
+    },
+  );
+
+  // Trusted composition: a `crypto` that is passed is the caller's whatever it is, the installed
+  // default provider's own object included. Its ids are random, and still demanded.
+  await withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER))));
+    const {outcome} = await attempt(seen, unmapped(exported), {crypto: getDefaultCryptoProvider()});
+    const refused = demandsOf(seen).at(-1);
+    assert.deepEqual({outcome, operation: refused.operation, written: seen.recordsWritten()}, {outcome: 'AuthorityError', operation: OBJECT_READ_OPERATION, written: []});
+    assert.ok(!before.some((record) => objectResource(IMG, record.id) === refused.resource), 'the refused id is a new one');
+    assert.deepEqual(await runtime.images.listRecords(IMG), before);
+  });
+
+  // The `<id>@<uuid>` fallback goes through the same rule. A different CodeArtifact holds the
+  // revision id of the caller's edit, so the import mints `root@<uuid>` from the supplied `crypto`.
+  const revisionId = await revisionIdOfEditedRoot();
+  const fallback = (uuid, extra, occupied = false) => withFixture(async (runtime, exported) => {
+    await runtime.images.putCodeArtifact(IMG, artifact(revisionId));
+    if (occupied) await runtime.images.putCodeArtifact(IMG, artifact(`root@${uuid}`));
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord('code/root')), edge('dep'), read(revisionId), ...extra));
+    const {outcome, result} = await attempt(seen, editedRoot(exported), {crypto: {...createNodeCryptoProvider(), uuid: () => uuid}});
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      read: outcome === 'returned' ? null : seen.recordsRead().includes(`root@${uuid}`),
+      written: seen.recordsWritten(),
+      writtenWithoutDemand: seen.writtenWithoutDemand(),
+      created: result?.createdArtifactIds ?? null,
+    };
+  });
+  const fallbackRefused = (id) => ({outcome: 'AuthorityError', refusedAt: read(id), read: false, written: [], writtenWithoutDemand: [], created: null});
+  assert.deepEqual(
+    {
+      occupied: await fallback('taken', [], true),
+      free: await fallback('chosen', []),
+      granted: await fallback('chosen', [read('root@chosen'), write('root@chosen')]),
+    },
+    {
+      occupied: fallbackRefused('root@taken'),
+      free: fallbackRefused('root@chosen'),
+      granted: {
+        outcome: 'returned',
+        refusedAt: null,
+        read: null,
+        written: sorted(['root@chosen', memberRecord('code/root')]),
+        writtenWithoutDemand: [],
+        created: ['root@chosen'],
+      },
+    },
+  );
+});
+
+// --- Witnesses added after the review of the repair ---
+
+test('a dependency a CodeArtifact member names outside the member is demanded to read before anything is stored', async () => {
+  // The Image service reads every dependency of a CodeArtifact when it stores it. The caller's
+  // new artifact `mine` names one by id; that id is the caller's choice, not a grant.
+  const probe = (dependencyId, extra = []) => withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(read('mine'), write('mine'), read(memberRecord('code/extra')), write(memberRecord('code/extra')), ...extra));
+    const {outcome} = await attempt(seen, withArtifactMember(exported, 'mine', 'mine-src', [{role: 'component:x', artifactId: dependencyId}]));
+    const mine = await runtime.images.getRecord(IMG, 'mine');
+    return {
+      outcome,
+      refusedAt: outcome === 'AuthorityError' ? demandsOf(seen).at(-1) : null,
+      read: seen.recordsRead().includes(dependencyId),
+      written: seen.recordsWritten(),
+      edge: mine?.dependencies[0].artifact.objectId ?? null,
+      unchanged: mine ? null : assert.deepEqual(await runtime.images.listRecords(IMG), before) ?? true,
+    };
+  });
+  const refusedAt = (id) => ({outcome: 'AuthorityError', refusedAt: read(id), read: false, written: [], edge: null, unchanged: true});
+  assert.deepEqual(
+    {
+      // Another caller's CodeArtifact, an object that is not a CodeArtifact, an id with no record.
+      artifact: await probe('secret'),
+      object: await probe('victim'),
+      noSuchId: await probe('no-such-artifact'),
+    },
+    {artifact: refusedAt('secret'), object: refusedAt('victim'), noSuchId: refusedAt('no-such-artifact')},
+  );
+  // `object/read` lets the caller learn what the dependency is. Naming it is a new edge to it,
+  // which needs `object/edge-write` on it as well.
+  assert.deepEqual(await probe('secret', [read('secret')]), {
+    outcome: 'AuthorityError', refusedAt: edge('secret'), read: true, written: [], edge: null, unchanged: true,
+  });
+  assert.deepEqual(await probe('secret', [read('secret'), edge('secret')]), {
+    outcome: 'returned',
+    refusedAt: null,
+    read: true,
+    written: sorted(['mine', memberRecord('code/extra'), projectObjectId(PROJECT)]),
+    edge: 'secret',
+    unchanged: null,
+  });
+  const readable = await probe('victim', [read('victim'), edge('victim')]);
+  assert.match(readable.outcome, /^TypeError: .*must reference a code-artifact/);
+  assert.deepEqual({written: readable.written, unchanged: readable.unchanged}, {written: [], unchanged: true});
+
+  // An origin an artifact is derived from is an edge and nothing more: the Image service does not
+  // read it, so no `object/read` is demanded for it. The new edge needs `object/edge-write`.
+  const derived = (extra) => withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, owner(read('mine'), write('mine'), read(memberRecord('code/extra')), write(memberRecord('code/extra')), ...extra));
+    const {outcome} = await attempt(seen, withArtifactMember(exported, 'mine', 'mine-src', [], {derivedFrom: ['victim']}));
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      read: seen.recordsRead().includes('victim'),
+      written: seen.recordsWritten().length,
+      origin: (await runtime.images.getRecord(IMG, 'mine'))?.derivedFrom[0].objectId ?? null,
+    };
+  });
+  assert.deepEqual(
+    {without: await derived([]), withEdgeWrite: await derived([edge('victim')])},
+    {
+      without: {outcome: 'AuthorityError', refusedAt: edge('victim'), read: false, written: 0, origin: null},
+      withEdgeWrite: {outcome: 'returned', refusedAt: null, read: false, written: 3, origin: 'victim'},
+    },
+  );
+});
+
+test('the authorized import refuses an Image service that cannot write, before any demand or read', async () => {
+  await withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, PROJECT_OWNER);
+    const readOnly = {
+      getRecord: (...args) => seen.images.getRecord(...args),
+      getObject: (...args) => seen.images.getObject(...args),
+    };
+    await assert.rejects(
+      authorizedImportProjectFileProjection({require: seen.require, images: readOnly, imageId: IMG, files: {...exported.files}}),
+      /requires an ImageService with getRecord, getObject, putObject, and putCodeArtifact/,
+    );
+    assert.deepEqual(seen.events, []);
+  });
+});
+
+test('every record of one batch is demanded to write: a bundle creating three objects is refused when any one lacks the grant', async () => {
+  const NEW = Object.freeze({pair: 'new-pair', 'zz-leaf': 'new-zz', 'aa-leaf': 'new-aa'});
+  const run = (ungranted) => withFixture(async (runtime) => {
+    await addPairMember(runtime.images);
+    const exported = await exportProjectFileProjection({images: runtime.images, imageId: IMG, projectId: PROJECT});
+    const before = await runtime.images.listRecords(IMG);
+    const files = forge(exported, ({payload, localIdOf}) => {
+      payload.bundle.records[localIdOf('zz-leaf')].slots.label = textValue('written-by-the-caller');
+      for (const [from, to] of Object.entries(NEW)) payload.localIdToObjectId[localIdOf(from)] = to;
+    }, 'data/pair');
+    const seen = observe(runtime, owner(
+      ...['pair', 'pair-shape', 'zz-leaf', 'aa-leaf', ...Object.values(NEW)].map(read),
+      ...Object.values(NEW).filter((id) => id !== ungranted).map(write),
+      write(memberRecord('data/pair')),
+      // The new objects name two existing Shapes.
+      edge('config-shape'), edge('pair-shape'),
+    ));
+    const {outcome} = await attempt(seen, files);
+    const batches = seen.events.filter((event) => event.kind === 'call' && event.method === 'createRecords').map((event) => sorted(event.ids));
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      batches,
+      written: seen.recordsWritten(),
+      undemanded: outcome === 'returned' ? {read: seen.readWithoutDemand(), written: seen.writtenWithoutDemand()} : null,
+    };
+  });
+  // With every grant the three objects are created by one call. The Image service reads the record
+  // at each new id, and each was demanded.
+  assert.deepEqual(await run(null), {
+    outcome: 'returned',
+    refusedAt: null,
+    batches: [sorted(Object.values(NEW))],
+    written: sorted([...Object.values(NEW), memberRecord('data/pair')]),
+    undemanded: {read: sorted([...SEEDED_STORAGE, memberRecord('data/pair')]), written: []},
+  });
+  for (const ungranted of Object.values(NEW)) {
+    assert.deepEqual(
+      await run(ungranted),
+      {outcome: 'AuthorityError', refusedAt: write(ungranted), batches: [], written: [], undemanded: null},
+      `without object/write on ${ungranted}`,
+    );
+  }
+});
+
+test('an import into an empty Image demands object/write on each record of the Project representation it creates', async () => {
+  const members = ['code/root', CONFIG_MEMBER].map(memberRecord);
+  const everything = owner(...REPRESENTATION.map(write), ...members.flatMap((id) => [read(id), write(id)]));
+  const run = (grants) => withFixture(async (_, exported) => {
+    const runtime = await createRuntime({backend: {mode: 'mock'}});
+    try {
+      await runtime.images.createImage({id: IMG});
+      const seen = observe(runtime, grants);
+      const {outcome} = await attempt(seen, {...exported.files});
+      return {
+        outcome,
+        refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+        written: seen.recordsWritten(),
+        writtenWithoutDemand: seen.writtenWithoutDemand(),
+        readWithoutDemand: seen.readWithoutDemand(),
+        stored: sorted((await runtime.images.listRecords(IMG)).map((record) => record.id)),
+      };
+    } finally {
+      await runtime.close();
+    }
+  });
+  const all = sorted([...REPRESENTATION, ...OWN_RECORDS, ...members, projectObjectId(PROJECT)]);
+  assert.deepEqual(await run(everything), {
+    outcome: 'returned',
+    refusedAt: null,
+    written: all,
+    writtenWithoutDemand: [],
+    // The representation records are read with no demand of their own, and nothing else is.
+    readWithoutDemand: sorted(REPRESENTATION),
+    stored: all,
+  });
+  for (const id of REPRESENTATION) {
+    const without = everything.filter((grant) => grant.operation !== OBJECT_WRITE_OPERATION || grant.resource !== write(id).resource);
+    const {outcome, refusedAt, written, stored} = await run(without);
+    assert.deepEqual(
+      {outcome, refusedAt, written, stored},
+      {outcome: 'AuthorityError', refusedAt: write(id), written: [], stored: []},
+      `without object/write on ${id}`,
+    );
+  }
+});
+
+test('the member record id of a key the Project does not link is demanded to read before it is read', async () => {
+  // `project/app/member/k` is the member record of key `k` of the caller's Project `app`, and it
+  // is also the object of a Project named `app/member/k`. A key names an id; it grants nothing.
+  const probe = ({key, role = 'source', others = async () => {}}) => withFixture(async (runtime, exported) => {
+    await others(runtime.images);
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(read('mine'), write('mine')));
+    const {outcome} = await attempt(seen, withArtifactMember(exported, 'mine', 'mine-src', [], {key, role}));
+    assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {outcome, refusedAt: demandsOf(seen).at(-1), read: seen.recordsRead().includes(memberRecord(key)), written: seen.recordsWritten()};
+  });
+  const refusedAt = (key) => ({outcome: 'AuthorityError', refusedAt: read(memberRecord(key)), read: false, written: []});
+  const otherProject = (images) => createProject({images, imageId: IMG, projectId: `${PROJECT}/member/k`, name: 'theirs'});
+  const otherMember = async (images) => {
+    await createProject({images, imageId: IMG, projectId: `${PROJECT}/member/x`, name: 'theirs'});
+    await addProjectMember({images, imageId: IMG, projectId: `${PROJECT}/member/x`, key: 'y', role: 'source', target: objectRef(IMG, 'secret')});
+  };
+  assert.deepEqual(
+    {
+      // Whether another Project's object sits at the id.
+      free: await probe({key: 'k'}),
+      taken: await probe({key: 'k', others: otherProject}),
+      // Whether a guess at the role of another Project's member is right.
+      rightRole: await probe({key: 'x/member/y', role: 'source', others: otherMember}),
+      wrongRole: await probe({key: 'x/member/y', role: 'test', others: otherMember}),
+    },
+    {free: refusedAt('k'), taken: refusedAt('k'), rightRole: refusedAt('x/member/y'), wrongRole: refusedAt('x/member/y')},
+  );
+});
+
+test('a bundle record cannot make the import read a record outside the bundle: a raw reference or an external is refused unread', async () => {
+  // A record of a bundle names its Shape, and whatever its slots hold, by a local id of the same
+  // bundle. The ids those local ids map to are demanded as one round, or minted. The two other
+  // ways to name a record, here or in another Image, are refused before what they name is read.
+  const ELSEWHERE = 'elsewhere';
+  const probe = (change) => withFixture(async (runtime, exported) => {
+    await runtime.images.createImage({id: ELSEWHERE});
+    await runtime.images.putShape(ELSEWHERE, {id: 'victim-shape', slots: [{id: 'label', name: 'label'}]});
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER))));
+    const {outcome} = await attempt(seen, forge(exported, change));
+    assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {
+      outcome: outcome.replace(/ at .*$/, '').replace(/ for .*$/, ''),
+      read: seen.recordsRead().filter((id) => VICTIMS.includes(id)),
+      elsewhere: seen.events.filter((event) => event.kind === 'backend' && String(event.collection).includes(ELSEWHERE)).length,
+      written: seen.recordsWritten(),
+    };
+  });
+  const external = (imageId) => ({payload, object}) => {
+    payload.bundle.externals = {e0: {pinned: false, imageId, objectId: 'victim-shape'}};
+    payload.bundle.records[object].slots.label = {kind: 'external-ref', externalKey: 'e0'};
+  };
+  const smuggled = {outcome: 'TypeError: raw source ref smuggled into portable material', read: [], elsewhere: 0, written: []};
+  const unbound = {outcome: 'GraphBundleImportError: missing external binding', read: [], elsewhere: 0, written: []};
+  assert.deepEqual(
+    {
+      shapeHere: await probe(({payload, object}) => { payload.bundle.records[object].shape = objectRef(IMG, 'victim-shape'); }),
+      shapeElsewhere: await probe(({payload, object}) => { payload.bundle.records[object].shape = objectRef(ELSEWHERE, 'victim-shape'); }),
+      slotHere: await probe(({payload, object}) => { payload.bundle.records[object].slots.label = objectRef(IMG, 'victim'); }),
+      externalHere: await probe(external(IMG)),
+      externalElsewhere: await probe(external(ELSEWHERE)),
+    },
+    {shapeHere: smuggled, shapeElsewhere: smuggled, slotHere: smuggled, externalHere: unbound, externalElsewhere: unbound},
+  );
+});
+
+test('an import that changes a role, removes a member and names a namespace reads only the Project storage without a demand', async () => {
+  // The member record of the changed role is rewritten at its current version, and the Project
+  // object loses one member and gains a namespace. The namespace is a new edge to `victim`:
+  // `victim` is not read, and `object/edge-write` on it is demanded.
+  const run = (extra) => withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER)), ...extra));
+    const manifest = JSON.parse(exported.files[exported.manifestPath]);
+    manifest.members = manifest.members.filter((member) => member.key === CONFIG_MEMBER).map((member) => ({...member, role: 'data'}));
+    manifest.namespaceObjectId = 'victim';
+    const {outcome, result} = await attempt(seen, {...exported.files, [exported.manifestPath]: JSON.stringify(manifest)});
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      updated: result?.updatedMemberKeys ?? null,
+      removed: result?.removedMemberKeys ?? null,
+      role: result?.descriptor.members.map((member) => member.role) ?? null,
+      namespace: (await runtime.images.getObject(IMG, projectObjectId(PROJECT))).slots['project-namespace'].objectId,
+      written: seen.recordsWritten(),
+      writtenWithoutDemand: seen.writtenWithoutDemand(),
+      readWithoutDemand: outcome === 'returned' ? seen.readWithoutDemand() : null,
+      victimRead: seen.recordsRead().includes('victim'),
+    };
+  });
+  assert.deepEqual(
+    {without: await run([]), withEdgeWrite: await run([edge('victim')])},
+    {
+      without: {
+        outcome: 'AuthorityError',
+        refusedAt: edge('victim'),
+        updated: null,
+        removed: null,
+        role: null,
+        namespace: 'lagrange-project/none/v1',
+        written: [],
+        writtenWithoutDemand: [],
+        readWithoutDemand: null,
+        victimRead: false,
+      },
+      withEdgeWrite: {
+        outcome: 'returned',
+        refusedAt: null,
+        updated: [CONFIG_MEMBER],
+        removed: ['code/root'],
+        role: ['data'],
+        namespace: 'victim',
+        written: sorted([memberRecord(CONFIG_MEMBER), projectObjectId(PROJECT)]),
+        writtenWithoutDemand: [],
+        readWithoutDemand: SEEDED_STORAGE,
+        victimRead: false,
+      },
+    },
+  );
+});
+
+// --- Witnesses added after the verification of the corrections ---
+
+test('controls: with the grants on the records the files name, the same files reach those records', async () => {
+  // The refusals above are refusals of authority only if the operation otherwise gets there. Each
+  // case is the files of a refused witness, run by a caller that also holds the grants it lacked.
+  const run = (files, extra) => withFixture(async (runtime, exported) => {
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER)), ...extra));
+    const {outcome, result} = await attempt(seen, files(exported));
+    return {outcome, result, seen, runtime, record: (id) => runtime.images.getRecord(IMG, id)};
+  });
+  const both = (...ids) => ids.flatMap((id) => [read(id), write(id)]);
+
+  for (const victimId of [projectObjectId(OTHER_PROJECT), 'victim']) {
+    // The object now names the Shape `config-shape`, and the member now names the object.
+    const overwritten = await run((exported) => relabelledAt(exported, victimId), [...both(victimId), edge(victimId), edge('config-shape')]);
+    assert.equal(overwritten.outcome, 'returned', victimId);
+    assert.ok(overwritten.seen.recordsWritten().includes(victimId), `${victimId} is written`);
+  }
+
+  const planted = await run((exported) => relabelledAt(exported, 'planted', 'planted-shape'), both('planted', 'planted-shape'));
+  assert.deepEqual(
+    {outcome: planted.outcome, written: planted.seen.recordsWritten()},
+    {outcome: 'returned', written: sorted(['planted', 'planted-shape', memberRecord(CONFIG_MEMBER)])},
+  );
+
+  const extraMember = both(memberRecord('code/extra'));
+  const created = await run((exported) => withArtifactMember(exported, 'planted-art', 'planted'), [...both('planted-art'), ...extraMember]);
+  assert.deepEqual({outcome: created.outcome, created: created.result?.createdArtifactIds}, {outcome: 'returned', created: ['planted-art']});
+
+  // The new member names the existing `secret`.
+  const rightGuess = await run((exported) => withArtifactMember(exported, 'secret', 'content-of-secret'), [read('secret'), edge('secret'), ...extraMember]);
+  assert.deepEqual({outcome: rightGuess.outcome, reused: rightGuess.result?.reusedArtifactIds.includes('secret')}, {outcome: 'returned', reused: true});
+
+  const noSuchId = await run((exported) => withArtifactMember(exported, 'no-such-artifact', 'anything'), [...both('no-such-artifact'), ...extraMember]);
+  assert.deepEqual({outcome: noSuchId.outcome, created: noSuchId.result?.createdArtifactIds}, {outcome: 'returned', created: ['no-such-artifact']});
+
+  // With `object/read` on the Shape the import gets as far as comparing its layout with the file's.
+  const shapeLayout = await run((exported) => relabelledAt(exported, 'config', 'victim-shape'), [read('victim-shape')]);
+  assert.match(shapeLayout.outcome, /^RecordConflictError: shape img\/victim-shape already exists and differs/);
+  assert.deepEqual(shapeLayout.seen.recordsWritten(), []);
+
+  // A new member key whose member record id is free.
+  const newKey = await run((exported) => withArtifactMember(exported, 'mine', 'mine-src', [], {key: 'k'}), [...both('mine'), ...both(memberRecord('k'))]);
+  assert.deepEqual({outcome: newKey.outcome, added: newKey.result?.addedMemberKeys}, {outcome: 'returned', added: ['k']});
+});
+
+test("a file cannot select a record of the Project's own representation as a destination", async () => {
+  // A caller's files select member targets and their closures. Mapping a bundle record onto the
+  // Project object would let the file write its indexed part, which later imports read as the
+  // Project's member records with no demand. The caller here holds every grant, so each refusal
+  // is the rule and not a missing grant.
+  const everything = (...ids) => ids.flatMap((id) => [read(id), write(id)]);
+  const run = (files, grants, extra = {}) => withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER)), ...grants));
+    const {outcome} = await attempt(seen, files(exported), extra);
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {outcome, written: seen.recordsWritten(), writtenWithoutDemand: seen.writtenWithoutDemand()};
+  });
+  const refused = (id) => ({
+    outcome: `ProjectFileProjectionError: Project file projection import refused: a file selects ${IMG}/${id} as a destination, and that is a record of the Project's own representation`,
+    written: [],
+    writtenWithoutDemand: [],
+  });
+  const mappedTo = (id) => (exported) => relabelledAt(exported, id);
+  const NONE = 'lagrange-project/none/v1';
+  assert.deepEqual(
+    {
+      // Control: the same edit mapped onto an id that is not the Project's is admitted.
+      control: await run(mappedTo('planted'), [...everything('planted'), edge('config-shape')]),
+      projectObject: await run(mappedTo(projectObjectId(PROJECT)), []),
+      linkedMember: await run(mappedTo(memberRecord('code/root')), everything(memberRecord('code/root'))),
+      representation: await run(mappedTo(NONE), everything(NONE)),
+      // An artifact id that is the member record id its own key derives.
+      derivedMember: await run(
+        (exported) => withArtifactMember(exported, memberRecord('k'), 'planted', [], {key: 'k'}),
+        everything(memberRecord('k')),
+      ),
+      // An id a supplied `crypto` yields.
+      supplied: await run(unmapped, [], {crypto: {...createNodeCryptoProvider(), uuid: () => projectObjectId(PROJECT)}}),
+    },
+    {
+      control: {outcome: 'returned', written: sorted(['planted', memberRecord(CONFIG_MEMBER)]), writtenWithoutDemand: []},
+      projectObject: refused(projectObjectId(PROJECT)),
+      linkedMember: refused(memberRecord('code/root')),
+      representation: refused(NONE),
+      derivedMember: refused(memberRecord('k')),
+      supplied: refused(projectObjectId(PROJECT)),
+    },
+  );
+});
+
+test('a member whose closure reaches the representation records still imports: an identical record there is not written', async () => {
+  // A subproject member targets another Project's object, whose closure holds the representation
+  // Shapes and the "none" marker. The bundle maps those records to their own ids. The file does
+  // not change them, so the import writes nothing there and needs no `object/write` on them.
+  await withFixture(async (runtime) => {
+    const {images} = runtime;
+    const SUB = 'sub';
+    await createProject({images, imageId: IMG, projectId: SUB, name: 'sub'});
+    await addProjectMember({images, imageId: IMG, projectId: SUB, key: 'data/victim', role: 'source', target: objectRef(IMG, 'victim')});
+    await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'sub/sub', role: 'subproject', target: objectRef(IMG, projectObjectId(SUB))});
+    const exported = await exportProjectFileProjection({images, imageId: IMG, projectId: PROJECT});
+    const subRecords = [projectObjectId(SUB), projectMemberObjectId(SUB, 'data/victim'), 'victim'];
+    const marker = await images.getRecord(IMG, 'lagrange-project/none/v1');
+
+    const files = forge(exported, ({payload, localIdOf}) => {
+      payload.bundle.records[localIdOf('victim')].slots.secret = textValue('written-by-the-caller');
+    }, 'sub/sub');
+    const seen = observe(runtime, owner(
+      ...[...subRecords, 'victim-shape', ...REPRESENTATION].map(read),
+      ...subRecords.map(write),
+    ));
+    const {outcome, result} = await attempt(seen, files);
+    assert.equal(outcome, 'returned');
+    assert.deepEqual(
+      {updated: result.updatedMemberKeys, written: seen.recordsWritten(), writtenWithoutDemand: seen.writtenWithoutDemand()},
+      {updated: ['sub/sub'], written: sorted(subRecords), writtenWithoutDemand: []},
+    );
+    assert.equal((await images.getObject(IMG, 'victim')).slots.secret.value, 'written-by-the-caller');
+    assert.deepEqual(await images.getRecord(IMG, 'lagrange-project/none/v1'), marker);
+  });
+});
+
+test('a default-allocated id that is already in use refuses the import before any write, and says nothing of the occupant', async () => {
+  // The installed default provider is stubbed, as the host's own composition, to return two known
+  // UUIDs. The exemption of a default-allocated id from the demands rests on what happens here.
+  const IDS = ['00000000-0000-4000-8000-00000000000a', '00000000-0000-4000-8000-00000000000b'];
+  const installed = getDefaultCryptoProvider();
+  const run = (occupied) => withFixture(async (runtime, exported) => {
+    if (occupied) await runtime.images.putObject(IMG, {id: IDS[1], shape: objectRef(IMG, 'victim-shape'), slots: {secret: textValue('occupant')}});
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER))));
+    let allocated = 0;
+    setDefaultCryptoProvider({...installed, uuid: () => IDS[allocated++ % IDS.length]});
+    let attempted;
+    try {
+      attempted = await attempt(seen, unmapped(exported));
+    } finally {
+      setDefaultCryptoProvider(installed);
+    }
+    const after = await runtime.images.listRecords(IMG);
+    return {outcome: attempted.outcome, written: seen.recordsWritten(), unchanged: JSON.stringify(after) === JSON.stringify(before)};
+  });
+  assert.deepEqual(
+    {free: await run(false), occupied: await run(true)},
+    {
+      // Control: the stubbed provider's ids are where the import creates its records.
+      free: {outcome: 'returned', written: sorted([...IDS, memberRecord(CONFIG_MEMBER)]), unchanged: false},
+      occupied: {
+        outcome: 'ProjectFileProjectionError: Project file projection import refused: an id allocated for a new record is already in use; nothing was written',
+        written: [],
+        unchanged: true,
+      },
+    },
+  );
+});
+
+// --- Edge authority and creation (owner decisions of 2026-12-12, ADR 0110) ---
+
+test('the edges of the Project representation are not demanded, and a file cannot point one of them at another record', async () => {
+  // The import adds the member `code/extra`. It writes the Project object, which gains a link to
+  // the new member record, and the new member record, which names the member Shape. Those are
+  // the working-state owner's edges. Every reference a file can set is tried below.
+  const extraMember = [read(memberRecord('code/extra')), write(memberRecord('code/extra'))];
+  const run = (artifactId, change, extra = []) => withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(read(artifactId), write(artifactId), ...extraMember, ...extra));
+    const files = withArtifactMember(exported, artifactId, `content-of-${artifactId}`);
+    const manifest = JSON.parse(files[exported.manifestPath]);
+    change(manifest);
+    const {outcome} = await attempt(seen, {...files, [exported.manifestPath]: JSON.stringify(manifest)});
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    const project = await runtime.images.getObject(IMG, projectObjectId(PROJECT));
+    const member = await runtime.images.getObject(IMG, memberRecord('code/extra'));
+    return {
+      outcome,
+      edgeDemands: edgeDemandsOf(seen),
+      projectShape: project.shape.objectId,
+      namespace: project.slots['project-namespace'].objectId,
+      links: project.indexed.map((reference) => reference.objectId),
+      memberShape: member?.shape.objectId ?? null,
+    };
+  });
+  const seededLinks = [memberRecord('code/root'), memberRecord(CONFIG_MEMBER)];
+  const imported = {
+    outcome: 'returned',
+    edgeDemands: [],
+    projectShape: PROJECT_SHAPE_ID,
+    namespace: 'lagrange-project/none/v1',
+    links: [...seededLinks, memberRecord('code/extra')],
+    memberShape: PROJECT_MEMBER_SHAPE_ID,
+  };
+  const refused = (demand) => ({...imported, outcome: 'AuthorityError', edgeDemands: [demand], links: seededLinks, memberShape: null});
+
+  // The exemption: the new link, the member record's Shape and the "none" marker are not demanded.
+  // The member's target `mine` is a record this import creates.
+  assert.deepEqual(await run('mine', () => {}), imported);
+
+  // A Project created in an Image that already holds the representation records: its object
+  // names the Project Shape and the "none" marker, two existing records, with no edge demand.
+  const fresh = await withFixture(async (runtime, exported) => {
+    const manifest = JSON.parse(exported.files[exported.manifestPath]);
+    Object.assign(manifest, {projectId: 'fresh', name: 'fresh', members: []});
+    const id = projectObjectId('fresh');
+    const seen = observe(runtime, [read(id), write(id)]);
+    const {outcome} = await attempt(seen, {[exported.manifestPath]: JSON.stringify(manifest)});
+    const project = await runtime.images.getObject(IMG, id);
+    return {
+      outcome,
+      edgeDemands: edgeDemandsOf(seen),
+      projectShape: project?.shape.objectId ?? null,
+      namespace: project?.slots['project-namespace'].objectId ?? null,
+    };
+  });
+  assert.deepEqual(fresh, {outcome: 'returned', edgeDemands: [], projectShape: PROJECT_SHAPE_ID, namespace: 'lagrange-project/none/v1'});
+
+  // The Project object's namespace is the file's choice. Pointed at an arbitrary record, or at a
+  // representation record the Project object has no edge to, it is demanded.
+  for (const target of ['victim', PROJECT_MEMBER_SHAPE_ID]) {
+    const namespace = (manifest) => {
+      manifest.namespaceObjectId = target;
+    };
+    assert.deepEqual(await run('mine', namespace), refused(edge(target)), `namespace ${target}, no grant`);
+    assert.deepEqual(await run('mine', namespace, [edge(target)]), {...imported, edgeDemands: [edge(target)], namespace: target}, `namespace ${target}, granted`);
+  }
+  // Pointed at one of the Project's own member records it is not demanded: the Project object
+  // links that record in any case. The exemption reaches no further than this.
+  assert.deepEqual(
+    await run('mine', (manifest) => {
+      manifest.namespaceObjectId = memberRecord(CONFIG_MEMBER);
+    }),
+    {...imported, namespace: memberRecord(CONFIG_MEMBER)},
+  );
+
+  // A member record's target is the file's choice, and an existing record there is demanded.
+  assert.deepEqual(await run('secret', () => {}), refused(edge('secret')));
+  assert.deepEqual(await run('secret', () => {}, [edge('secret')]), {...imported, edgeDemands: [edge('secret')]});
+
+  // The links of the Project object are the member record ids its manifest keys derive, and the
+  // Shapes are the owner's: a manifest that names others changes nothing.
+  assert.deepEqual(
+    await run('mine', (manifest) => {
+      manifest.shape = objectRef(IMG, 'victim-shape');
+      manifest.indexed = [objectRef(IMG, 'victim')];
+      manifest.members.at(-1).shape = objectRef(IMG, 'victim-shape');
+      manifest.members.at(-1).memberObjectId = 'victim';
+    }),
+    imported,
+  );
+
+  // The exemption belongs to the Project's own member records. A subproject member's bundle
+  // holds the other Project's member record; mapped to an id of the caller's choosing it is a
+  // new object that names the member Shape, and that edge is demanded like any other.
+  const forged = (extra) => withFixture(async (runtime) => {
+    const {images} = runtime;
+    const SUB = 'sub';
+    await createProject({images, imageId: IMG, projectId: SUB, name: 'sub'});
+    await addProjectMember({images, imageId: IMG, projectId: SUB, key: 'data/victim', role: 'source', target: objectRef(IMG, 'victim')});
+    await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'sub/sub', role: 'subproject', target: objectRef(IMG, projectObjectId(SUB))});
+    const exported = await exportProjectFileProjection({images, imageId: IMG, projectId: PROJECT});
+    const subRecords = [projectObjectId(SUB), projectMemberObjectId(SUB, 'data/victim'), 'victim'];
+    const before = await images.listRecords(IMG);
+    const files = forge(exported, ({payload, localIdOf}) => {
+      payload.bundle.records[localIdOf('victim')].slots.secret = textValue('written-by-the-caller');
+      payload.localIdToObjectId[localIdOf(projectMemberObjectId(SUB, 'data/victim'))] = 'forged-member';
+    }, 'sub/sub');
+    const seen = observe(runtime, owner(
+      ...[...subRecords, 'victim-shape', 'forged-member', ...REPRESENTATION].map(read),
+      ...[...subRecords, 'forged-member'].map(write),
+      ...extra,
+    ));
+    const {outcome} = await attempt(seen, files);
+    if (outcome !== 'returned') assert.deepEqual(await images.listRecords(IMG), before);
+    return {outcome, edgeDemands: edgeDemandsOf(seen), shape: (await images.getObject(IMG, 'forged-member'))?.shape.objectId ?? null};
+  });
+  assert.deepEqual(
+    {without: await forged([edge('victim')]), granted: await forged([edge('victim'), edge(PROJECT_MEMBER_SHAPE_ID)])},
+    {
+      without: {outcome: 'AuthorityError', edgeDemands: [edge(PROJECT_MEMBER_SHAPE_ID)], shape: null},
+      granted: {outcome: 'returned', edgeDemands: [edge(PROJECT_MEMBER_SHAPE_ID), edge('victim')], shape: PROJECT_MEMBER_SHAPE_ID},
+    },
+  );
+});
+
+test('a reference a file moves to another existing record is a changed edge; a rewrite that keeps its references demands none', async () => {
+  // `pair` holds `left -> zz-leaf` and `right -> aa-leaf`.
+  const run = (change, extra = []) => withFixture(async (runtime) => {
+    await addPairMember(runtime.images);
+    const exported = await exportProjectFileProjection({images: runtime.images, imageId: IMG, projectId: PROJECT});
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(
+      ...['pair', 'pair-shape', 'zz-leaf', 'aa-leaf'].flatMap((id) => [read(id), write(id)]),
+      write(memberRecord('data/pair')),
+      ...extra,
+    ));
+    const {outcome} = await attempt(seen, forge(exported, change, 'data/pair'));
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    const pair = await runtime.images.getObject(IMG, 'pair');
+    return {
+      outcome,
+      edgeDemands: edgeDemandsOf(seen),
+      written: seen.recordsWritten(),
+      left: pair.slots.left.objectId,
+      right: pair.slots.right.objectId,
+    };
+  });
+  const relabel = ({payload, localIdOf}) => {
+    payload.bundle.records[localIdOf('zz-leaf')].slots.label = textValue('written-by-the-caller');
+  };
+  const swap = ({payload, localIdOf}) => {
+    const {slots} = payload.bundle.records[localIdOf('pair')];
+    [slots.left, slots.right] = [slots.right, slots.left];
+  };
+  const all = ['aa-leaf', 'pair', 'zz-leaf'];
+  assert.deepEqual(
+    {
+      kept: await run(relabel),
+      swapped: await run(swap),
+      swappedWithOne: await run(swap, [edge('aa-leaf')]),
+      swappedGranted: await run(swap, [edge('aa-leaf'), edge('zz-leaf')]),
+    },
+    {
+      // The member's three records are rewritten with the references they had: `pair` keeps its
+      // Shape and both leaves where they were, each leaf its Shape. Nothing is demanded.
+      kept: {outcome: 'returned', edgeDemands: [], written: all, left: 'zz-leaf', right: 'aa-leaf'},
+      // Both references moved: each target is demanded, in canonical order, before any write.
+      swapped: {outcome: 'AuthorityError', edgeDemands: [edge('aa-leaf')], written: [], left: 'zz-leaf', right: 'aa-leaf'},
+      swappedWithOne: {outcome: 'AuthorityError', edgeDemands: [edge('aa-leaf'), edge('zz-leaf')], written: [], left: 'zz-leaf', right: 'aa-leaf'},
+      swappedGranted: {outcome: 'returned', edgeDemands: [edge('aa-leaf'), edge('zz-leaf')], written: all, left: 'aa-leaf', right: 'zz-leaf'},
+    },
+  );
+});
+
+// Every method of the runtime's services that evaluate, compile or dispatch code, tapped on the
+// service objects themselves.
+const EVALUATORS = Object.freeze(['executor', 'invocations', 'compilation', 'codeExecutors', 'codeCompilers', 'groupCompilers', 'dispatchers', 'foreignRuntimes', 'toolchains']);
+function tapEvaluators(runtime) {
+  const calls = [];
+  for (const name of EVALUATORS) {
+    const service = runtime[name];
+    const methods = new Map();
+    for (let holder = service; holder && holder !== Object.prototype; holder = Object.getPrototypeOf(holder)) {
+      for (const key of Object.getOwnPropertyNames(holder)) {
+        const {value} = Object.getOwnPropertyDescriptor(holder, key);
+        if (key !== 'constructor' && typeof value === 'function' && !methods.has(key)) methods.set(key, value);
+      }
+    }
+    for (const [key, method] of methods) {
+      Object.defineProperty(service, key, {
+        configurable: true,
+        writable: true,
+        value(...args) {
+          calls.push(`${name}.${key}`);
+          return method.apply(this, args);
+        },
+      });
+    }
+  }
+  return calls;
+}
+
+test('the import stores executable definitions and evaluates none: no Block is entered and nothing is compiled', async () => {
+  // A member whose closure holds a Block and its CodeArtifact, exported from one Image.
+  const source = await createRuntime({backend: {mode: 'mock'}});
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images} = source;
+    await images.createImage({id: IMG});
+    await images.putCodeArtifact(IMG, {
+      id: 'add-code',
+      representation: NEUTRAL_EXPRESSION_V0,
+      content: textValue(JSON.stringify({
+        parameters: 2,
+        body: {op: 'integer-add', left: {op: 'argument', index: 0}, right: {op: 'argument', index: 1}},
+      })),
+    });
+    await images.putBlock(IMG, {id: 'add', code: objectRef(IMG, 'add-code'), environment: null});
+    await images.putShape(IMG, {id: 'holder-shape', slots: [{id: 'run', name: 'run'}]});
+    await images.putObject(IMG, {id: 'holder', shape: objectRef(IMG, 'holder-shape'), slots: {run: objectRef(IMG, 'add')}});
+    await createProject({images, imageId: IMG, projectId: PROJECT, name: 'app'});
+    await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'data/holder', role: 'source', target: objectRef(IMG, 'holder')});
+    const exported = await exportProjectFileProjection({images, imageId: IMG, projectId: PROJECT});
+
+    // Imported into an empty Image of a second runtime, whose evaluating services are tapped.
+    await runtime.images.createImage({id: IMG});
+    const calls = tapEvaluators(runtime);
+    const member = memberRecord('data/holder');
+    const seen = observe(runtime, owner(...REPRESENTATION.map(write), read(member), write(member)));
+    const {outcome} = await attempt(seen, {...exported.files});
+    const stored = await runtime.images.listRecords(IMG);
+    const block = stored.find((record) => record.kind === 'block');
+    assert.deepEqual(
+      {outcome, kinds: sorted(stored.map((record) => record.kind)), evaluated: [...calls]},
+      {
+        outcome: 'returned',
+        kinds: ['block', 'code-artifact', 'object', 'object', 'object', 'object', 'shape', 'shape', 'shape', 'shape'],
+        evaluated: [],
+      },
+    );
+
+    // Control: the Block the import stored runs through the executor, and the tap sees it.
+    const activation = await runtime.invocations.invokeBlock(objectRef(IMG, block.id), [integerValue(20), integerValue(22)]);
+    assert.deepEqual(await runtime.executor.execute(activation), integerValue(42));
+    assert.ok(calls.includes('invocations.invokeBlock') && calls.includes('executor.execute'), `tapped: ${calls.join(' ')}`);
+    assert.ok(calls.some((call) => call.startsWith('codeExecutors.')), `tapped: ${calls.join(' ')}`);
+  } finally {
+    await runtime.close();
+    await source.close();
+  }
+});

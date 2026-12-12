@@ -1,14 +1,18 @@
-import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
+import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION} from '../authority/object-resource.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../callable/image-creation-binding.js';
+import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRecord} from '../execution/model.js';
 import {
   assertGraphBundleV1,
   contentIdentityForBundle,
   exportGraphBundleWithSourceMap,
   prepareGraphBundleImport,
 } from '../graph/bundle.js';
-import {ensureShape} from '../graph/ensure-records.js';
+import {ensureShape, objectProjection} from '../graph/ensure-records.js';
 import {referencesOfRecord} from '../graph/references.js';
+import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
+import {TupleMap} from '../support/tuple-map.js';
 import {
   canonicalizeValue,
   isObjectRef,
@@ -16,8 +20,9 @@ import {
   textValue,
 } from '../value/index.js';
 import {normalizeProjectDescriptor} from './model.js';
-import {observeRecordsInDemandRounds, requireObjectsInCanonicalOrder} from './object-demands.js';
+import {allocateRecordId, observeRecordsInDemandRounds, requireObjectsInCanonicalOrder} from './object-demands.js';
 import {
+  PROJECT_MEMBER_SHAPE_ID,
   PROJECT_SHAPE_ID,
   addProjectMember,
   createProject,
@@ -27,6 +32,16 @@ import {
 } from './working-state.js';
 
 const PROJECT_NONE_ID = 'lagrange-project/none/v1';
+const PROJECT_NONE_SHAPE_ID = 'lagrange-project/none-shape/v1';
+// The records of the Project representation itself, which the working-state module writes at ids
+// and with contents of its own. If that module renames one, the import demands the new id like any
+// other record, so a stale entry here refuses instead of admitting.
+const PROJECT_REPRESENTATION_IDS = Object.freeze(new Set([
+  PROJECT_SHAPE_ID,
+  PROJECT_MEMBER_SHAPE_ID,
+  PROJECT_NONE_ID,
+  PROJECT_NONE_SHAPE_ID,
+]));
 const PROJECT_FILE_PROJECTION_V1 = 'lagrange-project-file-projection/v1';
 const PROJECT_FILE_PROJECTION_MANIFEST_V1 = 'lagrange-project-file-manifest/v1';
 const PROJECT_FILE_PROJECTION_DIFF_V1 = 'lagrange-project-file-projection-diff/v1';
@@ -557,9 +572,18 @@ async function importCodeArtifactMemberClosure({
   artifactIdRemap,
   reusedArtifactIds,
   createdArtifactIds,
+  observe,
+  mint,
   crypto,
 }) {
   const provider = crypto ?? getDefaultCryptoProvider();
+  // One round: the record at every artifact id this member names is read below, and the Image
+  // service reads the record at every dependency id when it stores the artifact that names it.
+  await observe(
+    memberSpec.artifacts
+      .flatMap((spec) => [spec.id, ...spec.dependencies.map((dependency) => dependency.artifactId)])
+      .map((objectId) => ({imageId, objectId})),
+  );
   for (const spec of memberSpec.artifacts) {
     if (!Object.hasOwn(files, spec.filePath)) {
       fail(`missing projected source file ${spec.filePath} for member ${memberSpec.key}`);
@@ -633,7 +657,7 @@ async function importCodeArtifactMemberClosure({
           reusedArtifactIds.add(newId);
           continue;
         }
-        newId = `${spec.id}@${provider.uuid()}`;
+        newId = mint(imageId, (uuid) => `${spec.id}@${uuid}`);
       }
       // eslint-disable-next-line no-await-in-loop
       await images.putCodeArtifact(imageId, {
@@ -657,6 +681,9 @@ async function importGraphBundleMemberClosure({
   files,
   existingMemberTarget,
   strictBundleContentIdentity = false,
+  observe,
+  observeClosure,
+  mint,
   crypto,
 }) {
   if (!Object.hasOwn(files, memberSpec.entryPath)) {
@@ -679,6 +706,9 @@ async function importGraphBundleMemberClosure({
 
   // Check if the currently linked member target in `imageId` already has the exact same bundle contentIdentity!
   if (existingMemberTarget && existingMemberTarget.imageId === imageId) {
+    // The comparison below exports the existing target, so it reads that target's whole reference
+    // closure: the same records, in the same rounds, as the export of that member (ADR 0106).
+    await observeClosure([existingMemberTarget]);
     const existingRecord = await images.getRecord(imageId, existingMemberTarget.objectId);
     if (existingRecord) {
       const currentExport = await exportGraphBundleWithSourceMap({
@@ -727,6 +757,9 @@ async function importGraphBundleMemberClosure({
       }
       return val;
     }
+
+    // One round: the record at every id the file maps a bundle record to is read below.
+    await observe(Object.keys(bundle.records).map((localId) => ({imageId, objectId: localIdToObjectId[localId]})));
 
     // 1. Ensure all Shapes first
     for (const [localId, rec] of Object.entries(bundle.records)) {
@@ -788,12 +821,14 @@ async function importGraphBundleMemberClosure({
   }
 
   // General heterogeneous graph bundle import via prepareGraphBundleImport + createRecords
+  // Every record gets an id minted here, through the plan, which knows which provider made it.
+  const hashing = crypto ?? getDefaultCryptoProvider();
   const plan = await prepareGraphBundleImport({
     images,
     targetImageId: imageId,
     bundle,
     expectedContentIdentity: actualIdentity,
-    crypto,
+    crypto: {sha256: (bytes) => hashing.sha256(bytes), uuid: () => mint(imageId)},
   });
   await images.createRecords(imageId, plan.recordInputs);
   const rootKey = Object.hasOwn(plan.roots, 'root') ? 'root' : Object.keys(plan.roots)[0];
@@ -803,32 +838,290 @@ async function importGraphBundleMemberClosure({
   };
 }
 
-async function importProjectFileProjection({
-  images,
-  imageId,
-  files,
-  manifestPath = DEFAULT_PROJECT_MANIFEST_PATH,
-  crypto,
-} = {}) {
-  if (
-    !images
-    || typeof images.getRecord !== 'function'
-    || typeof images.getObject !== 'function'
-    || typeof images.putObject !== 'function'
-    || typeof images.putCodeArtifact !== 'function'
-  ) {
-    fail('importProjectFileProjection requires an ImageService with getRecord, getObject, putObject, and putCodeArtifact');
+// --- The import plan: what RESOLVE read and the writes APPLY will make (ADR 0110) ---
+
+// The record model owners, by kind. A planned record is normalized by its owner before
+// `referencesOfRecord` enumerates its edges, so the plan has no edge enumeration of its own.
+const RECORD_MODEL = Object.freeze({
+  shape: createShapeRecord,
+  object: createObjectRecord,
+  'code-artifact': createCodeArtifactRecord,
+  'lexical-environment': createLexicalEnvironmentRecord,
+  block: createBlockRecord,
+});
+// Record kinds that are executable material. The import stores them and evaluates none.
+const EXECUTABLE_KINDS = Object.freeze(new Set(['block', 'code-artifact']));
+const sameReference = (a, b) => Boolean(a && b)
+  && a.kind === b.kind && a.imageId === b.imageId && a.objectId === b.objectId && a.revision === b.revision;
+
+// A record the plan will write has no stored version yet. A later step that conditions on such a
+// record carries this token, and APPLY replaces it with the version the record was stored at.
+class PlannedVersion {}
+
+// RESOLVE runs the import against a plan, never against the Image. A read comes from storage,
+// each record once. A write is not made: it is appended to `writes`, and the record it would
+// leave is held in the plan, where every later read finds it in place of what storage holds.
+//
+// Two views share one plan. `records` serves the records the caller's files name and what those
+// reference: each is demanded (`demandRead`, in rounds through `observe` and `observeClosure`, or
+// alone) before it is read from storage. `projectStorage` serves the working-state owner. Through
+// it three kinds of record are read with no demand of their own: the Project object `project`,
+// which the caller of RESOLVE demands first; the records of the Project representation
+// (`PROJECT_REPRESENTATION_IDS`); and the records the stored Project object's indexed part names,
+// which the working-state owner reads as the Project's member records. Any other record read
+// through it is demanded like a record of `records`: a member record id that the Project does
+// not link is only a name the caller's key produced. A record the plan itself holds is the
+// plan's content and is served as it is.
+//
+// The caller's files select member targets and their closures. They never select a record of the
+// Project's own representation as a destination: the Project object, the representation records,
+// a member record the stored Project links, or the member record id a manifest key derives. Only
+// the working-state owner writes those, through `projectStorage`. A write through `records` at
+// such an id is refused in RESOLVE, with nothing written. One case is not a write and is dropped:
+// an object identical to the record already there, which a bundle carries when a member's closure
+// reaches the representation records (a subproject member does).
+//
+// `mint` allocates an id through `allocateRecordId` and remembers who selected it. An
+// owner-allocated id is left out of the demands under the four conditions stated there. Here (c)
+// holds because the two callers of `mint` store the record with an insert-only write
+// (`putCodeArtifact`, `createRecords`), and (d) because RESOLVE reads the id and refuses the
+// import, before any write and without describing the occupant, if a record is there
+// (`refuseOccupiedAllocations`). An id from a supplied `crypto` is caller-selected and is demanded
+// like an id in a file (the managed upgrade demands every batch id whatever the provider, bead
+// `lagrange-images-awai`).
+async function createImportPlan(images, {project, demandRead, crypto}) {
+  const stored = new TupleMap(2);
+  const planned = new TupleMap(2);
+  const ownerMinted = new TupleMap(2);
+  const callerMinted = [];
+  const writes = [];
+  let linked = null;
+
+  async function fromStorage(imageId, objectId) {
+    if (!stored.has([imageId, objectId])) {
+      stored.set([imageId, objectId], (await images.getRecord(imageId, objectId)) ?? null);
+    }
+    return stored.get([imageId, objectId]);
   }
-  requiredText(imageId, 'imageId');
-  const {manifest} = parseManifestFromFiles(files, manifestPath);
+  async function current(imageId, objectId) {
+    if (planned.has([imageId, objectId])) return planned.get([imageId, objectId]);
+    return await fromStorage(imageId, objectId);
+  }
+  // The one demand-round helper, reading through the plan.
+  const observer = await observeRecordsInDemandRounds({read: current, demandRead});
+  async function demandedRecord(imageId, objectId) {
+    if (!planned.has([imageId, objectId])) await observer.observe([{imageId, objectId}]);
+    return await current(imageId, objectId);
+  }
+  // A member record id of this Project: one the stored Project object links, or the id a
+  // manifest key derives.
+  async function isMemberRecordId(imageId, objectId) {
+    if (imageId !== project.imageId) return false;
+    if (linked === null) {
+      const record = await fromStorage(project.imageId, project.objectId);
+      const indexed = record?.kind === 'object' && Array.isArray(record.indexed) ? record.indexed : [];
+      linked = new Set(indexed.map((reference) => reference?.objectId));
+    }
+    return linked.has(objectId) || project.memberRecordIds.has(objectId);
+  }
+  async function isProjectStorage(imageId, objectId) {
+    if (imageId !== project.imageId) return false;
+    if (objectId === project.objectId || PROJECT_REPRESENTATION_IDS.has(objectId)) return true;
+    return (await isMemberRecordId(imageId, objectId)) && linked.has(objectId);
+  }
+  async function projectStorageRecord(imageId, objectId) {
+    return (await isProjectStorage(imageId, objectId))
+      ? await current(imageId, objectId)
+      : await demandedRecord(imageId, objectId);
+  }
+  async function isProjectOwned(imageId, objectId) {
+    return (await isProjectStorage(imageId, objectId)) || (await isMemberRecordId(imageId, objectId));
+  }
+  // The edges the working-state owner's representation consists of (ADR 0110, "Edges of the
+  // Project representation"): the Project object to its Shape, to the "none" marker and to its
+  // member records; a member record to the member Shape. No other edge is infrastructure,
+  // whatever record holds it.
+  async function isInfrastructureEdge(from, to) {
+    if (from.imageId !== project.imageId || to.imageId !== project.imageId) return false;
+    if (from.objectId === project.objectId) {
+      return to.objectId === PROJECT_SHAPE_ID || to.objectId === PROJECT_NONE_ID
+        || (await isMemberRecordId(to.imageId, to.objectId));
+    }
+    return to.objectId === PROJECT_MEMBER_SHAPE_ID && (await isMemberRecordId(from.imageId, from.objectId));
+  }
+  // Decide a write the caller's files select. Null admits it; a record means the write is dropped
+  // because that identical record is already there.
+  async function admitSelectedWrite(imageId, kind, input) {
+    if (!(await isProjectOwned(imageId, input.id))) return null;
+    const existing = await current(imageId, input.id);
+    if (kind === 'object' && existing?.kind === 'object' && objectProjection(existing) === objectProjection(input)) {
+      return existing;
+    }
+    return fail(
+      `Project file projection import refused: a file selects ${imageId}/${input.id} as a destination, `
+      + "and that is a record of the Project's own representation",
+    );
+  }
+  function mint(imageId, idOf) {
+    const {id, ownerAllocated} = allocateRecordId({crypto, idOf});
+    if (ownerAllocated) ownerMinted.set([imageId, id], {imageId, objectId: id});
+    else callerMinted.push({imageId, objectId: id});
+    return id;
+  }
+  // Every edge of every record the plan writes, in the order of the canonical enumeration
+  // (`referencesOfRecord`), classified against the record storage holds at the same id:
+  //   unchanged       the stored record holds the same reference at the same place in that
+  //                   enumeration. Nothing is demanded.
+  //   infrastructure  one of the edges the Project representation consists of
+  //                   (`isInfrastructureEdge`). Only the working-state owner writes the records
+  //                   that hold them, and the caller's input cannot point one of them at a
+  //                   record outside that list.
+  //   created         a new or changed edge to a record this plan creates (`creations`). Not
+  //                   demanded: see ADR 0110, "Edges to records the import creates".
+  //   demanded        a new or changed edge to any other record: `object/edge-write` on the
+  //                   target, whether or not the import reads it or it exists.
+  async function classifyEdges(creations) {
+    const created = new TupleMap(2);
+    for (const creation of creations) created.set([creation.imageId, creation.objectId], creation);
+    const edges = [];
+    for (const record of planned.values()) {
+      const {_version: _planned, ...fields} = record;
+      const after = referencesOfRecord(RECORD_MODEL[record.kind](fields));
+      // eslint-disable-next-line no-await-in-loop
+      const storedRecord = await fromStorage(record.imageId, record.id);
+      const before = storedRecord ? referencesOfRecord(storedRecord) : [];
+      const from = {imageId: record.imageId, objectId: record.id};
+      for (const [index, target] of after.entries()) {
+        let classification = 'demanded';
+        if (sameReference(before[index], target)) {
+          classification = 'unchanged';
+        // eslint-disable-next-line no-await-in-loop
+        } else if (await isInfrastructureEdge(from, target)) {
+          classification = 'infrastructure';
+        } else if (created.has([target.imageId, target.objectId])) {
+          classification = 'created';
+        }
+        edges.push({
+          from,
+          to: {imageId: target.imageId, objectId: target.objectId},
+          classification,
+        });
+      }
+    }
+    return edges;
+  }
+  // The records the plan creates: no record is stored at the id. `executable` marks material that
+  // can be run. Nothing demands creation authority yet; this is where such a demand attaches.
+  async function creations() {
+    const created = [];
+    for (const record of planned.values()) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await fromStorage(record.imageId, record.id)) continue;
+      created.push({imageId: record.imageId, objectId: record.id, kind: record.kind, executable: EXECUTABLE_KINDS.has(record.kind)});
+    }
+    return created;
+  }
+  async function refuseOccupiedAllocations() {
+    for (const {imageId, objectId} of ownerMinted.values()) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await fromStorage(imageId, objectId)) {
+        fail('Project file projection import refused: an id allocated for a new record is already in use; nothing was written');
+      }
+    }
+  }
+
+  function hold(imageId, kind, input) {
+    const {kind: _kind, ...fields} = input;
+    const record = {...fields, kind, imageId, id: requiredText(input.id, 'planned record id'), _version: new PlannedVersion()};
+    planned.set([imageId, record.id], record);
+    return record;
+  }
+  const planOne = (method, kind, admit) => async (imageId, input, options) => {
+    const kept = admit ? await admit(imageId, kind, input) : null;
+    if (kept) return kept;
+    const record = hold(imageId, kind, input);
+    writes.push({method, imageId, args: options === undefined ? [input] : [input, options], records: [record]});
+    return record;
+  };
+  const view = (getRecord, admit) => Object.freeze({
+    getRecord,
+    async getObject(imageId, objectId) {
+      const record = await getRecord(imageId, objectId);
+      return record?.kind === 'object' ? record : null;
+    },
+    putShape: planOne('putShape', 'shape', admit),
+    putObject: planOne('putObject', 'object', admit),
+    putCodeArtifact: planOne('putCodeArtifact', 'code-artifact', admit),
+    async createRecords(imageId, inputs) {
+      const admitted = [];
+      for (const input of inputs) {
+        // eslint-disable-next-line no-await-in-loop
+        if (!admit || !(await admit(imageId, input.kind, input))) admitted.push(input);
+      }
+      if (admitted.length === 0) return [];
+      const records = admitted.map((input) => hold(imageId, input.kind, input));
+      writes.push({method: 'createRecords', imageId, args: [admitted], records});
+      return records;
+    },
+  });
+
+  return Object.freeze({
+    records: view(demandedRecord, admitSelectedWrite),
+    projectStorage: view(projectStorageRecord, null),
+    observe: observer.observe,
+    observeClosure: observer.observeClosure,
+    mint,
+    isOwnerMinted: (imageId, objectId) => ownerMinted.has([imageId, objectId]),
+    refuseOccupiedAllocations,
+    classifyEdges,
+    creations,
+    callerMinted,
+    writes,
+  });
+}
+
+// APPLY: exactly the writes of the plan, in the order RESOLVE planned them, each one the call
+// RESOLVE recorded. The writes are separate storage operations, not one transaction. `writes` is
+// the one change list of the import: publishing it as one atomic publication (bead
+// `lagrange-images-7pe2`) replaces this function and nothing else.
+async function applyImportPlan(images, writes) {
+  const storedVersions = new Map();
+  for (const {method, imageId, args, records} of writes) {
+    const [input, options] = args;
+    const call = options?.expectedVersion instanceof PlannedVersion
+      ? [input, {...options, expectedVersion: storedVersions.get(options.expectedVersion)}]
+      : args;
+    // eslint-disable-next-line no-await-in-loop
+    const result = await images[method](imageId, ...call);
+    const storedRecords = Array.isArray(result) ? result : [result];
+    records.forEach((record, index) => storedVersions.set(record._version, storedRecords[index]?._version));
+  }
+}
+
+// RESOLVE (ADR 0110): decide what importing `manifest` does, and write nothing. It reads the
+// existing Project and its descriptor and resolves every member to reuse, create or update, with
+// the exact record ids involved; a minted CodeArtifact revision id or bundle record id is minted
+// here and is part of the plan. The result is the plan's writes and what the import will report.
+async function resolveProjectFileProjectionImport({images, imageId, files, manifest, crypto, demandRead}) {
+  const plan = await createImportPlan(images, {
+    project: {
+      imageId,
+      objectId: projectObjectId(manifest.projectId),
+      memberRecordIds: new Set(manifest.members.map((member) => projectMemberObjectId(manifest.projectId, member.key))),
+    },
+    demandRead,
+    crypto,
+  });
+  const {projectStorage} = plan;
 
   const namespaceRef = manifest.namespaceObjectId
     ? objectRef(imageId, manifest.namespaceObjectId)
     : null;
 
-  // Ensure Project exists
+  // Ensure Project exists. A Project the plan creates has no members yet.
+  const projectExists = Boolean(await projectStorage.getObject(imageId, projectObjectId(manifest.projectId)));
   const projectRef = await createProject({
-    images,
+    images: projectStorage,
     imageId,
     projectId: manifest.projectId,
     name: manifest.name,
@@ -836,12 +1129,10 @@ async function importProjectFileProjection({
   });
 
   // Read current Project state so we can reconcile name/namespace/removed members and detect unchanged members
-  const existingDescriptor = await readProjectDescriptor({
-    images,
-    imageId,
-    projectId: manifest.projectId,
-  });
-  const existingMemberByKey = new Map(existingDescriptor.members.map((m) => [m.key, m]));
+  const existingMembers = projectExists
+    ? (await readProjectDescriptor({images: projectStorage, imageId, projectId: manifest.projectId})).members
+    : [];
+  const existingMemberByKey = new Map(existingMembers.map((m) => [m.key, m]));
 
   const artifactIdRemap = new Map();
   const reusedArtifactIds = new Set();
@@ -857,23 +1148,28 @@ async function importProjectFileProjection({
     if (memberSpec.projectionKind === 'code-artifact-closure') {
       // eslint-disable-next-line no-await-in-loop
       targetRef = await importCodeArtifactMemberClosure({
-        images,
+        images: plan.records,
         imageId,
         memberSpec,
         files,
         artifactIdRemap,
         reusedArtifactIds,
         createdArtifactIds,
+        observe: plan.observe,
+        mint: plan.mint,
         crypto,
       });
     } else {
       // eslint-disable-next-line no-await-in-loop
       const bundleResult = await importGraphBundleMemberClosure({
-        images,
+        images: plan.records,
         imageId,
         memberSpec,
         files,
         existingMemberTarget: prevMember?.target ?? null,
+        observe: plan.observe,
+        observeClosure: plan.observeClosure,
+        mint: plan.mint,
         crypto,
       });
       targetRef = bundleResult.targetRef;
@@ -884,7 +1180,7 @@ async function importProjectFileProjection({
       addedMemberKeys.push(memberSpec.key);
       // eslint-disable-next-line no-await-in-loop
       await addProjectMember({
-        images,
+        images: projectStorage,
         imageId,
         projectId: manifest.projectId,
         key: memberSpec.key,
@@ -911,9 +1207,9 @@ async function importProjectFileProjection({
         // Update member object's role and target directly
         const memId = projectMemberObjectId(manifest.projectId, memberSpec.key);
         // eslint-disable-next-line no-await-in-loop
-        const memObj = await images.getObject(imageId, memId);
+        const memObj = await projectStorage.getObject(imageId, memId);
         // eslint-disable-next-line no-await-in-loop
-        await images.putObject(
+        await projectStorage.putObject(
           imageId,
           {
             id: memId,
@@ -931,7 +1227,7 @@ async function importProjectFileProjection({
       } else {
         // eslint-disable-next-line no-await-in-loop
         await addProjectMember({
-          images,
+          images: projectStorage,
           imageId,
           projectId: manifest.projectId,
           key: memberSpec.key,
@@ -944,11 +1240,11 @@ async function importProjectFileProjection({
 
   // Reconcile Project name, namespace, and removed members on the Project object if needed
   const desiredMemberKeys = new Set(manifest.members.map((m) => m.key));
-  const removedMemberKeys = existingDescriptor.members
+  const removedMemberKeys = existingMembers
     .map((m) => m.key)
     .filter((k) => !desiredMemberKeys.has(k));
 
-  const projectObj = await images.getObject(imageId, projectRef.objectId);
+  const projectObj = await projectStorage.getObject(imageId, projectRef.objectId);
   const currentName = projectObj.slots['project-name']?.value;
   const currentNamespaceRef = projectObj.slots['project-namespace'];
   const desiredNamespaceSlotRef = namespaceRef ?? objectRef(imageId, PROJECT_NONE_ID);
@@ -969,7 +1265,7 @@ async function importProjectFileProjection({
     const updatedIndexed = (projectObj.indexed ?? []).filter(
       (ref) => !(isObjectRef(ref) && removedMemberObjectIds.has(ref.objectId)),
     );
-    await images.putObject(
+    await projectStorage.putObject(
       imageId,
       {
         id: projectObj.id,
@@ -990,6 +1286,61 @@ async function importProjectFileProjection({
     );
   }
 
+  // The Image service reads the record at an id when it inserts there, and the edge
+  // classification below reads it to compare. An id made from a supplied `crypto` is the caller's
+  // choice, so it is demanded to read here, as one round.
+  await plan.observe(plan.callerMinted);
+  // An id the default provider allocated is not demanded. If a record is already there the
+  // import stops here, before any write.
+  await plan.refuseOccupiedAllocations();
+  // Every id the plan writes at has now been read under a demand, or is the Project's own
+  // storage, or is an owner-allocated id found free.
+  const creations = await plan.creations();
+  const edges = await plan.classifyEdges(creations);
+
+  return {
+    writes: plan.writes,
+    edges,
+    creations,
+    isOwnerMinted: plan.isOwnerMinted,
+    outcome: {
+      projectRef,
+      addedMemberKeys: addedMemberKeys.sort(compareText),
+      updatedMemberKeys: updatedMemberKeys.sort(compareText),
+      removedMemberKeys: removedMemberKeys.sort(compareText),
+      unchangedMemberKeys: unchangedMemberKeys.sort(compareText),
+      reusedArtifactIds: [...reusedArtifactIds].sort(compareText),
+      createdArtifactIds: [...createdArtifactIds].sort(compareText),
+    },
+  };
+}
+
+// The one import, for the unauthorised function and the authorized seam alike: RESOLVE, then
+// `demandWrite` on every record the plan creates or updates at an id the caller selected, then
+// APPLY. Nothing is written before `demandWrite` returns. A record at an id minted during RESOLVE
+// from the default provider is an allocation by the owner of the import: nobody can hold a grant
+// on such an id, its write is insert-only, and it is not demanded. An id minted from a supplied
+// `crypto` is caller-selected and is demanded. The reported descriptor is read back after the
+// writes.
+async function importManifestIntoImage({
+  images, imageId, files, manifest, crypto, demandRead, demandWrite, demandEdgeWrite, admitCreations,
+}) {
+  const {writes, edges, creations, isOwnerMinted, outcome} = await resolveProjectFileProjectionImport({
+    images, imageId, files, manifest, crypto, demandRead,
+  });
+  demandWrite(
+    writes
+      .flatMap((write) => write.records.map((record) => ({imageId: write.imageId, objectId: record.id})))
+      .filter((identity) => !isOwnerMinted(identity.imageId, identity.objectId)),
+  );
+  // A new or changed edge to a record this import does not create needs `object/edge-write` on
+  // its target, the operation and resource of the creation and mutation lanes (ADR 0062, 0065).
+  demandEdgeWrite(edges.filter((edge) => edge.classification === 'demanded').map((edge) => edge.to));
+  // Creation authority is not demanded yet (ADR 0110, what blocks leaving draft). `creations`
+  // names every record the plan creates, its kind and whether it is executable material.
+  admitCreations(creations);
+  await applyImportPlan(images, writes);
+
   const descriptor = await readProjectDescriptor({
     images,
     imageId,
@@ -999,15 +1350,47 @@ async function importProjectFileProjection({
   return deepFreeze({
     projectId: manifest.projectId,
     imageId,
-    projectRef,
+    projectRef: outcome.projectRef,
     descriptor,
     gitDependencies: manifest.gitDependencies,
-    addedMemberKeys: addedMemberKeys.sort(compareText),
-    updatedMemberKeys: updatedMemberKeys.sort(compareText),
-    removedMemberKeys: removedMemberKeys.sort(compareText),
-    unchangedMemberKeys: unchangedMemberKeys.sort(compareText),
-    reusedArtifactIds: [...reusedArtifactIds].sort(compareText),
-    createdArtifactIds: [...createdArtifactIds].sort(compareText),
+    addedMemberKeys: outcome.addedMemberKeys,
+    updatedMemberKeys: outcome.updatedMemberKeys,
+    removedMemberKeys: outcome.removedMemberKeys,
+    unchangedMemberKeys: outcome.unchangedMemberKeys,
+    reusedArtifactIds: outcome.reusedArtifactIds,
+    createdArtifactIds: outcome.createdArtifactIds,
+  });
+}
+
+async function importProjectFileProjection({
+  images,
+  imageId,
+  files,
+  manifestPath = DEFAULT_PROJECT_MANIFEST_PATH,
+  crypto,
+} = {}) {
+  if (
+    !images
+    || typeof images.getRecord !== 'function'
+    || typeof images.getObject !== 'function'
+    || typeof images.putObject !== 'function'
+    || typeof images.putCodeArtifact !== 'function'
+  ) {
+    fail('importProjectFileProjection requires an ImageService with getRecord, getObject, putObject, and putCodeArtifact');
+  }
+  requiredText(imageId, 'imageId');
+  const {manifest} = parseManifestFromFiles(files, manifestPath);
+  // The trusted-host path: the same RESOLVE and APPLY, with demands that ask nothing.
+  return await importManifestIntoImage({
+    images,
+    imageId,
+    files,
+    manifest,
+    crypto,
+    demandRead: () => {},
+    demandWrite: () => {},
+    demandEdgeWrite: () => {},
+    admitCreations: () => {},
   });
 }
 
@@ -1309,6 +1692,23 @@ async function observeExportRecords(images, targets, demandRead) {
   });
 }
 
+// The authorized import (ADR 0110). A grant on the Project object is authority over that object
+// only: an id in the caller's files names a record, it does not admit reading or writing it.
+//
+//   1. Caller input is validated first, the manifest included.
+//   2. `object/read` and `object/write` on the Project object, before any read.
+//   3. RESOLVE: every record it reads that the files name or reference is demanded with
+//      `object/read` before it is read, in rounds, each round in canonical order. So is every
+//      record the Image service will read to store a planned CodeArtifact (its dependencies).
+//      RESOLVE writes nothing.
+//   4. `object/write` on every record the plan creates or updates at an id the caller selected,
+//      in canonical order, before the first write. An id is demanded whether or not a record
+//      exists there. An id minted during RESOLVE from the default crypto provider is the owner's
+//      allocation and is not demanded. With a supplied `crypto`, every id minted from it is
+//      caller-selected: `object/read` and `object/write` on it are demanded like any other.
+//   5. APPLY: exactly the writes of that plan.
+//
+// One refusal at any step refuses the import with nothing written.
 async function authorizedImportProjectFileProjection({
   authority,
   authorityContext,
@@ -1319,28 +1719,46 @@ async function authorizedImportProjectFileProjection({
   manifestPath = DEFAULT_PROJECT_MANIFEST_PATH,
   crypto,
 } = {}) {
-  if (!images || typeof images.getRecord !== 'function' || typeof images.getObject !== 'function') {
-    fail('authorizedImportProjectFileProjection requires images with getRecord and getObject');
+  if (
+    !images
+    || typeof images.getRecord !== 'function'
+    || typeof images.getObject !== 'function'
+    || typeof images.putObject !== 'function'
+    || typeof images.putCodeArtifact !== 'function'
+  ) {
+    fail('authorizedImportProjectFileProjection requires an ImageService with getRecord, getObject, putObject, and putCodeArtifact');
   }
   requiredText(imageId, 'imageId');
   // 1. Validate pure caller inputs and manifest BEFORE any authority check or storage read.
   const {manifest} = parseManifestFromFiles(files, manifestPath);
 
-  // 2. Demand object/write on the Project object BEFORE any existence read or write (no-existence-oracle).
-  invokeRequire(
-    require,
-    authority,
-    authorityContext,
-    OBJECT_WRITE_OPERATION,
-    objectResource(imageId, projectObjectId(manifest.projectId)),
+  const demand = (operation) => (identities) => requireObjectsInCanonicalOrder(
+    (demanded) => invokeRequire(require, authority, authorityContext, demanded.operation, demanded.resource),
+    operation,
+    identities,
   );
+  const demandRead = demand(OBJECT_READ_OPERATION);
+  const demandWrite = demand(OBJECT_WRITE_OPERATION);
 
-  return await importProjectFileProjection({
+  // 2. The Project object, to read and to write, BEFORE any existence read (no-existence-oracle).
+  const project = {imageId, objectId: projectObjectId(manifest.projectId)};
+  demandRead([project]);
+  demandWrite([project]);
+
+  // 3-5. The one import. The Project object's write is already demanded.
+  return await importManifestIntoImage({
     images,
     imageId,
     files,
-    manifestPath,
+    manifest,
     crypto,
+    demandRead,
+    demandWrite: (identities) => demandWrite(identities.filter(
+      (identity) => identity.imageId !== project.imageId || identity.objectId !== project.objectId,
+    )),
+    demandEdgeWrite: demand(OBJECT_EDGE_WRITE_OPERATION),
+    // No creation authority exists to demand yet; see ADR 0110, what blocks leaving draft.
+    admitCreations: () => {},
   });
 }
 
