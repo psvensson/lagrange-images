@@ -364,7 +364,8 @@ test('warm binding changes when any suite scenario or support input changes', as
   const paths = ['fixtures/real-lagrange-backend-process.js', 'fixtures/real-lagrange-suite.js',
     'fixtures/real-lagrange-backend-scenarios.js', 'fixtures/real-lagrange-m6-scenario.js',
     'fixtures/real-lagrange-core-peer.js',
-    'fixtures/real-lagrange-m6-shared-server-process.js', 'src/runtime.js',
+    'fixtures/real-lagrange-m6-shared-server-process.js', 'fixtures/real-lagrange-application-scenario.js',
+    'test/support/native-life-release.js', 'test/support/native-guarded-install.js', 'src/runtime.js',
     'src/backend/lagrange-backend.js', 'src/backend/lagrange-schema.js',
     'src/image/graph-image-service.js', 'src/compilation/compilation-service.js',
     'test/support/life-m5-witness.js', 'test/fixtures/life-m5-release.json',
@@ -382,6 +383,16 @@ test('warm binding changes when any suite scenario or support input changes', as
   }
   const coldOptions = {...options, fixture: join(root, 'fixtures/real-lagrange-m6-shared-server-process.js')};
   const coldBefore = fingerprintSources(coldOptions);
+  // The cold entry loads none of the application witness modules; an older warm candidate
+  // without the witness binds the rest unchanged.
+  const application = ['fixtures/real-lagrange-application-scenario.js', 'test/support/native-life-release.js',
+    'test/support/native-guarded-install.js'];
+  assert.deepEqual(coldBefore.files.map(({path}) => path).filter((path) => application.some((name) => path === join(root, name))), []);
+  await rm(join(root, application[0]));
+  const olderWarm = fingerprintSources(options);
+  assert.equal(olderWarm.files.length, paths.length - application.length);
+  await writeFile(join(root, application[0]), 'before');
+  assert.deepEqual(fingerprintSources(options), before);
   await writeFile(join(root, 'fixtures/real-lagrange-m6-scenario.js'), 'changed cold body');
   assert.notDeepEqual(fingerprintSources(coldOptions), coldBefore, 'cold entry binds its delegated Life module too');
   const coldWithScenario = fingerprintSources(coldOptions);

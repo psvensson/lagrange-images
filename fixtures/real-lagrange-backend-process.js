@@ -2,17 +2,19 @@ import {channel} from 'node:diagnostics_channel';
 import {performance} from 'node:perf_hooks';
 import {createBackend} from '../src/backend/index.js';
 import {composeCoreFormation} from './real-lagrange-core-peer.js';
+import {authorNativeLifeRelease, createApplicationWitness} from './real-lagrange-application-scenario.js';
 import {assertKernelResult, assertTransactionResult, proveKernel, proveTransaction} from './real-lagrange-backend-scenarios.js';
 import {loadSharedLifeFixture, proveSharedLife} from './real-lagrange-m6-scenario.js';
 import {
+  REAL_LAGRANGE_APPLICATION_BUDGETS,
   REAL_LAGRANGE_BUDGETS,
   REAL_LAGRANGE_REPORT_PREFIX,
   runRealLagrangeSuite,
 } from './real-lagrange-suite.js';
 
 const [dataDir, proof = 'transaction'] = process.argv.slice(2);
-if (!dataDir) throw new TypeError('usage: real-lagrange-backend-process.js <data-dir> [warm|transaction|kernel|life]');
-if (!['warm', 'transaction', 'kernel', 'life'].includes(proof)) throw new TypeError('unknown real Lagrange proof');
+if (!dataDir) throw new TypeError('usage: real-lagrange-backend-process.js <data-dir> [warm|transaction|kernel|life|application]');
+if (!['warm', 'transaction', 'kernel', 'life', 'application'].includes(proof)) throw new TypeError('unknown real Lagrange proof');
 const mark = (stage, detail = {}) => {
   console.error(JSON.stringify({proof, stage, at: new Date().toISOString(), ...detail}));
   if (stage === 'phase') channel('lagrange-images.m6-stage/1').publish({
@@ -59,6 +61,10 @@ async function stopAll(failure, ...steps) {
 // Cold modes retain the original first-write/admission reproductions. The CI
 // warm mode shares only the running backend, never installed image contents.
 const lifeFixture = proof === 'life' ? await loadSharedLifeFixture() : null;
+// The application witness authors its native Life release on a mock runtime. That work touches no
+// backend, so it runs before any Core process starts and never competes with them for CPU.
+const application = proof === 'application' ? createApplicationWitness(await authorNativeLifeRelease()) : null;
+if (application) mark('release-authored', application.facts.release);
 let kernelSnapshot = null;
 const cases = {
   transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: proveTransaction},
@@ -75,8 +81,12 @@ const cases = {
 };
 const report = await runRealLagrangeSuite({
   start: startBackend,
-  stop: (backend) => stopAll(null, () => backend.stop(), () => formation.stop()),
-  scenarios: (proof === 'warm' ? ['transaction', 'kernel'] : [proof]).map((name) => cases[name]),
+  // An Images runtime the witness still holds closes its session first; the node stops after it.
+  stop: (backend) => stopAll(null, ...(application ? [() => application.close()] : []),
+    () => backend.stop(), () => formation.stop()),
+  scenarios: application ? application.scenarios(REAL_LAGRANGE_APPLICATION_BUDGETS)
+    : (proof === 'warm' ? ['transaction', 'kernel'] : [proof]).map((name) => cases[name]),
   observe: (record) => mark('phase', record),
 });
-console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({...report, topology: formation.topology}));
+console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({...report, topology: formation.topology,
+  ...(application ? {application: application.facts} : {})}));

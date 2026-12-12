@@ -93,6 +93,15 @@ resource exhaustion is inconclusive, never a functional pass. The parent require
 complete ordered report and successful cleanup. Cold `transaction` and `kernel`
 CLI modes use the same assertions for fresh-start/first-write reproduction; see the
 runbook. This fixture change supplies no cold-start performance or admission-fix claim.
+
+A separate, non-required job runs the application witness on the same formation and
+Core pin. Native Life is published through the guarded seam, executed, tested through
+its own native Project test, and read back by a reopened Images runtime. Each step is
+its own timed phase (see the runbook). Its recovery reopens an Images runtime over the
+same running application node; no Core process restarts. The same scope applies:
+three processes on one host, a source checkout. It is not the physical multi-host M6
+witness, which stays open.
+
 A separate file-backed compatibility-runtime test proves the
 adapter mapping across restart. Real Lagrange process restart and multi-node
 failure/recovery remain separate proofs.
