@@ -577,6 +577,98 @@ test('(a) the Block demanded is the Block that runs: only an activation the invo
   });
 });
 
+test('(a) provenance says who built the request, not that it agrees with storage: the executor refuses a forged one, and nothing runs', async () => {
+  await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
+    const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
+    const decoy = await installBlock('decoy', '[ :p | 1 ]');
+    const before = await hitsOf(victim);
+    const real = await runtime.invocations.prepareActivation({block: mutator, arguments: [victim]});
+    // The invocation service prepares through a resolver the caller supplies. This one answers the
+    // mutator's Block record for the decoy: the request names the decoy and carries the mutator's code.
+    const lying = {
+      getBlock: (imageId, objectId) => runtime.images.getBlock(imageId, objectId === decoy.objectId ? mutator.objectId : objectId),
+      getCodeArtifact: (...args) => runtime.images.getCodeArtifact(...args),
+      getLexicalEnvironment: (...args) => runtime.images.getLexicalEnvironment(...args),
+    };
+    const forged = await runtime.invocations.prepareActivation({block: decoy, arguments: [victim], images: lying});
+    assert.deepEqual([forged.block, forged.code], [decoy, real.code]);
+
+    // It is the service's own request, so it is admitted. The executor compares it with the stored
+    // Block record before running anything, and refuses.
+    const {result, error} = await settle(inspect({
+      block: decoy,
+      activation: forged,
+      grants: [readDemand(decoy), executeDemand(decoy)],
+    }));
+    assert.equal(result, null);
+    assertFailedAfterExecution(error, 'run-failed', ['mutator', 'does not match']);
+    assert.equal(executions(timeline), 1);
+    assert.deepEqual(await hitsOf(victim), before, 'the mutator\'s code must not have run');
+
+    // Positive controls: the executor's own refusal, and the honest request for the same Block.
+    await assert.rejects(() => runtime.executor.execute(forged), /activation code does not match Block code/);
+    const honest = await inspect({block: decoy, grants: [readDemand(decoy), executeDemand(decoy)]});
+    assert.deepEqual(honest.value, integerValue(1n));
+    assert.deepEqual(await hitsOf(victim), before);
+  });
+});
+
+test('(a) every caller-supplied input is taken once, before any demand', async () => {
+  await withWorld(async ({runtime, victim, installBlock}) => {
+    const restartBlock = await installBlock('restart-target', '[ :p | 7 ]');
+    const handled = await installBlock('handled', '[ :p | [ p fail ] on: Error do: [ :ex | ex return: 5 ] ]');
+    const binding = await installRestartChain(runtime, restartBlock);
+    const reads = {};
+    let demands = 0;
+    // Every property is an accessor that counts its reads and notes whether a demand was made yet.
+    const counting = (label, values) => Object.defineProperties({}, Object.fromEntries(
+      Object.entries(values).map(([key, value]) => [key, {
+        enumerable: true,
+        get() {
+          reads[`${label}.${key}`] = (reads[`${label}.${key}`] ?? 0) + 1;
+          assert.equal(demands, 0, `${label}.${key} was read after a demand`);
+          return value;
+        },
+      }]),
+    ));
+    const executor = counting('executor', {
+      execute: (activation, options) => runtime.executor.execute(activation, options),
+      images: runtime.images,
+    });
+    const options = counting('options', {
+      // No `images`: the seam takes the executor's.
+      images: null,
+      executor,
+      invocations: runtime.invocations,
+      activation: await runtime.invocations.prepareActivation({block: handled, arguments: [victim]}),
+      authority: runtime.authority.issue({principal: 'principal:execution', grants: []}),
+      restartBindingRef: binding,
+      signal: new AbortController().signal,
+      require: () => {
+        demands += 1;
+      },
+    });
+
+    const result = await authorizedInspectExecutionCondition(options);
+
+    // The run reached the report: the restart chain was read through the executor's images.
+    assert.deepEqual(result.conditionReport.restarts.map((entry) => entry.name), [SECRET_RESTART_NAME]);
+    assert.ok(demands > 2);
+    assert.deepEqual(reads, {
+      'options.images': 1,
+      'options.executor': 1,
+      'options.invocations': 1,
+      'options.activation': 1,
+      'options.authority': 1,
+      'options.restartBindingRef': 1,
+      'options.signal': 1,
+      'options.require': 1,
+      'executor.execute': 1,
+      'executor.images': 1,
+    });
+  });
+});
+
 test('(a) minimum: a caller holding only object/read on a Block does not write an object it holds nothing on', async () => {
   await withWorld(async ({victim, installBlock, hitsOf, inspect}) => {
     const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
@@ -705,6 +797,80 @@ for (const denied of CHAIN_RECORD_IDS) {
     });
   });
 }
+
+test('(c) the binding demanded is the binding read: an accessor-backed or proxied restartBindingRef is copied in one read', async () => {
+  await withWorld(async ({runtime, installBlock, timeline, inspect}) => {
+    const restartBlock = await installBlock('restart-target', '[ :p | 7 ]');
+    const handled = await installBlock('handled', '[ :p | [ p fail ] on: Error do: [ :ex | ex return: 5 ] ]');
+    const binding = await installRestartChain(runtime, restartBlock);
+    // A second binding the caller holds nothing on. Its slot names another record.
+    await runtime.images.putObject(IMAGE, {
+      id: 'secret/binding',
+      shape: objectRef(IMAGE, 'chain/value-shape'),
+      behavior: null,
+      slots: {value: objectRef(IMAGE, 'SECRET-CELL')},
+    });
+    const secret = objectRef(IMAGE, 'secret/binding');
+    const grants = [
+      readDemand(handled),
+      executeDemand(handled),
+      readDemand(binding),
+      ...CHAIN_RECORD_IDS.map((objectId) => readDemand(objectRef(IMAGE, objectId))),
+    ];
+    // Both answer as the granted binding on the first read of the object id and as the secret
+    // binding on every later read. The first is frozen data with an accessor, the second a Proxy.
+    const answer = (counter) => {
+      counter.reads += 1;
+      return counter.reads === 1 ? binding.objectId : secret.objectId;
+    };
+    const accessorBacked = (counter) => Object.freeze(Object.defineProperties({}, {
+      kind: {enumerable: true, value: 'ref'},
+      imageId: {enumerable: true, value: IMAGE},
+      objectId: {enumerable: true, get: () => answer(counter)},
+    }));
+    const proxied = (counter) => new Proxy({kind: 'ref', imageId: IMAGE, objectId: binding.objectId}, {
+      get: (target, key) => (key === 'objectId' ? answer(counter) : target[key]),
+    });
+
+    for (const shifting of [accessorBacked, proxied]) {
+      const counter = {reads: 0};
+      timeline.length = 0;
+      // eslint-disable-next-line no-await-in-loop
+      const result = await inspect({block: handled, grants, restartBindingRef: shifting(counter)});
+
+      assert.equal(counter.reads, 1, 'the caller\'s ref is read once');
+      assert.deepEqual(result.conditionReport.restarts.map((entry) => entry.name), [SECRET_RESTART_NAME]);
+      assert.ok(!wasRead(timeline, secret), 'the secret binding was read');
+      const named = JSON.stringify(describeTimeline(timeline));
+      assert.ok(!named.includes('secret/binding') && !named.includes('SECRET-CELL'), named);
+    }
+
+    // Positive controls. A plain ref to the secret binding is refused before the run.
+    timeline.length = 0;
+    await assert.rejects(
+      () => inspect({block: handled, grants, restartBindingRef: secret}),
+      (error) => error instanceof AuthorityError
+        && error.executed === undefined
+        && error.resource === objectResource(secret.imageId, secret.objectId),
+    );
+    assert.equal(executions(timeline), 0);
+    // And the shifting ref, used as it is, does reach the secret binding: the trusted helper checks
+    // it, then reads the record it names on the next read.
+    for (const shifting of [accessorBacked, proxied]) {
+      const read = [];
+      const images = {
+        getObject: (imageId, objectId) => {
+          read.push(objectId);
+          return runtime.images.getObject(imageId, objectId);
+        },
+        getBlock: (...args) => runtime.images.getBlock(...args),
+      };
+      // eslint-disable-next-line no-await-in-loop
+      await settle(listAvailableRestarts({images, restartBindingRef: shifting({reads: 0})}));
+      assert.ok(read.includes(secret.objectId), 'positive control: used raw, the ref names the secret binding');
+    }
+  });
+});
 
 test('(c) without object/read on the restart binding the call is refused before the run', async () => {
   await withWorld(async ({runtime, installBlock, timeline, inspect}) => {
@@ -1599,6 +1765,12 @@ test('(d) before execution: malformed input is a TypeError as it is, and nothing
       {restartBindingRef: pinnedRef(IMAGE, 'chain/binding', 1)},
       // An id that is not well-formed text is not a ref at all (ADR 0108).
       {restartBindingRef: {kind: 'ref', imageId: IMAGE, objectId: '\ud800'}},
+      // Not a signal: a text, a look-alike that cannot be listened to, one whose `aborted` is no
+      // boolean, one that throws when read.
+      {signal: 'abort'},
+      {signal: {aborted: false}},
+      {signal: {aborted: 'no', addEventListener() {}}},
+      {signal: Object.defineProperty({addEventListener() {}}, 'aborted', {get() { throw new Error('unreadable'); }})},
     ]) {
       // eslint-disable-next-line no-await-in-loop
       const {error} = await settle(authorizedInspectExecutionCondition({...base, ...override}));
@@ -1609,11 +1781,54 @@ test('(d) before execution: malformed input is a TypeError as it is, and nothing
     assert.deepEqual(demands, []);
     assert.deepEqual(await hitsOf(victim), before);
 
-    // Positive control: the same arguments, unchanged, run the Block.
-    const result = await authorizedInspectExecutionCondition(base);
+    // Positive control: the same arguments, with a genuine signal, run the Block.
+    const result = await authorizedInspectExecutionCondition({...base, signal: new AbortController().signal});
     assert.deepEqual(result.value, integerValue(99n));
     assert.equal(demands.length, 2);
     assert.deepEqual(await hitsOf(victim), integerValue(99n));
+    // The executor is given a signal of the seam's own, never the caller's object. A signal that
+    // answers differently on a second read is read once, and the run is not affected by it.
+    const shiftingSignal = () => {
+      const signal = {
+        reads: 0,
+        listening: null,
+        addEventListener(type, listener, options) {
+          signal.listening = options.signal;
+        },
+      };
+      return Object.defineProperty(signal, 'aborted', {
+        get() {
+          signal.reads += 1;
+          return signal.reads === 1 ? false : 'yes';
+        },
+      });
+    };
+    const shifting = shiftingSignal();
+    const followed = await authorizedInspectExecutionCondition({...base, signal: shifting});
+    assert.equal(followed.status, 'completed');
+    assert.equal(shifting.reads, 1);
+    // The seam's listener on the caller's signal is removed when the call ends, also when the call
+    // is refused before the run.
+    assert.equal(shifting.listening.aborted, true, 'the listener was left on the signal after the run');
+    const refusedSignal = shiftingSignal();
+    await assert.rejects(
+      () => authorizedInspectExecutionCondition({
+        ...base,
+        signal: refusedSignal,
+        require: () => {
+          throw new AuthorityError('denied');
+        },
+      }),
+      AuthorityError,
+    );
+    assert.equal(refusedSignal.listening.aborted, true, 'the listener was left on the signal after a refusal');
+    // Positive controls: given to the executor directly, that signal cancels the run, and a text
+    // is refused by the executor only after it was entered.
+    await assert.rejects(
+      () => runtime.executor.execute(base.activation, {signal: shiftingSignal()}),
+      (error) => error instanceof ActivationCancelledError,
+    );
+    await assert.rejects(() => runtime.executor.execute(base.activation, {signal: 'abort'}), TypeError);
   });
 });
 

@@ -414,9 +414,16 @@ class ExecutedInspectionFailedError extends Error {
 // The seam does not inspect the caller's object. It asks the invocation service, the only
 // producer of an activation request, whether it prepared this exact object, and from then on
 // uses what the service answers: its own immutable request. The demands are made from that
-// request and the executor is handed that request, so what was admitted is what runs. An object
-// the service did not prepare is malformed caller input, refused before any demand: a host-built
-// object, a copy, an object with accessors, a Proxy over a prepared activation.
+// request and the executor is handed that request, so the material admitted is the material the
+// executor reads. An object the service did not prepare is malformed caller input, refused
+// before any demand: a host-built object, a copy, an object with accessors, a Proxy over a
+// prepared activation.
+//
+// What this proves: the request was built by the invocation owner's code and cannot change. What
+// it does not prove: that the request agrees with what is stored now. A request prepared by
+// another InvocationService, in another runtime, or through a caller-supplied `images` resolver
+// is admitted too. Agreement with the stored Block record is the executor's own comparison,
+// made after the executor is entered: a mismatch runs nothing and leaves as outcome 2.
 function admittedActivation(activation) {
   const prepared = preparedActivationOf(activation);
   if (prepared === null) {
@@ -425,6 +432,59 @@ function admittedActivation(activation) {
     );
   }
   return prepared;
+}
+
+// ADR 0112 decision 7, the other caller-supplied values. Each is taken once, at admission, and
+// nothing after admission reads the caller's objects again.
+//
+// The restart binding ref is copied in one pass into a canonical frozen ref. Checking the caller's
+// object and then using it again let a frozen ref with an accessor name one record for every demand
+// and another for the read.
+function canonicalRestartBinding(restartBindingRef) {
+  if (restartBindingRef === null) return null;
+  let canonical = null;
+  try {
+    canonical = canonicalizeValue(restartBindingRef);
+  } catch {
+    canonical = null;
+  }
+  if (canonical === null || !isObjectRef(canonical)) {
+    throw new TypeError('restartBindingRef must be an unpinned ObjectRef or null');
+  }
+  return canonical;
+}
+
+// The caller's signal is a live host object. It cannot be copied, and handing it to the executor
+// would let the executor read the caller's object for as long as the activation runs. So the seam
+// reads it once, here, and gives the executor a signal of its own that follows it: the caller's
+// signal calls the seam when it aborts, and the seam never reads it again. `release` removes the
+// seam's listener without touching the caller's object. The abort reason is not carried over; it
+// is not reported either (decision 5).
+function followedSignal(signal) {
+  if (signal === null) return {signal: null, release: () => {}};
+  let aborted = null;
+  let listen = null;
+  try {
+    aborted = signal.aborted;
+    listen = signal.addEventListener;
+  } catch {
+    aborted = null;
+  }
+  if (typeof aborted !== 'boolean' || typeof listen !== 'function') {
+    throw new TypeError('signal must be an AbortSignal or null');
+  }
+  const own = new AbortController();
+  const listening = new AbortController();
+  if (aborted) {
+    own.abort();
+  } else {
+    try {
+      listen.call(signal, 'abort', () => own.abort(), {once: true, signal: listening.signal});
+    } catch {
+      throw new TypeError('signal must be an AbortSignal or null');
+    }
+  }
+  return {signal: own.signal, release: () => listening.abort()};
 }
 
 // --- ADR 0112 decision 5: what the authorized report returns -----------------------------------
@@ -574,6 +634,13 @@ function authorizedConditionReport(report, identify) {
 
 // Run one prepared activation and report on it (ADR 0112).
 //
+//   inputs   Every caller-supplied value is taken once, before any demand: the activation from
+//            the invocation service's own record, `restartBindingRef` as a canonical frozen copy,
+//            `signal` read once and followed by a signal of the seam's own, which is what the
+//            executor gets. `require`, the executor's `execute` and the images service are host
+//            services, called and never copied. `invocations` is not read. `require` must
+//            be synchronous: it refuses by throwing. What it returns is ignored, so a `require`
+//            that returns a rejected promise has allowed the demand (bead lagrange-images-kgip).
 //   admit    Only an activation the invocation service itself prepared, taken from the service's
 //            own record. Then object/read on the entry Block and on `restartBindingRef`, in
 //            canonical order, then block/execute on the entry Block. All of it before the
@@ -611,14 +678,16 @@ async function authorizedInspectExecutionCondition({
   if (typeof require !== 'function') {
     throw new TypeError('authorizedInspectExecutionCondition requires a require(demand) function');
   }
-  if (!executor || typeof executor.execute !== 'function') {
+  // The executor's entry point and the images service are host services: they are called, not
+  // copied. Each is taken from the caller's objects once, here.
+  const execute = executor ? executor.execute : null;
+  if (typeof execute !== 'function') {
     throw new TypeError('authorizedInspectExecutionCondition requires an ActivationExecutor');
   }
+  const reportImages = images ?? executor.images ?? null;
   const prepared = admittedActivation(activation);
   const entryBlock = prepared.block;
-  if (restartBindingRef !== null && !isObjectRef(restartBindingRef)) {
-    throw new TypeError('restartBindingRef must be an unpinned ObjectRef or null');
-  }
+  const binding = canonicalRestartBinding(restartBindingRef);
   // Required, with no default (ADR 0104 decision 4). Refused as the authority owner refuses a
   // missing context: an AuthorityError, before any demand, read or execution. Only the class is
   // checked here; the authority owner checks issue and revocation at each use.
@@ -627,6 +696,10 @@ async function authorizedInspectExecutionCondition({
       'authorizedInspectExecutionCondition requires an explicit execution authority: an AuthorityContext (it may hold no grants)',
     );
   }
+
+  // Last of the inputs, because it leaves a listener on the caller's signal: released on every
+  // way out, below.
+  const followed = followedSignal(signal);
 
   // Every identity the caller was asked `object/read` for, and allowed, in this call.
   const demanded = new TupleSet(2);
@@ -652,11 +725,16 @@ async function authorizedInspectExecutionCondition({
     }
     for (const {imageId, objectId} of identities) demanded.add([imageId, objectId]);
   };
-  demandRead([entryBlock, ...(restartBindingRef === null ? [] : [restartBindingRef])]);
-  require({
-    operation: BLOCK_EXECUTE_OPERATION,
-    resource: objectResource(entryBlock.imageId, entryBlock.objectId),
-  });
+  try {
+    demandRead([entryBlock, ...(binding === null ? [] : [binding])]);
+    require({
+      operation: BLOCK_EXECUTE_OPERATION,
+      resource: objectResource(entryBlock.imageId, entryBlock.objectId),
+    });
+  } catch (refusal) {
+    followed.release();
+    throw refusal;
+  }
 
   // Run: exactly one entry into the executor. From here on nothing leaves this function except
   // the result or an executed-inspection error (decision 8), whatever throws and wherever.
@@ -668,10 +746,10 @@ async function authorizedInspectExecutionCondition({
     let value = null;
     let failure = null;
     try {
-      value = await executor.execute(prepared, {
+      value = await execute.call(executor, prepared, {
         authority,
         conditionRuntime,
-        signal,
+        signal: followed.signal,
       });
     } catch (error) {
       if (error instanceof ActivationCancelledError) {
@@ -682,12 +760,14 @@ async function authorizedInspectExecutionCondition({
         throw error;
       }
       failure = error;
+    } finally {
+      followed.release();
     }
     // The run returned: a value, a condition or a cancellation was captured.
     phase = INSPECTION_PHASE_COMPLETED;
 
     // Report: the trusted report first, through the one shared implementation, then the allowlist.
-    const restartReads = {images: images ?? executor.images, restartBindingRef, demandRead};
+    const restartReads = {images: reportImages, restartBindingRef: binding, demandRead};
     let trustedStack;
     let trustedCondition = null;
     if (outcome === INSPECTION_OUTCOMES.cancelled) {

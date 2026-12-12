@@ -232,13 +232,42 @@ So the seam does not inspect the caller's object at all.
   input, refused with a `TypeError` before any demand: a host-built object, a copy that is equal
   in every property, an object with accessors, a `Proxy` over a prepared activation.
 - From then on the seam uses only what the service answered. The Block it demands is read from
-  that request, and the executor is handed that request. What was admitted is what runs, by
-  construction: no accessor, Proxy or later change to a host object sits between the two.
+  that request, and the executor is handed that request. No accessor, Proxy or later change to
+  a host object sits between what was admitted and what the executor reads.
+
+**What provenance proves, and what it does not.** It proves that the request was built by the
+invocation owner's code and cannot change. It does not prove that the request agrees with what
+is stored now. Provenance is recorded for the module, not for one service: a request prepared by
+another `InvocationService`, in another runtime, or through a caller-supplied `images` resolver
+that answers another Block's record, is admitted too. Agreement with the stored Block record is
+the executor's own comparison of the request's code and environment refs with that record. It is
+made after the executor is entered and before any code runs. A request that fails it runs
+nothing and leaves as outcome 2 of decision 8, which does not say that nothing ran.
 
 The dispatch frame of a method activation is recorded by the same service against the same
 object (ADR 0050 decision 5b), so a method activation keeps its frame.
 
-**Behaviour change for callers.** The seam accepts only an activation that an
+**Every other caller-supplied value is taken once, before any demand.** After that, nothing in
+the seam reads the caller's objects again.
+
+| input | how it is taken |
+| --- | --- |
+| the options object | each property read once, when the call is entered |
+| `activation` | asked of the invocation service once; the service's own request is used |
+| `restartBindingRef` | copied in one pass into a canonical frozen ref. The copy is what is demanded, at admission and again after the run, and what is read |
+| `signal` | `aborted` and `addEventListener` read once. The executor is given a signal of the seam's own that follows the caller's; the seam's listener is removed when the call ends. The abort reason is not carried over |
+| `authority` | its class is checked once; the object is handed to the executor, and the authority owner checks it at each use |
+| `require` | a host service: taken once and called for each demand. It must be synchronous and refuse by throwing; what it returns is ignored |
+| `executor` | a host service: its `execute` and, when no `images` is given, its `images` are read once; `execute` is called once |
+| `images` | a host service: called for each read of a demanded record |
+| `invocations` | not read. Returned as the identical object |
+
+The binding ref needed this as much as the activation did. A frozen ref whose object id answered
+through an accessor named the granted binding for every demand and another binding for the
+read: the seam read a record no demand had named, and its content reached the caller.
+
+**Behaviour change for callers.** The `signal`, when given, must be an AbortSignal: an object
+with a boolean `aborted` that can be listened to. The seam accepts only an activation that an
 `InvocationService` of the same loaded module prepared. A hand-built object that the earlier
 forms of this decision admitted, because it had the right frozen shape, is refused. Every
 existing caller and test already passed a prepared activation. The seam does not prepare the
@@ -273,9 +302,10 @@ Every place the seam can fail:
 
 | where | what fails | outcome |
 | --- | --- | --- |
-| input validation | `require` is not a function; no executor; the activation is not one the invocation service prepared (decision 7); `restartBindingRef` is not an unpinned ref, which includes an id that is not well-formed text (ADR 0108) | 1, `TypeError` |
+| input validation | `require` is not a function; no executor; the activation is not one the invocation service prepared (decision 7); `restartBindingRef` is not an unpinned ref, which includes an id that is not well-formed text (ADR 0108); `signal` is not an AbortSignal | 1, `TypeError` |
 | input validation | the execution authority is not an `AuthorityContext` | 1, `AuthorityError` with null `operation` and `resource` |
-| admission | `require` refuses `object/read` on the entry Block or the binding, or `block/execute`; or throws anything else | 1, as thrown |
+| admission | `require` refuses, by throwing, `object/read` on the entry Block or the binding, or `block/execute`; or throws anything else | 1, as thrown |
+| the executor, before any code runs | the request does not agree with the stored Block record (decision 7) | 2 |
 | the executor | any error that is not a condition or a cancellation: an `AuthorityError` raised in the run, a message that is not understood, a host or backend failure, a synchronous throw, a thrown value that is not an error | 2 |
 | classifying the run's error | reading the error's own fields throws | 2 |
 | the binding, demanded again after the run | `require` refuses | 3, `authority-refused` |
@@ -283,6 +313,10 @@ Every place the seam can fail:
 | any demand after the run | `require` throws something that is not an `AuthorityError` | 3, `report-failed` |
 | a restart record's read | the read fails, for example the chain names an Image that does not exist | 3, `report-failed` |
 | building the report | the captured frames or snapshot cannot be read; the answered value is not a Value (decision 10) | 3, `report-failed` |
+
+`require` must be synchronous. It refuses by throwing, in every row above. The seam, like every
+authorized seam, ignores what `require` returns, so a `require` that returns a rejected promise
+has allowed the demand. See "Not established".
 
 A condition and a cancellation are not failures of the call. They are reported, with the closed
 vocabulary of decision 5.
@@ -351,6 +385,10 @@ helper returns what was withheld.
 - An execute grant on one Block does not admit another.
 - An execution authority that is absent or not an `AuthorityContext` refuses the run before any
   demand. The run carries the supplied context.
+- The restart binding ref is copied in one read: an accessor-backed ref and a Proxy that name
+  another binding on a later read are read once, and the other binding is neither demanded nor
+  read. Every input is read once, before any demand. A signal that is not an AbortSignal is
+  refused before execution, and the executor never receives the caller's signal.
 - Only an activation the invocation service prepared is admitted. A request with an
   accessor-backed `code` or `environment` ref, a Proxy over a prepared activation and an equal
   copy are refused before any demand, and nothing runs. Given to the executor directly, that
@@ -399,8 +437,16 @@ Not established:
 - The grant does not name the activation's receiver, arguments or dispatch record. They are
   the invocation service's immutable material (decision 7), built from what the caller asked it
   to prepare.
-- Provenance is per loaded module. An activation prepared by another copy of the runtime, a
-  bundled one for example, is refused.
+- **A `require` that returns a rejected promise is treated as allowing.** The shared
+  `requireObjectsInCanonicalOrder` and this seam ignore the return value. This holds for every
+  authorized seam and is its own Bead, `lagrange-images-kgip`. It is not changed here.
+- Provenance does not prove agreement with storage (decision 7). A request the invocation
+  owner's code built for another runtime or through a lying resolver is admitted, and refused
+  only by the executor's comparison, as outcome 2.
+- Provenance is recorded per loaded module. An activation prepared by another copy of the
+  module, a bundled runtime for example, is refused.
+- The seam calls the caller's `require` and `images`, and the executor uses `authority`, for as
+  long as the call runs. They are the host's services, not data, and are not copied.
 - The structure that is returned is itself information: how deep the stack was, which frames
   share an object, which lanes ran, how many scopes and frames the run had entered, and whether
   the answer is an object that also appears in a frame.
@@ -447,6 +493,20 @@ did not change in that step:
 | a pinned ref not treated as a ref | 1: (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned |
 | an answer outside the Value grammar returned | 1: (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned. On the lab the test process ended with `EXIT=1` while printing the failure; the failing assertion was read from a local run of that one file |
 | one token table shared by all calls | 4: (b) unhandled path; (b) whatever a run puts into the condition runtime, only allowlisted fields come back; (e) an immediate answer is returned as it is; a ref answer is itself only when it was demanded in this call; (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned |
+
+For the inputs taken once (decision 7), on the final seam:
+
+| mutation | witness that turned red |
+| --- | --- |
+| the report phase reads through the caller's binding ref | (c) the binding demanded is the binding read |
+| the admission demand made from the caller's binding ref | (c) the binding demanded is the binding read |
+| the binding ref checked on the caller's object and then copied | (c) the binding demanded is the binding read |
+| the signal not validated | (d) before execution |
+| the executor handed the caller's signal | (d) before execution |
+| the seam's listener not removed after the run | (d) before execution |
+| the seam's listener not removed after a refusal before the run | (d) before execution |
+| the executor's `execute` read again at the call | (a) every caller-supplied input is taken once, before any demand |
+| the executor's `images` read again for the report | (a) every caller-supplied input is taken once, before any demand |
 
 On the seam as it was before decisions 7, 8 and 10 took their final form. The six rows on
 validating the request are superseded: that code was replaced by the provenance check above. The
