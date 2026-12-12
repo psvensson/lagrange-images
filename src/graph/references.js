@@ -61,7 +61,8 @@ function resolvedReferencesOfRecord(record) {
     case 'object':
       return record.shape ? [record.shape] : [];
     case 'code-artifact':
-      return (record.dependencies ?? []).map(({artifact}) => artifact).filter(Boolean);
+      return (Array.isArray(record.dependencies) ? record.dependencies : [])
+        .map((dependency) => dependency?.artifact).filter(Boolean);
     case 'lexical-environment':
       return record.parent ? [record.parent] : [];
     case 'block':
