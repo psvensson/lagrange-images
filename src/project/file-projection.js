@@ -819,7 +819,7 @@ async function importGraphBundleMemberClosure({
   }
 
   // General heterogeneous graph bundle import via prepareGraphBundleImport + createRecords
-  // Every record gets an id minted here, through the plan, which knows it as minted.
+  // Every record gets an id minted here, through the plan, which knows which provider made it.
   const hashing = crypto ?? getDefaultCryptoProvider();
   const plan = await prepareGraphBundleImport({
     images,
@@ -906,12 +906,16 @@ class PlannedVersion {}
 // not link is only a name the caller's key produced. A record the plan itself holds is the
 // plan's content and is served as it is.
 //
-// `mint` makes an id from a UUID of the host's crypto provider and remembers it as minted by the
-// owner of the import, not selected by the caller: nothing in the caller's files decides it.
+// `mint` makes an id from a UUID and remembers who chose it. With no `crypto` supplied the UUID
+// comes from the installed default provider: the id is the owner's allocation, which nothing the
+// caller passes decides. A supplied `crypto` is the caller's, so an id made from its UUID is
+// caller-selected like an id in a file, and is demanded like one (the rule of the managed upgrade,
+// bead `lagrange-images-awai`).
 function createImportPlan(images, {project, demandRead, crypto}) {
   const stored = new TupleMap(2);
   const planned = new TupleMap(2);
-  const minted = new TupleSet(2);
+  const ownerMinted = new TupleSet(2);
+  const callerMinted = [];
   const writes = [];
   let linked = null;
 
@@ -946,8 +950,13 @@ function createImportPlan(images, {project, demandRead, crypto}) {
       : await demandedRecord(imageId, objectId);
   }
   function mint(imageId, idOf = (uuid) => uuid) {
-    const id = idOf((crypto ?? getDefaultCryptoProvider()).uuid());
-    minted.add([imageId, id]);
+    if (crypto === undefined || crypto === null) {
+      const id = idOf(getDefaultCryptoProvider().uuid());
+      ownerMinted.add([imageId, id]);
+      return id;
+    }
+    const id = idOf(crypto.uuid());
+    callerMinted.push({imageId, objectId: id});
     return id;
   }
 
@@ -984,7 +993,8 @@ function createImportPlan(images, {project, demandRead, crypto}) {
     observe: observer.observe,
     observeClosure: observer.observeClosure,
     mint,
-    isMinted: (imageId, objectId) => minted.has([imageId, objectId]),
+    isOwnerMinted: (imageId, objectId) => ownerMinted.has([imageId, objectId]),
+    callerMinted,
     writes,
   });
 }
@@ -1189,9 +1199,14 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
     );
   }
 
+  // The Image service reads the record at an id when it inserts there. An id made from a supplied
+  // `crypto` is the caller's choice, so it is demanded to read here, as one round. The plan holds
+  // the record, so RESOLVE itself reads nothing at that id.
+  await plan.observe(plan.callerMinted);
+
   return {
     writes: plan.writes,
-    isMinted: plan.isMinted,
+    isOwnerMinted: plan.isOwnerMinted,
     outcome: {
       projectRef,
       addedMemberKeys: addedMemberKeys.sort(compareText),
@@ -1207,16 +1222,18 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
 // The one import, for the unauthorised function and the authorized seam alike: RESOLVE, then
 // `demandWrite` on every record the plan creates or updates at an id the caller selected, then
 // APPLY. Nothing is written before `demandWrite` returns. A record at an id minted during RESOLVE
-// is an allocation by the owner of the import: nobody can hold a grant on such an id, its write is
-// insert-only, and it is not demanded. The reported descriptor is read back after the writes.
+// from the default provider is an allocation by the owner of the import: nobody can hold a grant
+// on such an id, its write is insert-only, and it is not demanded. An id minted from a supplied
+// `crypto` is caller-selected and is demanded. The reported descriptor is read back after the
+// writes.
 async function importManifestIntoImage({images, imageId, files, manifest, crypto, demandRead, demandWrite}) {
-  const {writes, isMinted, outcome} = await resolveProjectFileProjectionImport({
+  const {writes, isOwnerMinted, outcome} = await resolveProjectFileProjectionImport({
     images, imageId, files, manifest, crypto, demandRead,
   });
   demandWrite(
     writes
       .flatMap((write) => write.records.map((record) => ({imageId: write.imageId, objectId: record.id})))
-      .filter((identity) => !isMinted(identity.imageId, identity.objectId)),
+      .filter((identity) => !isOwnerMinted(identity.imageId, identity.objectId)),
   );
   await applyImportPlan(images, writes);
 
@@ -1584,7 +1601,9 @@ async function observeExportRecords(images, targets, demandRead) {
 //      RESOLVE writes nothing.
 //   4. `object/write` on every record the plan creates or updates at an id the caller selected,
 //      in canonical order, before the first write. An id is demanded whether or not a record
-//      exists there. An id minted during RESOLVE is the owner's allocation and is not demanded.
+//      exists there. An id minted during RESOLVE from the default crypto provider is the owner's
+//      allocation and is not demanded. With a supplied `crypto`, every id minted from it is
+//      caller-selected: `object/read` and `object/write` on it are demanded like any other.
 //   5. APPLY: exactly the writes of that plan.
 //
 // One refusal at any step refuses the import with nothing written.

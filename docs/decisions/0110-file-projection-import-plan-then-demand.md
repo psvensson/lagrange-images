@@ -61,7 +61,8 @@ reuse, create or update, with the exact record ids involved. An id the import de
 fixed in RESOLVE and is part of the plan: a CodeArtifact revision id `<id>@<hash>`, which the
 content of the caller's file decides, and the ids minted from a UUID, which no file decides (the
 `<id>@<uuid>` fallback and the ids of a bundle imported without an id mapping). The plan knows
-which ids it minted.
+which ids it minted, and from which provider: the installed default, or a `crypto` the caller
+supplied.
 
 **APPLY** makes exactly the writes of the plan, in the order RESOLVE planned them, each one the
 call RESOLVE recorded. A write that is conditional on a record the plan itself wrote earlier uses
@@ -93,6 +94,8 @@ nothing. It remains the trusted-host path.
    - A bundle without an id mapping reads nothing more.
    - A member key the existing Project does not link: the member record id that key names, alone,
      before the working-state owner reads it.
+   - With a supplied `crypto`: one round, at the end of RESOLVE, of every id minted from it. The
+     Image service reads the record at such an id when it inserts there.
 
    Within a round each distinct `(imageId, objectId)` is demanded once, in canonical order over the
    raw ids, through `requireObjectsInCanonicalOrder`, and the whole round is demanded before any
@@ -104,7 +107,9 @@ nothing. It remains the trusted-host path.
 4. **Every record the plan creates or updates at an id the caller's files select**: `object/write`,
    in canonical order, after RESOLVE and before the first write. One demand per id, whether or not
    a record exists there. The Project object's write was demanded in step 2 and is not repeated.
-   A record at an id minted in RESOLVE is not demanded (see the owner's decisions below).
+   A record at an id minted in RESOLVE from the default crypto provider is not demanded. An id
+   minted from a supplied `crypto` is caller-selected and is demanded (see the owner's decisions
+   below).
 5. **APPLY.**
 
 One refused demand at any step refuses the import. Nothing has been written at that point and
@@ -123,8 +128,9 @@ conditional write. Step 3 covers each of these that a caller's files can select:
   they are minted ids of the same batch. A raw reference in a bundle record, and an external
   reference, are refused by the graph-bundle owner before what they name is read, in this Image or
   another;
-- every id the plan writes at was read by RESOLVE under a demand, except the Project's own storage
-  and the minted ids (next sections).
+- every id the plan writes at was read by RESOLVE under a demand, or, for an id minted from a
+  supplied `crypto`, demanded at the end of RESOLVE. The exceptions are the Project's own storage
+  and the ids minted from the default provider (next sections).
 
 The import lists these references by hand. `resolvedReferencesOfRecord`
 (`src/graph/references.js` on branch `agent/fix-36l5-20261211`, not on main) is the one listing of
@@ -162,9 +168,9 @@ Recorded on bead `lagrange-images-wnxa`, 2026-12-11:
   merge writes.
 - **Preserved: the class-scoped `object/create` contract, owner-minted allocation and the
   edge-write contract.** This import does not change the creation lanes that demand
-  `object/create` on a class. A record at an id the import minted is the owner's allocation: no
-  file selects the id, nobody can hold a grant on it, its write is insert-only, and it is not
-  demanded by id. Writing a reference needs no grant on the record it names: a `derivedFrom` origin
+  `object/create` on a class. A record at an id the import minted from the default crypto provider
+  is the owner's allocation: nothing the caller passes selects the id, nobody can hold a grant on
+  it, its write is insert-only, and it is not demanded by id. Writing a reference needs no grant on the record it names: a `derivedFrom` origin
   and a namespace are stored as edges and are not read.
 - **No second persistence mechanism.** APPLY replays the plan through the Image service. It will
   reuse the atomic publication owner of bead `lagrange-images-7pe2` when that exists; none is built
@@ -174,8 +180,17 @@ How this ADR reads "owner-minted allocation" for this seam, for the owner to con
 of a bundle without an id mapping, and the `<id>@<uuid>` fallback, work again under authority. The
 records are created under the demands on the Project object and on the member record that will
 point at them, with no `object/create` demand, because a bundle record carries no class this seam
-could name. The UUIDs come from the crypto provider the host passes with `images` and `require`,
-or the installed default.
+could name.
+
+**The exemption holds only for the default provider.** The authorized seam accepts a `crypto`.
+Whoever supplies it decides what `uuid()` returns, and so selects the destination id: a `uuid()`
+returning `victim` would create a record at `victim`, or at `<artifactId>@victim`, and the insert
+would read whatever sits there. So an id is exempt only when no `crypto` was supplied and the UUID
+came from `getDefaultCryptoProvider()`. With a supplied `crypto`, every id minted from it is
+caller-selected: `object/read` on it is demanded before APPLY, because the insert reads the
+occupant, and `object/write` with the other writes, in the same canonical lists. The rule is in
+one place, the plan's `mint`. It is the rule the managed upgrade follows for ids minted through a
+supplied crypto (bead `lagrange-images-awai`). The unauthorised import is unchanged.
 
 Still defaults of this ADR, not confirmed:
 
@@ -202,8 +217,8 @@ tap the storage backend, so they see the reads the Image service makes for itsel
   not it exists.
 - The records read with no demand of their own during a whole import, RESOLVE, APPLY and the
   descriptor read after it, are exactly these: the four representation records, the records the
-  stored Project object's indexed part names, and the ids minted in RESOLVE, which the Image
-  service reads to find them free. This is asserted for six imports: one that adds a CodeArtifact
+  stored Project object's indexed part names, and the ids minted in RESOLVE from the default
+  crypto provider, which the Image service reads to find them free. This is asserted for six imports: one that adds a CodeArtifact
   member to an existing Project, one into an empty Image, one of a bundle without an id mapping,
   one that updates an object in place, one that creates three objects in one batch, and one that
   changes a member's role, removes another member and names a namespace.
@@ -212,7 +227,10 @@ tap the storage backend, so they see the reads the Image service makes for itsel
   leaves the records it would write earlier unwritten. Every record of a batch is demanded, and so
   is each of the four representation records an import into an empty Image creates.
 - No record is written without `object/write` on its id having been demanded, except at an id
-  minted in RESOLVE.
+  minted in RESOLVE from the default crypto provider. An id minted from a supplied `crypto` is
+  demanded to read and to write: an occupied id and a free id are refused the same way, unread.
+- Nothing in the caller's files decides a default-minted id: a mapping that names an id for one
+  record of a bundle leaves that id untouched.
 - The writes made are the plan's writes and no others.
 - A caller holding every demanded grant gets the result the unauthorised import gives.
 
@@ -242,7 +260,7 @@ Not established:
 - **The representation records tell a caller whether the Image holds a Project.** They are read
   with no demand. A caller holding the grants on its own Project is asked for `object/write` on
   them only when they are missing, and gets a conflict if one differs from the module's.
-- **No creation authority for minted ids.** A caller holding the grants on its Project and on the
+- **No creation authority for default-minted ids.** A caller holding the grants on its Project and on the
   member record can make the import create records, of any kind a bundle can hold, at ids the
   import mints. Nothing but that member reaches them. Whether that needs an authority of its own is
   not decided here.
@@ -343,7 +361,15 @@ After the second round, the backend bound was added to two existing witnesses an
 added (a role change, a removed member and a namespace), giving 27 tests. No guard was added with
 them, and they were not part of a mutation run.
 
+### Third round, the provider of a minted id (28 tests)
+
+| guard removed | red | witnesses that went red |
+| --- | --- | --- |
+| ids minted from a supplied `crypto` treated as caller-selected (minted ids exempt whatever the provider) | 1 | id minted from a supplied crypto |
+| `object/read` on the ids minted from a supplied `crypto` | 1 | id minted from a supplied crypto |
+
+The diff of `src` and `test` was byte-identical before and after this round too.
+
 Not falsified by a witness: the plan's handling of versions between its own writes is exercised
 only by the imports that create a Project and add members (`test/project-file-projection.test.js`,
-the import into an empty Image and the demand-rounds witness), not by a removal. The owner's
-provider as the source of minted UUIDs is not falsified either: no witness passes a `crypto`.
+the import into an empty Image and the demand-rounds witness), not by a removal.

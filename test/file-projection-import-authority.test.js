@@ -17,6 +17,7 @@ import {
   projectObjectId,
   textValue,
 } from '../src/runtime.js';
+import {createNodeCryptoProvider} from '../src/support/node-crypto-provider.js';
 
 // Witnesses for bead lagrange-images-wnxa. The authorized file-projection import demands
 // `object/write` on the Project object and nothing else, then reads and writes whatever records
@@ -671,13 +672,14 @@ test('records a bundle without an id mapping creates are stored at ids the impor
   // Without `localIdToObjectId` the import mints a new id for every record of the bundle. The
   // caller's files do not select those ids, so no demand names them (ADR 0110). What the caller
   // does select is demanded: the member record that will point at the new root.
-  const run = (extra) => withFixture(async (runtime, exported) => {
+  const run = (extra, mapping = undefined) => withFixture(async (runtime, exported) => {
     const before = await runtime.images.listRecords(IMG);
     const victims = await recordsOf(runtime, VICTIMS);
     const seen = observe(runtime, owner(...extra));
     const files = forge(exported, ({payload, object}) => {
       payload.bundle.records[object].slots.label = textValue('written-by-the-caller');
-      delete payload.localIdToObjectId;
+      if (mapping) payload.localIdToObjectId = mapping(object);
+      else delete payload.localIdToObjectId;
     });
     const {outcome, result} = await attempt(seen, files);
     const known = new Set(before.map((record) => record.id));
@@ -717,6 +719,69 @@ test('records a bundle without an id mapping creates are stored at ids the impor
       writtenWithoutDemand: mintedIds,
       // The Project's own storage, and the minted ids: the Image service reads each to find it free.
       readWithoutDemand: sorted([...SEEDED_STORAGE, ...mintedIds]),
+    },
+  );
+
+  // Nothing in the files decides a minted id. A mapping that names an id for one record only does
+  // not map the bundle, so every record is minted an id and the named one is not touched.
+  const steered = await run([write(memberRecord(CONFIG_MEMBER))], (object) => ({[object]: 'victim'}));
+  assert.equal(steered.outcome, 'returned');
+  assert.equal(steered.created.length, 2);
+  for (const {id} of steered.created) assert.match(id, /^[0-9a-f]{8}-[0-9a-f-]{27}$/);
+  assert.deepEqual(
+    {victimRead: steered.seen.recordsRead().includes('victim'), writtenWithoutDemand: steered.seen.writtenWithoutDemand()},
+    {victimRead: false, writtenWithoutDemand: sorted(steered.created.map((record) => record.id))},
+  );
+});
+
+test('an id minted from a crypto the caller supplies is caller-selected: demanded to read and to write like an id in a file', async () => {
+  // The exemption above holds for the installed default provider only. Whoever passes `crypto`
+  // decides what `uuid()` returns, and so decides where the import creates its records.
+  const run = (uuids, extra) => withFixture(async (runtime, exported) => {
+    const before = await runtime.images.listRecords(IMG);
+    const seen = observe(runtime, owner(write(memberRecord(CONFIG_MEMBER)), ...extra));
+    const files = forge(exported, ({payload, object}) => {
+      payload.bundle.records[object].slots.label = textValue('written-by-the-caller');
+      delete payload.localIdToObjectId;
+    });
+    let minted = 0;
+    const crypto = {...createNodeCryptoProvider(), uuid: () => uuids[minted++ % uuids.length]};
+    const {outcome} = await attempt(seen, files, {crypto});
+    if (outcome !== 'returned') assert.deepEqual(await runtime.images.listRecords(IMG), before);
+    return {
+      outcome,
+      refusedAt: outcome === 'returned' ? null : demandsOf(seen).at(-1),
+      read: seen.recordsRead().filter((id) => uuids.includes(id)),
+      written: seen.recordsWritten(),
+      writtenWithoutDemand: seen.writtenWithoutDemand(),
+      readWithoutDemand: outcome === 'returned' ? seen.readWithoutDemand() : null,
+    };
+  });
+  const refusedAt = (demand) => ({outcome: 'AuthorityError', refusedAt: demand, read: [], written: [], writtenWithoutDemand: [], readWithoutDemand: null});
+  const FREE = ['free-a', 'free-b'];
+  assert.deepEqual(
+    {
+      // An id another caller's record occupies, and ids nothing occupies: refused the same way,
+      // before the Image service reads the id to find it free.
+      occupied: await run(['victim'], []),
+      free: await run(FREE, []),
+      // Read on the ids does not admit creating records there.
+      readOnly: await run(FREE, FREE.map(read)),
+      // With read and write on both, the import creates its two records at them.
+      granted: await run(FREE, FREE.flatMap((id) => [read(id), write(id)])),
+    },
+    {
+      occupied: refusedAt(read('victim')),
+      free: refusedAt(read('free-a')),
+      readOnly: refusedAt(write('free-a')),
+      granted: {
+        outcome: 'returned',
+        refusedAt: null,
+        read: FREE,
+        written: sorted([...FREE, memberRecord(CONFIG_MEMBER)]),
+        writtenWithoutDemand: [],
+        readWithoutDemand: SEEDED_STORAGE,
+      },
     },
   );
 });
