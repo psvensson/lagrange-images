@@ -1,5 +1,5 @@
 import {objectResource} from '../authority/object-resource.js';
-import {base64urlDecode, base64urlEncode, utf8DecodeLossy, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlDecode, base64urlEncode, isWellFormedText, utf8DecodeLossy, utf8Encode} from '../support/portable-bytes.js';
 
 // Opaque optimistic-concurrency tokens for image objects, per ADR 0042 decision 5.
 //
@@ -31,6 +31,9 @@ function requiredText(value, label) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new ObjectVersionTokenError(`${label} must be a non-empty string`);
   }
+  // An id that cannot be named (ADR 0108) is this owner's input error, not a raw TypeError from
+  // the resource encoder.
+  if (!isWellFormedText(value)) throw new ObjectVersionTokenError(`${label} must be well-formed Unicode text`);
   return value;
 }
 

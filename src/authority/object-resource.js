@@ -1,4 +1,6 @@
-import {base64urlDecode, base64urlEncode, utf8DecodeLossy, utf8Encode} from '../support/portable-bytes.js';
+import {
+  base64urlDecode, base64urlEncode, requireWellFormedText, utf8DecodeStrict, utf8EncodeStrict,
+} from '../support/portable-bytes.js';
 
 // Canonical authority resource names for image objects, per ADR 0039 decision 5.
 //
@@ -32,14 +34,32 @@ function requiredText(value, label) {
   return value;
 }
 
-function encodePart(value) {
-  return base64urlEncode(utf8Encode(value));
+// The encoding must be injective over everything it accepts, not only over the separator: a
+// lone UTF-16 surrogate has no UTF-8 encoding, and an encoder that replaces it with U+FFFD gives
+// the id holding the surrogate and the id holding U+FFFD one name. Ill-formed text is therefore
+// refused (ADR 0108), never replaced: a grant names exactly one identity.
+function encodePart(value, label) {
+  return base64urlEncode(utf8EncodeStrict(requiredText(value, label), label));
+}
+
+// The exact inverse of `encodePart`: a part is accepted only if it is what `encodePart` returns
+// for the text it decodes to.
+function decodePart(part, label) {
+  let text = null;
+  try {
+    const decoded = base64urlDecode(part);
+    if (base64urlEncode(decoded) === part) text = utf8DecodeStrict(decoded);
+  } catch {
+    text = null;
+  }
+  if (text === null || text.length === 0) throw new TypeError(`invalid ${label}`);
+  return text;
 }
 
 function objectResource(imageId, objectId) {
-  return encodePart(requiredText(imageId, 'object resource imageId'))
+  return encodePart(imageId, 'object resource imageId')
     + OBJECT_RESOURCE_SEPARATOR
-    + encodePart(requiredText(objectId, 'object resource objectId'));
+    + encodePart(objectId, 'object resource objectId');
 }
 
 // Provided so a host or test can confirm what a resource names, never so a caller can build
@@ -51,14 +71,9 @@ function parseObjectResource(resource) {
   if (index < 0 || text.indexOf(OBJECT_RESOURCE_SEPARATOR, index + 1) >= 0) {
     throw new TypeError(`invalid ${OBJECT_RESOURCE_V0}: ${resource}`);
   }
-  const decode = (part, label) => {
-    const decoded = base64urlDecode(part);
-    if (base64urlEncode(decoded) !== part) throw new TypeError(`invalid ${OBJECT_RESOURCE_V0} ${label}`);
-    return utf8DecodeLossy(decoded);
-  };
   return Object.freeze({
-    imageId: decode(text.slice(0, index), 'imageId'),
-    objectId: decode(text.slice(index + 1), 'objectId'),
+    imageId: decodePart(text.slice(0, index), `${OBJECT_RESOURCE_V0} imageId`),
+    objectId: decodePart(text.slice(index + 1), `${OBJECT_RESOURCE_V0} objectId`),
   });
 }
 
@@ -67,31 +82,10 @@ function parseObjectResource(resource) {
 // base64url part with no separator, so it can never equal an object resource (exactly one
 // separator) or a foreign-runtime resource (one or two).
 //
-// The name must be injective over every id it accepts. A lone surrogate has no UTF-8 encoding:
-// encoding it replaces it with U+FFFD, so an id holding one and the id holding U+FFFD in its
-// place would share a name, and a grant on one would authorize the other. Such an id is refused
-// here, never repaired (the older resource names above do not refuse yet, bead
-// `lagrange-images-d9ga`).
+// The name must be injective over every id it accepts, so an ill-formed id is refused here like
+// every other part of a resource name (`encodePart`, ADR 0108), never repaired.
 function imageResource(imageId) {
-  const text = requiredText(imageId, 'image resource imageId');
-  if (!isWellFormedText(text)) {
-    throw new TypeError('image resource imageId must be well-formed Unicode text');
-  }
-  return encodePart(text);
-}
-
-function isWellFormedText(text) {
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-      index += 1;
-    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  return encodePart(imageId, 'image resource imageId');
 }
 
 // The exact inverse: a name is accepted only if it is what `imageResource` returns for the id
@@ -99,12 +93,7 @@ function isWellFormedText(text) {
 function parseImageResource(resource) {
   const text = requiredText(resource, 'image resource');
   if (text.includes(OBJECT_RESOURCE_SEPARATOR)) throw new TypeError(`invalid ${IMAGE_RESOURCE_V0}: ${resource}`);
-  // `ignoreBOM` keeps a leading U+FEFF: it is part of the id, not a byte order mark to strip.
-  const imageId = new TextDecoder('utf-8', {fatal: false, ignoreBOM: true}).decode(base64urlDecode(text));
-  if (imageId.length === 0 || encodePart(imageId) !== text) {
-    throw new TypeError(`invalid ${IMAGE_RESOURCE_V0} imageId`);
-  }
-  return Object.freeze({imageId});
+  return Object.freeze({imageId: decodePart(text, `${IMAGE_RESOURCE_V0} imageId`)});
 }
 
 function canonicalForeignTargetText(target) {
@@ -116,17 +105,23 @@ function canonicalForeignTargetText(target) {
   if (keys.length === 0) throw new TypeError('foreign runtime call resource target must not be empty');
   const sorted = {};
   for (const key of keys) {
-    sorted[key] = requiredText(target[key], `foreign runtime call resource target ${key}`);
+    // JSON.stringify would escape a lone surrogate instead of refusing it (ADR 0108: never escaped).
+    requireWellFormedText(key, 'foreign runtime call resource target key');
+    sorted[key] = requireWellFormedText(
+      requiredText(target[key], `foreign runtime call resource target ${key}`),
+      `foreign runtime call resource target ${key}`,
+    );
   }
   return JSON.stringify(sorted);
 }
 
 function foreignRuntimeCallResource(imageId, definitionId, target = null) {
-  const base = encodePart(requiredText(imageId, 'foreign runtime resource imageId'))
+  const base = encodePart(imageId, 'foreign runtime resource imageId')
     + OBJECT_RESOURCE_SEPARATOR
-    + encodePart(requiredText(definitionId, 'foreign runtime resource definitionId'));
+    + encodePart(definitionId, 'foreign runtime resource definitionId');
   if (target === null || target === undefined) return base;
-  return base + OBJECT_RESOURCE_SEPARATOR + encodePart(canonicalForeignTargetText(target));
+  return base + OBJECT_RESOURCE_SEPARATOR
+    + encodePart(canonicalForeignTargetText(target), 'foreign runtime call resource target');
 }
 
 function parseForeignRuntimeCallResource(resource) {
@@ -135,12 +130,7 @@ function parseForeignRuntimeCallResource(resource) {
   if (parts.length !== 2 && parts.length !== 3) {
     throw new TypeError(`invalid ${FOREIGN_RUNTIME_RESOURCE_V0}: ${resource}`);
   }
-  const decode = (part, label) => {
-    if (part.length === 0) throw new TypeError(`invalid ${FOREIGN_RUNTIME_RESOURCE_V0} ${label}`);
-    const decoded = base64urlDecode(part);
-    if (base64urlEncode(decoded) !== part) throw new TypeError(`invalid ${FOREIGN_RUNTIME_RESOURCE_V0} ${label}`);
-    return utf8DecodeLossy(decoded);
-  };
+  const decode = (part, label) => decodePart(part, `${FOREIGN_RUNTIME_RESOURCE_V0} ${label}`);
   const imageId = decode(parts[0], 'imageId');
   const definitionId = decode(parts[1], 'definitionId');
   const targetText = parts.length === 3 ? decode(parts[2], 'target') : null;

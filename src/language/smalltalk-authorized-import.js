@@ -147,7 +147,17 @@ async function authorizedImportCuisPackage({
   const plan = planCuisNativeImport(manifest, scope);
 
   // 2. Authority: every demand, in canonical order, before anything is read.
-  for (const demand of importDemandsFor({imageId, plan})) require(demand);
+  // A class name that cannot be named as a resource (ADR 0108) is the caller's input error.
+  let demands;
+  try {
+    demands = importDemandsFor({imageId, plan});
+  } catch (error) {
+    if (error instanceof TypeError && !(error instanceof SmalltalkImportInputError)) {
+      throw new SmalltalkImportInputError(error.message);
+    }
+    throw error;
+  }
+  for (const demand of demands) require(demand);
 
   // 3. Progress plumbing: remember what is being admitted so a refusal can name it.
   const admitted = {classes: [], methods: []};
