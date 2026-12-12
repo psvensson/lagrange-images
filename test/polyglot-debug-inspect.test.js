@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_CONDITION_INSPECTION_REPORT_V1,
   AuthorityError,
   BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
@@ -114,26 +116,26 @@ test('authorizedInspectExecutionCondition captures unhandled and handled Smallta
     require: (demand) => runtime.authority.require(readAuth, demand),
   });
 
+  // ADR 0112 decision 5: the authorized report holds allowlisted fields only. The error name and
+  // description come from a closed vocabulary, and a frame carries no selector.
   assert.equal(unhandledResult.status, 'unhandled-condition');
-  assert.equal(unhandledResult.errorName, 'SmalltalkUnhandledConditionError');
+  assert.equal(unhandledResult.errorName, 'UnhandledConditionError');
+  assert.equal(unhandledResult.description, 'unhandled condition');
   assert.ok(unhandledResult.conditionReport);
-  assert.equal(unhandledResult.conditionReport.schema, CONDITION_INSPECTION_REPORT_V1);
+  assert.equal(unhandledResult.conditionReport.schema, AUTHORIZED_CONDITION_INSPECTION_REPORT_V1);
   assert.equal(unhandledResult.conditionReport.handled, false);
-  assert.ok(unhandledResult.conditionReport.description.includes('smalltalk/class/Error'));
+  assert.ok(!('description' in unhandledResult.conditionReport));
 
   const stackReport = unhandledResult.stackReport;
-  assert.equal(stackReport.schema, ACTIVATION_STACK_REPORT_V1);
+  assert.equal(stackReport.schema, AUTHORIZED_ACTIVATION_STACK_REPORT_V1);
   assert.ok(stackReport.depth >= 3);
-  const selectors = stackReport.frames
-    .map((frame) => frame.selector)
-    .filter((sel) => sel !== null);
-  assert.ok(selectors.includes('outerCompute:'));
-  assert.ok(selectors.includes('innerSignal:'));
-  assert.ok(selectors.includes('signal'));
+  // outerCompute:, innerSignal: and signal are method activations: each owns its frame.
+  assert.ok(stackReport.frames.filter((frame) => frame.ownsFrame).length >= 3);
+  assert.ok(stackReport.frames.every((frame) => !('selector' in frame)));
 
   // Verify the ensure protection scope was active at the signal point
   assert.ok(
-    unhandledResult.conditionReport.scopes.some((scope) => scope.kind.includes('ensure') && scope.active),
+    unhandledResult.conditionReport.scopes.some((scope) => scope.kind === 'protection' && scope.active),
   );
 
   // Now test a handled condition that resumes with a value
@@ -171,9 +173,7 @@ test('authorizedInspectExecutionCondition captures unhandled and handled Smallta
   assert.ok(handledResult.conditionReport);
   assert.equal(handledResult.conditionReport.handled, true);
   assert.ok(Number.isInteger(handledResult.conditionReport.handlerScopeId));
-  assert.ok(
-    handledResult.conditionReport.stackReport.frames.some((frame) => frame.selector === 'outerCompute:'),
-  );
+  assert.ok(handledResult.conditionReport.stackReport.frames.filter((frame) => frame.ownsFrame).length >= 3);
 
   await runtime.close();
 });

@@ -374,10 +374,13 @@ test('WASM resumable execution records live suspension/resumption metadata on st
       require: (demand) => runtime.authority.require(auth, demand),
     });
 
+    // ADR 0112 decision 5: the authorized report's description is from a closed vocabulary (the
+    // caller holds its own signal's reason), and a frame carries no selector.
     assert.equal(inspection.status, 'cancelled');
     assert.equal(inspection.errorName, 'ActivationCancelledError');
-    assert.match(inspection.description, /cancelled-at-stepB/);
-    assert.ok(inspection.stackReport.frames.some((f) => f.selector === 'computePipeline:' && f.wasmState === 'suspended'));
+    assert.equal(inspection.description, 'activation cancelled');
+    assert.equal(cancelController.signal.reason, 'cancelled-at-stepB');
+    assert.ok(inspection.stackReport.frames.some((f) => f.executionLane === 'wasm' && f.wasmState === 'suspended'));
   } finally {
     runtime.invocations.prepareDispatch = originalPrepareDispatch;
   }
