@@ -37,7 +37,9 @@
 
 import {getDefaultCryptoProvider, setDefaultCryptoProvider} from './support/default-crypto.js';
 import {createBackend} from './backend/create-backend.js';
-import {ImageService} from './image/graph-image-service.js';
+import {
+  ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
+} from './image/graph-image-service.js';
 import {createAuthorityService} from './authority/authority-service.js';
 import {DispatchRegistry, InvocationService} from './dispatch/invocation-service.js';
 import {ActivationExecutor} from './execution/activation-executor.js';
@@ -632,6 +634,10 @@ export {
   BRANCH_HEAD_SHAPE_ID,
   BranchConflictError,
   BranchDivergenceError,
+  // What a merge's publication may fail with besides a conflict (ADR 0109): owned by the Image
+  // service, raised to the callers of the merge functions below.
+  RecordPublicationNotCommittedError,
+  RecordPublicationOutcomeUnknownError,
   IMAGE_BRANCH_DESCRIPTOR_V1,
   advanceBranch,
   branchObjectId,
