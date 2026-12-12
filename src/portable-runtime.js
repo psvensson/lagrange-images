@@ -235,6 +235,7 @@ import {
 import {
   BRANCH_HEAD_SHAPE_ID,
   BranchConflictError,
+  BranchDivergenceError,
   IMAGE_BRANCH_DESCRIPTOR_V1,
   advanceBranch,
   branchObjectId,
@@ -630,6 +631,7 @@ export {
   rehomeRecordToImage,
   BRANCH_HEAD_SHAPE_ID,
   BranchConflictError,
+  BranchDivergenceError,
   IMAGE_BRANCH_DESCRIPTOR_V1,
   advanceBranch,
   branchObjectId,

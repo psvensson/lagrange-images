@@ -47,4 +47,28 @@ function referencesOfRecord(record) {
   throw new TypeError(`unknown record kind: ${record?.kind ?? 'missing'}`);
 }
 
-export {referencesOfRecord};
+// The references a write of `record` makes the Image service RESOLVE: its relational validation
+// reads the record each of them names (an Object's Shape; a CodeArtifact's dependencies; a
+// LexicalEnvironment's parent; a Block's code and environment). Every other reference a record
+// holds (slots, indexed values, bindings, content, provenance) is stored without being followed.
+// A caller that must know, before a write, which records the write will read gets them here
+// (bead lagrange-images-36l5); `test/put-validation-authority.test.js` pins that the validation
+// reads exactly these.
+function resolvedReferencesOfRecord(record) {
+  switch (record?.kind) {
+    case 'shape':
+      return [];
+    case 'object':
+      return record.shape ? [record.shape] : [];
+    case 'code-artifact':
+      return (record.dependencies ?? []).map(({artifact}) => artifact).filter(Boolean);
+    case 'lexical-environment':
+      return record.parent ? [record.parent] : [];
+    case 'block':
+      return [record.code, record.environment].filter(Boolean);
+    default:
+      throw new TypeError(`unknown record kind: ${record?.kind ?? 'missing'}`);
+  }
+}
+
+export {referencesOfRecord, resolvedReferencesOfRecord};

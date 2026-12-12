@@ -1,6 +1,8 @@
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 import {normalizeRecordForDiff, reconstructImageRecordsAtFrontier} from './diff.js';
 import {isObjectRef, objectRef} from '../value/index.js';
+import {TupleSet} from '../support/tuple-map.js';
+import {resolvedReferencesOfRecord} from './references.js';
 
 const IMAGE_RECORD_MERGE_V1 = 'lagrange-image-record-merge/v1';
 
@@ -760,27 +762,20 @@ const KIND_APPLY_ORDER = Object.freeze({
   object: 5,
 });
 
-async function applySingleMergedRecord(images, targetImageId, record) {
-  const rehomed = rehomeRecordToImage(record, record.imageId ?? null, targetImageId);
+// The record spec the Image service takes for a merged record, per kind.
+function mergedRecordSpec(rehomed) {
   switch (rehomed.kind) {
-    case 'shape': {
-      const existing = await images.getShape(targetImageId, rehomed.id);
-      if (existing && canonicalJson(normalizeRecordForDiff(existing)) === canonicalJson(rehomed)) {
-        return existing;
-      }
-      return await images.putShape(targetImageId, {
+    case 'shape':
+      return {
+        kind: 'shape',
         id: rehomed.id,
         slots: rehomed.slots,
         ...(Object.hasOwn(rehomed, 'indexed') ? {indexed: rehomed.indexed} : {}),
         metadata: rehomed.metadata ?? {},
-      });
-    }
-    case 'code-artifact': {
-      const existing = await images.getCodeArtifact(targetImageId, rehomed.id);
-      if (existing && canonicalJson(normalizeRecordForDiff(existing)) === canonicalJson(rehomed)) {
-        return existing;
-      }
-      return await images.putCodeArtifact(targetImageId, {
+      };
+    case 'code-artifact':
+      return {
+        kind: 'code-artifact',
         id: rehomed.id,
         languageId: rehomed.languageId ?? null,
         representation: rehomed.representation,
@@ -789,46 +784,33 @@ async function applySingleMergedRecord(images, targetImageId, record) {
         dependencies: rehomed.dependencies ?? [],
         derivedFrom: rehomed.derivedFrom ?? [],
         metadata: rehomed.metadata ?? {},
-      });
-    }
-    case 'lexical-environment': {
-      const existing = await images.getLexicalEnvironment(targetImageId, rehomed.id);
-      if (existing && canonicalJson(normalizeRecordForDiff(existing)) === canonicalJson(rehomed)) {
-        return existing;
-      }
-      return await images.putLexicalEnvironment(targetImageId, {
+      };
+    case 'lexical-environment':
+      return {
+        kind: 'lexical-environment',
         id: rehomed.id,
         parent: rehomed.parent ?? null,
         bindings: rehomed.bindings ?? {},
         metadata: rehomed.metadata ?? {},
-      });
-    }
-    case 'block': {
-      const existing = await images.getBlock(targetImageId, rehomed.id);
-      if (existing && canonicalJson(normalizeRecordForDiff(existing)) === canonicalJson(rehomed)) {
-        return existing;
-      }
-      return await images.putBlock(targetImageId, {
+      };
+    case 'block':
+      return {
+        kind: 'block',
         id: rehomed.id,
         code: rehomed.code,
         environment: rehomed.environment ?? null,
         metadata: rehomed.metadata ?? {},
-      });
-    }
-    case 'object': {
-      const existing = await images.getObject(targetImageId, rehomed.id);
-      if (existing && canonicalJson(normalizeRecordForDiff(existing)) === canonicalJson(rehomed)) {
-        return existing;
-      }
-      return await images.putObject(targetImageId, {
+      };
+    case 'object':
+      return {
+        kind: 'object',
         id: rehomed.id,
         shape: rehomed.shape,
         behavior: rehomed.behavior ?? null,
         slots: rehomed.slots ?? {},
         ...(Object.hasOwn(rehomed, 'indexed') ? {indexed: rehomed.indexed} : {}),
         metadata: rehomed.metadata ?? {},
-      });
-    }
+      };
     default:
       throw new TypeError(`unsupported record kind in applyImageMerge: ${rehomed.kind}`);
   }
@@ -846,13 +828,94 @@ function mergePlanRecordsToWrite(mergePlan) {
     });
 }
 
+// The records OUTSIDE the target Image that applying a plan makes the Image service read: each
+// written record is validated against the record its Shape, dependencies, parent, code or
+// environment names, in whatever Image that is. Listed for the same records, rehomed the same
+// way, as `applyImageMerge` writes them, in canonical order.
+function mergePlanForeignReads(mergePlan, targetImageId) {
+  const seen = new TupleSet(2);
+  const reads = [];
+  for (const record of mergePlanRecordsToWrite(mergePlan)) {
+    const rehomed = rehomeRecordToImage(record, record.imageId ?? null, targetImageId);
+    for (const ref of resolvedReferencesOfRecord(rehomed)) {
+      if (typeof ref?.imageId !== 'string' || typeof ref?.objectId !== 'string') continue;
+      if (ref.imageId === targetImageId || seen.has([ref.imageId, ref.objectId])) continue;
+      seen.add([ref.imageId, ref.objectId]);
+      reads.push(Object.freeze({imageId: ref.imageId, objectId: ref.objectId}));
+    }
+  }
+  return reads.sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
+}
+
+// The working records of the target Image that a plan must not be applied over (ADR 0109).
+//
+// A plan is made from the target BRANCH frontier (`leftRecords`) and the source branch frontier
+// (`rightRecords`), and it is applied to the Image's working state, which is what the Image holds
+// at its head (`workingRecords`). The head differs from the target branch frontier whenever a
+// record was changed after the branch was last advanced.
+//
+// A working record DIVERGES when its content at the head differs from its content at the target
+// branch frontier, unless the plan decides that record (writes or removes it) and the head holds
+// either what the plan leaves there or what the source branch holds there. A record that exists
+// on one side only counts as different. So:
+//   - a record nobody changed since the target branch frontier never diverges;
+//   - a record already in its merged state never diverges (nothing is written for it);
+//   - a record the plan decides, holding the source branch's content, does not diverge: that
+//     content is an input of this merge, as it is whenever the source branch is a later frontier
+//     of the same Image, and the plan's answer replaces it;
+//   - anything else is a working change that is on neither branch or that the plan does not
+//     decide. Applying over it would overwrite it, and advancing the branch past it would take
+//     into the branch a change nobody merged.
+//
+// All three lists are the caller's reconstructions with the branch bookkeeping records left out,
+// as the plan's own inputs are, so movement of branch heads alone never diverges. Answers the
+// diverged record ids in canonical order.
+function mergePlanWorkingDivergence(mergePlan, {leftRecords, rightRecords, workingRecords} = {}) {
+  if (!mergePlan || mergePlan.format !== IMAGE_RECORD_MERGE_V1) {
+    throw new TypeError(`mergePlan must be a ${IMAGE_RECORD_MERGE_V1} descriptor`);
+  }
+  const targetImageId = mergePlan.targetImageId;
+  const left = indexRecordsById(leftRecords, 'leftRecords', mergePlan.leftImageId, targetImageId);
+  const right = indexRecordsById(rightRecords, 'rightRecords', mergePlan.rightImageId, targetImageId);
+  const working = indexRecordsById(workingRecords, 'workingRecords', targetImageId, targetImageId);
+  const planned = new Map();
+  for (const record of mergePlanRecordsToWrite(mergePlan)) {
+    planned.set(record.id, rehomeRecordToImage(record, record.imageId ?? null, targetImageId));
+  }
+  for (const id of mergePlan.removedIds) planned.set(id, null);
+  const same = (a, b) => (a === null || b === null ? a === b : canonicalJson(a) === canonicalJson(b));
+  return [...new Set([...left.keys(), ...working.keys(), ...planned.keys()])]
+    .sort(compareText)
+    .filter((id) => {
+      const now = working.get(id) ?? null;
+      if (same(now, left.get(id) ?? null)) return false;
+      return !(planned.has(id) && (same(now, planned.get(id)) || same(now, right.get(id) ?? null)));
+    });
+}
+
+// Applies a plan to the target Image as ONE publication (ADR 0109): every record the plan writes
+// that the Image does not already hold in its merged state, every listed removal of a record the
+// Image still holds, and the caller's final change (for a branch merge, the advance of the target
+// branch head) are committed together at `expectedFrontier`, or nothing is.
+//
+// `expectedFrontier` is the Image frontier the caller planned against; left out, it is the
+// frontier read here before the first record. `removeIds` are records to remove besides the
+// plan's writes. `finalChange(frontier)` answers one more change for the same publication, given
+// the frontier the Image has once the record changes before it are published.
+//
+// A conflict of the publication (`VersionConflictError`, `StreamRevisionConflictError`) means the
+// Image moved and nothing was written. `RecordPublicationOutcomeUnknownError` means the
+// publication may or may not have been committed.
 async function applyImageMerge({
   images,
   targetImageId,
   mergePlan,
   allowConflicts = false,
+  expectedFrontier = null,
+  removeIds = [],
+  finalChange = null,
 } = {}) {
-  if (!images || typeof images.putObject !== 'function') {
+  if (!images || typeof images.publishRecordChangesAtFrontier !== 'function' || typeof images.getRecord !== 'function') {
     throw new TypeError('applyImageMerge requires an ImageService');
   }
   if (typeof targetImageId !== 'string' || targetImageId.length === 0) {
@@ -867,19 +930,42 @@ async function applyImageMerge({
       {conflicts: mergePlan.conflicts},
     );
   }
+  if (!Array.isArray(removeIds)) throw new TypeError('removeIds must be an array');
+  if (finalChange !== null && typeof finalChange !== 'function') {
+    throw new TypeError('finalChange must be a function');
+  }
+
+  // Before the first record is read, so the versions read below are the versions at this frontier
+  // or the publication is refused.
+  const frontier = expectedFrontier ?? await images.frontier(targetImageId);
 
   const recordsToWrite = mergePlanRecordsToWrite(mergePlan);
-
-  const written = [];
+  const changes = [];
   for (const record of recordsToWrite) {
-    const saved = await applySingleMergedRecord(images, targetImageId, record);
-    written.push(saved);
+    const rehomed = rehomeRecordToImage(record, record.imageId ?? null, targetImageId);
+    const existing = await images.getRecord(targetImageId, rehomed.id);
+    if (existing && canonicalJson(normalizeRecordForDiff(existing)) === canonicalJson(rehomed)) continue;
+    const spec = mergedRecordSpec(rehomed);
+    changes.push(existing ? {update: spec, expectedVersion: existing._version} : {insert: spec});
   }
+  // A record the target no longer holds is already removed.
+  for (const id of removeIds) {
+    const existing = await images.getRecord(targetImageId, id);
+    if (existing) changes.push({remove: id, expectedVersion: existing._version});
+  }
+  const recordChangeCount = changes.length;
+  if (finalChange !== null) changes.push(finalChange(frontier + recordChangeCount));
+
+  const published = changes.length > 0
+    ? await images.publishRecordChangesAtFrontier(targetImageId, changes, frontier)
+    : null;
 
   return Object.freeze({
     targetImageId,
-    appliedCount: written.length,
-    writtenIds: Object.freeze(written.map((r) => r.id)),
+    appliedCount: recordsToWrite.length,
+    writtenIds: Object.freeze(recordsToWrite.map((r) => r.id)),
+    frontier: published ? published.frontier : frontier,
+    finalRecord: published && finalChange !== null ? published.records[recordChangeCount] : null,
   });
 }
 
@@ -890,6 +976,8 @@ export {
   applyImageMerge,
   mergeImageFrontiers,
   mergeImageRecords,
+  mergePlanForeignReads,
   mergePlanRecordsToWrite,
+  mergePlanWorkingDivergence,
   rehomeRecordToImage,
 };
