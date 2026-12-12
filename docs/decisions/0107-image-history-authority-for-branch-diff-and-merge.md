@@ -184,3 +184,24 @@ Not established by this amendment:
   provenance, behavior) are stored as identities and are not demanded.
 - A reference to a record inside the target Image is read under the history demand, not under a
   demand of its own.
+
+## Amendment (2026-12-12, bead `lagrange-images-7pe2`): apply atomicity is decided by ADR 0109
+
+"Not decided here" left two items to that bead. [ADR 0109](0109-atomic-merge-publication.md)
+decides both:
+
+- **Apply atomicity.** The apply is no longer a sequence of separate writes. `applyImageMerge`
+  prepares one change list (the plan's record writes, its removals and the advance of the target
+  branch) and `GraphImageService.publishRecordChangesAtFrontier` commits it in one backend
+  transaction, conditional on the Image frontier `mergeBranches` observed before planning and on
+  the stored version of every record it names, or commits nothing. Where the text above says the
+  apply "writes onto the Image's current state, not onto the target branch's frontier" and that
+  the head recheck "does not make the apply atomic", ADR 0109 is the current statement: working
+  changes that are on neither branch are refused, and the recheck remains only as the earlier of
+  two refusals.
+- **Images with records on peers.** An applying merge on an Image service with peer topology is
+  refused. The diff and the plan without apply are unchanged.
+
+Everything this ADR decides about authority is unchanged: the demands, their order, and the
+`beforeApply` contract (`writeIds`, `removeIds`, `foreignReads`). The one mutating call the merge
+now makes names a subset of the announced records and the target branch head.
