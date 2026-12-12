@@ -454,15 +454,18 @@ test('authorizedExportProjectFileProjection and authorizedImportProjectFileProje
     assert.deepEqual(await runtime.images.listRecords('auth-dst'), [], 'a refused import wrote nothing');
 
     // The import reads the record at every id its files name, and writes every record it creates:
-    // the member targets and their closures, the Project's member records, and, in an Image that
-    // holds no Project yet, the Project representation's own Shapes and marker.
-    const namedByFiles = ['st-counter-src', 'cl-utils-src', 'cl-math-src', 'cl-math-asd', 'settings-shape', 'settings-obj'];
+    // the member targets and their closures, the member records its keys name (which the Project
+    // does not link yet), and, in an Image that holds no Project yet, the Project representation's
+    // own Shapes and marker.
+    const namedByFiles = [
+      'st-counter-src', 'cl-utils-src', 'cl-math-src', 'cl-math-asd', 'settings-shape', 'settings-obj',
+      ...['code/counter.st', 'system/math-lib', 'config/settings'].map((key) => projectMemberObjectId(projectId, key)),
+    ];
     const projectRepresentation = [
       PROJECT_SHAPE_ID,
       PROJECT_MEMBER_SHAPE_ID,
       'lagrange-project/none-shape/v1',
       'lagrange-project/none/v1',
-      ...['code/counter.st', 'system/math-lib', 'config/settings'].map((key) => projectMemberObjectId(projectId, key)),
     ];
     const writeCtx = runtime.authority.issue({
       principal: 'importer',
