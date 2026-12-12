@@ -32,22 +32,29 @@ function facade(current, transaction) {
 // state committed when it began, and its commit fails, with an error that is not a backend
 // contract conflict, when another transaction committed meanwhile. `detectConflicts: false`
 // removes that check: the broken backend, on which the last committer silently wins.
-function optimisticBackend({detectConflicts = true} = {}) {
+// `confirms: true` adds the optional `confirmsNoCommit` capability (ADR 0109): this backend
+// knows that its serialization failure committed nothing, and says so.
+function optimisticBackend({detectConflicts = true, confirms = false} = {}) {
   let committed = new MockBackend();
   let generation = 0;
-  return facade(() => committed, async (work) => {
+  const serializationFailures = new WeakSet();
+  const backend = facade(() => committed, async (work) => {
     const began = generation;
     const draft = committed.fork();
     await draft.start();
     let result;
     await draft.transaction(async (transaction) => { result = await work(transaction); });
     if (detectConflicts && generation !== began) {
-      throw new Error('serialization failure: another transaction committed first');
+      const failure = new Error('serialization failure: another transaction committed first');
+      serializationFailures.add(failure);
+      throw failure;
     }
     committed = draft;
     generation += 1;
     return result;
   });
+  if (confirms) backend.confirmsNoCommit = (error) => serializationFailures.has(error);
+  return backend;
 }
 
 // Pessimistic: a transaction begins at once, and its first operation waits until every earlier

@@ -7,8 +7,12 @@ import {history, records} from '../src/image/storage-layout.js';
 import {integerValue, objectRef} from '../src/value/index.js';
 import {blockingBackend, optimisticBackend} from './support/overlapping-test-backends.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
-import {FAILURE_MODES, failingAt, withMutatingCalls, withTransaction} from './support/backend-transaction-probe.js';
-import {proveOverlappingPublications} from '../fixtures/record-publication-overlap-scenario.js';
+import {
+  FAILURE_MODES, coreTransactionFailure, failingAt, withMutatingCalls, withRejectionEnvelope, withTransaction,
+} from './support/backend-transaction-probe.js';
+import {
+  assertPublicationProofs, proveLostAnswerIsUnknown, proveOverlappingPublications,
+} from '../fixtures/record-publication-overlap-scenario.js';
 
 // ADR 0109, bead lagrange-images-7pe2: `publishRecordChangesAtFrontier` commits a mixed list of
 // inserts, updates and removals with their history as ONE publication at an expected frontier,
@@ -488,6 +492,72 @@ test('mock: the overlap scenario reports truthfully that a serializing backend d
   }
 });
 
+// A confirmed non-commit is a third answer, distinct from a contract conflict and from an unknown
+// outcome. Only a backend that says so confirms it: the Lagrange adapter, from Core's envelope
+// (test/lagrange-backend.test.js proves that reading). Here the envelope is emulated above the
+// adapter over SQLite, which really did roll back.
+test('a failure the backend confirms as not committed is reported as that, and anything less stays unknown', async () => {
+  const sql = BACKENDS[1][1];
+  const failed = 'injected failure before';
+  const attempt = (create, envelope, failAt = 3) => withImage(create, async ({backend, images, frontier, changes, before}) => {
+    const error = await withRejectionEnvelope(backend, envelope, () => withMutatingCalls(
+      backend, failingAt(failAt, 'before the call'),
+      () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
+    ));
+    assert.deepEqual(await storedState(backend), before, 'the backend rolled back');
+    // Whatever was reported, the same publication then goes through whole.
+    assert.equal((await images.publishRecordChangesAtFrontier(IMAGE, changes, frontier)).frontier, frontier + 4);
+    return {error, frontier};
+  });
+
+  // Confirmed, at every mutating call: Core's completed-rollback envelope, and its envelope for a
+  // COMMIT that failed before its commit point.
+  for (let failAt = 1; failAt <= 8; failAt += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const {error, frontier} = await attempt(sql, (original) => coreTransactionFailure(original.message), failAt);
+    named('RecordPublicationNotCommittedError')(error);
+    assert.deepEqual(
+      {imageId: error.imageId, expectedFrontier: error.expectedFrontier, changeCount: error.changeCount},
+      {imageId: IMAGE, expectedFrontier: frontier, changeCount: 4},
+    );
+    assert.match(error.message, /was not committed/);
+    assert.equal(error.cause.name, 'ApplicationDatabaseError');
+  }
+  named('RecordPublicationNotCommittedError')(
+    (await attempt(sql, (original) => coreTransactionFailure(original.message, {operation: 'commit'}))).error,
+  );
+
+  // Not confirmed: a failed ROLLBACK, an unknown commit outcome, and no envelope at all.
+  const unconfirmed = {
+    'failed ROLLBACK': (original) => coreTransactionFailure(original.message, {rollbackError: new Error('rollback broke')}),
+    'unknown commit outcome': (original) => coreTransactionFailure(original.message, {code: 'TRANSACTION_OUTCOME_UNKNOWN', operation: 'commit'}),
+    'no envelope': (original) => original,
+  };
+  for (const [label, envelope] of Object.entries(unconfirmed)) {
+    // eslint-disable-next-line no-await-in-loop
+    const {error} = await attempt(sql, envelope);
+    assert.equal(error.name, 'RecordPublicationOutcomeUnknownError', label);
+  }
+  // A backend that does not confirm anything (the mock) leaves even the completed-rollback
+  // envelope unknown: the service never reads an envelope itself.
+  const onMock = await attempt(BACKENDS[0][1], (original) => coreTransactionFailure(original.message));
+  assert.equal(onMock.error.name, 'RecordPublicationOutcomeUnknownError');
+  assert.match(onMock.error.cause.message, new RegExp(failed));
+
+  // A contract conflict stays a conflict even on a backend that confirms rollbacks.
+  await withImage(sql, async ({backend, images, frontier, changes}) => {
+    let intervened = false;
+    await withTransaction(backend, async (transact, work) => {
+      if (!intervened) {
+        intervened = true;
+        await images.putObject(IMAGE, numbered('intruder', 1));
+      }
+      return await transact(work);
+    }, () => assert.rejects(images.publishRecordChangesAtFrontier(IMAGE, changes, frontier), named('StreamRevisionConflictError')));
+    assert.equal(intervened, true);
+  });
+});
+
 // Controls for the scenario's overlapping paths, on test backends whose transactions really are
 // open at the same time (test/support/overlapping-test-backends.js). They show that the scenario
 // overlaps two transactions when the backend lets it, holds a completed one before its commit,
@@ -503,25 +573,118 @@ const overlapOn = async (backend, options = QUICK) => {
   }
 };
 
-test('overlap scenario control: first-committer-wins leaves one publication and an unknown outcome resolved by reading', async () => {
-  const result = await overlapOn(optimisticBackend());
-  assert.deepEqual(
-    {overlapped: result.overlapped, settled: result.bodiesSettledBeforeRelease, outsideRead: result.outsideRead},
-    {overlapped: true, settled: true, outsideRead: 'the Image as it was'},
-  );
-  assert.deepEqual(Object.values(result.outcomes).sort(), ['committed', 'unknown, resolved by reading: not committed']);
-  assert.match(result.unknownCauses[result.winner === 'a' ? 'b' : 'a'].message, /serialization failure/);
+const answers = (result) => ({
+  overlapped: result.overlapped,
+  settled: result.bodiesSettledBeforeRelease,
+  outsideRead: result.outsideRead,
+  loser: result.outcomes[result.loser],
+  winner: result.outcomes[result.winner],
 });
 
-test('overlap scenario control: a blocking backend leaves one publication and a confirmed refusal', async () => {
-  const result = await overlapOn(blockingBackend());
-  assert.deepEqual(
-    {overlapped: result.overlapped, settled: result.bodiesSettledBeforeRelease, outsideRead: result.outsideRead},
-    {overlapped: true, settled: false, outsideRead: 'the Image as it was'},
-  );
-  assert.deepEqual(Object.values(result.outcomes).sort(), ['committed', 'refused: VersionConflictError']);
-});
+for (const disjoint of [false, true]) {
+  const pair = disjoint ? 'disjoint pair' : 'colliding pair';
 
-test('overlap scenario control: a backend on which both overlapping publications commit fails the scenario', async () => {
-  await assert.rejects(overlapOn(optimisticBackend({detectConflicts: false})), /both publications reported a commit/);
+  test(`overlap scenario control, ${pair}: first-committer-wins without confirmation leaves an unknown loser, resolved by reading`, async () => {
+    const result = await overlapOn(optimisticBackend(), {...QUICK, disjoint});
+    assert.deepEqual(answers(result), {
+      overlapped: true, settled: true, outsideRead: 'the Image as it was',
+      loser: 'unknown, resolved by reading: not committed', winner: 'committed',
+    });
+    assert.match(result.failures[result.loser].message, /serialization failure/);
+    // The same backend fails the scenario when the loser must be told.
+    await assert.rejects(
+      overlapOn(optimisticBackend(), {...QUICK, disjoint, requireConfirmedLoser: true}),
+      /was not told that nothing was committed/,
+    );
+  });
+
+  test(`overlap scenario control, ${pair}: a backend that confirms its rollback leaves a confirmed non-commit`, async () => {
+    const result = await overlapOn(optimisticBackend({confirms: true}), {...QUICK, disjoint, requireConfirmedLoser: true});
+    assert.deepEqual(answers(result), {
+      overlapped: true, settled: true, outsideRead: 'the Image as it was',
+      loser: 'not committed, confirmed by the backend', winner: 'committed',
+    });
+  });
+
+  test(`overlap scenario control, ${pair}: a blocking backend leaves a contract conflict`, async () => {
+    const result = await overlapOn(blockingBackend(), {...QUICK, disjoint, requireConfirmedLoser: true});
+    assert.deepEqual(answers(result), {
+      overlapped: true, settled: false, outsideRead: 'the Image as it was',
+      // The colliding pair meets at a record version; the disjoint pair has only the frontier.
+      loser: disjoint ? 'refused: StreamRevisionConflictError' : 'refused: VersionConflictError', winner: 'committed',
+    });
+  });
+
+  test(`overlap scenario control, ${pair}: a backend on which both overlapping publications commit fails the scenario`, async () => {
+    await assert.rejects(overlapOn(optimisticBackend({detectConflicts: false}), {...QUICK, disjoint}), /both publications reported a commit/);
+  });
+}
+
+for (const [backendName, create] of [...BACKENDS, ['confirming test backend', () => optimisticBackend({confirms: true})]]) {
+  test(`${backendName}: a committed publication whose answer is lost is reported unknown, never as not committed`, async () => {
+    const backend = create();
+    await backend.start();
+    try {
+      assert.deepEqual(await proveLostAnswerIsUnknown(backend), {reported: 'unknown', stored: 'committed'});
+    } finally {
+      await backend.stop();
+    }
+  });
+}
+
+// The gate the real Lagrange lane applies to its child's report, exercised here on reports made
+// by the test backends: it passes a report whose claims were all exercised and refuses each way
+// a claim can be vacuous.
+test('the report gate of the real lane passes complete proofs and refuses every vacuous one', async () => {
+  const reportOn = async (create) => {
+    const backend = create();
+    await backend.start();
+    try {
+      return {
+        publicationOverlap: await proveOverlappingPublications(backend, QUICK),
+        publicationOverlapDisjoint: await proveOverlappingPublications(backend, {...QUICK, disjoint: true}),
+        publicationLostAnswer: await proveLostAnswerIsUnknown(backend),
+      };
+    } finally {
+      await backend.stop();
+    }
+  };
+  const good = await reportOn(() => optimisticBackend({confirms: true}));
+  assertPublicationProofs(good);
+
+  const changed = (key, fields) => ({...good, [key]: fields === null ? undefined : {...good[key], ...fields}});
+  const loserOf = (key, outcome) => ({outcomes: {...good[key].outcomes, [good[key].loser]: outcome}});
+  const refusedReports = {
+    'no colliding proof': [changed('publicationOverlap', null), /did not run for the colliding pair/],
+    'no disjoint proof': [changed('publicationOverlapDisjoint', null), /did not run for the disjoint pair/],
+    'the colliding proof twice': [{...good, publicationOverlapDisjoint: good.publicationOverlap}, /did not run for the disjoint pair/],
+    'not overlapped': [changed('publicationOverlap', {overlapped: false}), /did not overlap/],
+    'disjoint not overlapped': [changed('publicationOverlapDisjoint', {overlapped: false}), /did not overlap/],
+    'nothing was held for the reader': [changed('publicationOverlap', {outsideRead: 'no completed transaction was held'}), /vacuous or false/],
+    'the reader was blocked': [changed('publicationOverlapDisjoint', {outsideRead: 'blocked or failed until a commit'}), /vacuous or false/],
+    'a commit released early': [changed('publicationOverlap', {bodiesSettledBeforeRelease: false}), /released before both/],
+    'an unknown loser': [
+      changed('publicationOverlap', loserOf('publicationOverlap', 'unknown, resolved by reading: not committed')),
+      /was not told that nothing was committed/,
+    ],
+    'an unknown disjoint loser': [
+      changed('publicationOverlapDisjoint', loserOf('publicationOverlapDisjoint', 'unknown, resolved by reading: not committed')),
+      /was not told that nothing was committed/,
+    ],
+    'no lost-answer proof': [changed('publicationLostAnswer', null), /lost answer was not reported unknown/],
+    'a lost answer reported as not committed': [
+      changed('publicationLostAnswer', {reported: 'not committed, confirmed by the backend'}), /lost answer was not reported unknown/,
+    ],
+    'no report': [undefined, /did not run/],
+  };
+  for (const [label, [report, expected]] of Object.entries(refusedReports)) {
+    assert.throws(() => assertPublicationProofs(report), expected, label);
+  }
+  // A blocking backend's loser is a contract conflict, which also counts as told; but its
+  // colliding pair never has both transactions run before a commit, which the gate refuses.
+  const blocking = await reportOn(() => blockingBackend());
+  assert.throws(() => assertPublicationProofs(blocking), /released before both/);
+  assertPublicationProofs({...blocking, publicationOverlap: good.publicationOverlap});
+  // A backend that does not confirm leaves the loser unknown: refused.
+  await assert.rejects(reportOn(() => optimisticBackend()).then(assertPublicationProofs), /was not told that nothing was committed/);
 });

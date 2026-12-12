@@ -775,8 +775,9 @@ async function mergeBranches({
     });
   } catch (error) {
     // The backend's conflicts carry its collection, key and versions: translated, never attached.
-    // Matched by name (docs/domain-agent-rules.md). An unknown outcome is not a conflict and is
-    // not translated: the caller must not take it for a refusal.
+    // Matched by name (docs/domain-agent-rules.md). A confirmed non-commit and an unknown outcome
+    // are not conflicts and are not translated: each reaches the caller as itself, and an unknown
+    // outcome must never be taken for a refusal.
     if (error?.name === 'VersionConflictError' || error?.name === 'StreamRevisionConflictError') {
       throw new BranchConflictError(
         `image ${imageId} changed while the merge of ${sourceBranch} into branch ${targetBranch} was published; nothing was written`,

@@ -17,7 +17,9 @@ import {
 } from '../src/runtime.js';
 import {LagrangeBackend, MockBackend} from '../src/backend/index.js';
 import {history, records} from '../src/image/storage-layout.js';
-import {FAILURE_MODES, failingAt, withMutatingCalls, withTransaction} from './support/backend-transaction-probe.js';
+import {
+  FAILURE_MODES, coreTransactionFailure, failingAt, withMutatingCalls, withRejectionEnvelope, withTransaction,
+} from './support/backend-transaction-probe.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 
 // Applying a branch merge is one publication (bead lagrange-images-7pe2): its record writes, its
@@ -845,7 +847,9 @@ for (const [backendName, create] of BACKENDS) {
         }
         await put('y', 'y-work');
         await advanceBranch({images, imageId: MAIN, name: 'feature'});
-        return await body(runtime, () => mergeBranches({images, imageId: MAIN, targetBranch: 'main', sourceBranch: 'feature'}));
+        return await body(runtime, (options = {}) => mergeBranches({
+          images, imageId: MAIN, targetBranch: 'main', sourceBranch: 'feature', ...options,
+        }));
       } finally {
         await runtime.close();
       }
@@ -868,6 +872,12 @@ for (const [backendName, create] of BACKENDS) {
         );
         assert.deepEqual(await rawState(runtime), before, earlier);
         assert.equal((await runtime.images.getObject(MAIN, 'x')).slots.label.value, 'x-work');
+        // With a base that is not later than the target, the plan reads x as changed by the
+        // source, and the same merge applies: the advance alone, the working records kept.
+        assert.equal((await mergeFeature({baseBranch: 'main'})).applied, true, earlier);
+        assert.equal(await runtime.images.frontier(MAIN), before.head + 1, earlier);
+        assert.equal((await runtime.images.getObject(MAIN, 'x')).slots.label.value, 'x-work');
+        assert.equal((await runtime.images.getObject(MAIN, 'y')).slots.label.value, 'y-work');
       });
     }
   });
@@ -914,6 +924,38 @@ for (const [backendName, create] of BACKENDS) {
     });
   });
 }
+
+// Recovery after a partial failure has three distinct answers at the merge: a conflict (the Image
+// moved, nothing written), a confirmed non-commit (the backend failed and confirms its rollback),
+// and an unknown outcome. The second is shown on the SQL adapter with Core's completed-rollback
+// envelope emulated above it; the mock confirms nothing, so the same failure there is unknown.
+test('a merge whose backend confirms the rollback reports a confirmed non-commit, not a conflict and not an unknown outcome', async () => {
+  const [, mock] = BACKENDS[0];
+  const [, sql] = BACKENDS[1];
+  const complete = await undisturbed(sql);
+  const failedMerge = (create, envelope) => withFixture(async (runtime) => {
+    const before = await rawState(runtime);
+    const error = await withRejectionEnvelope(runtime.backend, envelope, () => withMutatingCalls(
+      runtime.backend, failingAt(5, 'after the call returned'),
+      () => merge(runtime.images).then(() => null, (thrown) => thrown),
+    ));
+    assert.deepEqual(await rawState(runtime), before, 'the backend rolled back');
+    // Control and recovery: the same merge then applies whole.
+    assert.equal((await merge(runtime.images)).applied, true);
+    return {error, after: await rawState(runtime)};
+  }, {create});
+
+  const confirmed = await failedMerge(sql, (original) => coreTransactionFailure(original.message));
+  named('RecordPublicationNotCommittedError')(confirmed.error);
+  assert.ok(!(confirmed.error instanceof BranchConflictError));
+  assert.deepEqual(confirmed.after, complete.after);
+
+  const rollbackFailed = await failedMerge(sql, (original) => coreTransactionFailure(original.message, {rollbackError: new Error('rollback broke')}));
+  named('RecordPublicationOutcomeUnknownError')(rollbackFailed.error);
+
+  const unconfirming = await failedMerge(mock, (original) => coreTransactionFailure(original.message));
+  named('RecordPublicationOutcomeUnknownError')(unconfirming.error);
+});
 
 // The merge observes the target Image frontier once, before it reads anything, and everything it
 // reads, checks and publishes is bound to that observation. So a writer that acts just before

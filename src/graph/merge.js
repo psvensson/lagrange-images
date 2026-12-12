@@ -920,7 +920,8 @@ function mergePlanWorkingDivergence(mergePlan, {leftRecords, rightRecords, worki
 // the frontier the Image has once the record changes before it are published.
 //
 // A conflict of the publication (`VersionConflictError`, `StreamRevisionConflictError`) means the
-// Image moved and nothing was written. `RecordPublicationOutcomeUnknownError` means the
+// Image moved and nothing was written. `RecordPublicationNotCommittedError` means the backend
+// failed and confirms that nothing was written. `RecordPublicationOutcomeUnknownError` means the
 // publication may or may not have been committed.
 async function applyImageMerge({
   images,

@@ -45,4 +45,28 @@ function failingAt(failAt, mode) {
 
 const FAILURE_MODES = Object.freeze(['before the call', 'after the call returned']);
 
-export {FAILURE_MODES, failingAt, instrumented, withMutatingCalls, withTransaction};
+// The shape of the public ApplicationDatabaseError Core throws from transaction(callback), for
+// emulating its envelopes above an adapter: by default the one for a failure that was rolled
+// back (operation 'query', no rollbackError). Emulation only; nothing here is Core.
+function coreTransactionFailure(message, fields = {}) {
+  return Object.assign(new Error(message), {
+    name: 'ApplicationDatabaseError',
+    code: 'DISTRIBUTED_PARTICIPANT_FAILURE',
+    operation: 'query',
+    deferred: false,
+    rollbackError: null,
+    ...fields,
+  });
+}
+
+// Replaces `backend.transaction` while `body` runs so that a transaction which rejects (and, on
+// the backend under it, was rolled back) rejects with `envelope(original)` instead.
+const withRejectionEnvelope = (backend, envelope, body) => withTransaction(
+  backend,
+  (transact, work) => transact(work).catch((original) => { throw envelope(original); }),
+  body,
+);
+
+export {
+  FAILURE_MODES, coreTransactionFailure, failingAt, instrumented, withMutatingCalls, withRejectionEnvelope, withTransaction,
+};

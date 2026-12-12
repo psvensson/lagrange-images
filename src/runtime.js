@@ -22,7 +22,9 @@ import {
   ForeignRuntimeProviderRegistry,
   ForeignRuntimeService,
 } from './foreign-runtime/index.js';
-import {ImageService, RecordPublicationOutcomeUnknownError} from './image/graph-image-service.js';
+import {
+  ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
+} from './image/graph-image-service.js';
 import {
   MethodDictionaryValidationCache,
   SYMMETRIC_SMALLTALK_ID,
@@ -305,7 +307,7 @@ export {
   evaluateImagePartitioningAndIndexing,
   measureComputeNearObjectWorkload,
 } from './graph/workload-benchmark.js';
-export {ImageService, RecordPublicationOutcomeUnknownError};
+export {ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError};
 export * from './execution/executor.js';
 export * from './execution/model.js';
 export * from './language/index.js';

@@ -17,12 +17,15 @@ import {
   forkImageFromBranch,
   getBranch,
   imageResource,
+  mergeBranches,
   objectRef,
   objectResource,
   parseImageResource,
   projectObjectId,
   textValue,
 } from '../src/runtime.js';
+import {inspect} from 'node:util';
+import {failingAt, withMutatingCalls, withTransaction} from './support/backend-transaction-probe.js';
 
 // A branch-head grant is authority over the branch descriptor only (bead lagrange-images-qxga,
 // ADR 0107). The branch diff and merge reconstruct whole Images from their event history, so
@@ -585,3 +588,59 @@ test('a target branch advanced just as the merge publishes refuses the merge wit
     assert.deepEqual({change: state.change, fresh: state.fresh, drop: state.drop}, {change: 'base-change', fresh: null, drop: 'base-drop'});
   });
 });
+
+// The publication's failures other than a conflict carry the backend's own failure as `cause`
+// (ADR 0109). A caller restricted to its grants must not receive backend-derived text, so the
+// authorized seam raises the same class with the same closed fields and no cause, as it already
+// strips the backend's conflicts down to a BranchConflictError.
+for (const [label, {name, inject}] of Object.entries({
+  'an unknown outcome': {
+    name: 'RecordPublicationOutcomeUnknownError',
+    // The backend commits, and its answer is lost.
+    inject: (runtime, body) => withTransaction(runtime.backend, async (transact, work) => {
+      await transact(work);
+      throw new Error('backend detail: node 7 lost the reply for lagrange_images_records');
+    }, body),
+  },
+  'a confirmed non-commit': {
+    name: 'RecordPublicationNotCommittedError',
+    // The backend fails inside the transaction, rolls back, and confirms it.
+    inject: async (runtime, body) => {
+      runtime.backend.confirmsNoCommit = () => true;
+      try {
+        return await withMutatingCalls(runtime.backend, async (operation, call) => {
+          await call();
+          throw new Error('backend detail: node 7 refused lagrange_images_records');
+        }, body);
+      } finally {
+        delete runtime.backend.confirmsNoCommit;
+      }
+    },
+  },
+})) {
+  test(`${label} reaches the authorized caller without the backend's failure`, async () => {
+    const leaks = (error) => /backend detail|node 7|lagrange_images_records/.test(`${inspect(error, {depth: 6})} ${error.stack}`);
+    // Control: the trusted merge raises the class with the backend's failure attached.
+    await withFixture(async (runtime) => {
+      const error = await inject(runtime, () => mergeBranches({
+        images: runtime.images, imageId: MAIN, baseBranch: 'base', sourceBranch: 'feature', sourceImageId: FEATURE, targetBranch: 'main',
+      }).then(() => null, (thrown) => thrown));
+      assert.equal(error?.name, name);
+      assert.match(error.cause.message, /backend detail/);
+      assert.equal(leaks(error), true);
+    });
+    await withFixture(async (runtime) => {
+      const seen = observe(runtime, MERGE_GRANTS);
+      const error = await inject(runtime, () => merge(seen).then(() => null, (thrown) => thrown));
+      assert.equal(error?.name, name);
+      assert.equal(error.cause, undefined);
+      assert.equal(Object.hasOwn(error, 'cause'), false);
+      assert.equal(leaks(error), false, inspect(error, {depth: 6}));
+      // The closed fields stay: which Image, at which frontier, how many changes.
+      assert.equal(error.imageId, MAIN);
+      assert.equal(Number.isSafeInteger(error.expectedFrontier), true);
+      assert.equal(error.changeCount, 4);
+      assert.equal(seen.mutations().length, 1, 'the publication was reached');
+    });
+  });
+}

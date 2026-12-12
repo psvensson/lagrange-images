@@ -443,6 +443,26 @@ class RecordPublicationOutcomeUnknownError extends Error {
   }
 }
 
+// ADR 0109. The publication was NOT committed, confirmed: the backend failed after the
+// publication's first write was issued, with something other than one of its two contract
+// conflicts, and the backend itself establishes that its transaction committed nothing
+// (`confirmsNoCommit`, src/backend/backend-contract.js). The Image holds exactly what it held.
+// Distinct from a conflict, which says the Image moved, and from an unknown outcome, which says
+// nothing can be assumed. `cause` is the backend's failure.
+class RecordPublicationNotCommittedError extends Error {
+  constructor({imageId, expectedFrontier, changeCount}, options = {}) {
+    super(
+      `publishing ${changeCount} record change(s) at frontier ${expectedFrontier} of image ${imageId} `
+      + 'failed and was not committed: the backend confirmed that nothing was written',
+      options,
+    );
+    this.name = 'RecordPublicationNotCommittedError';
+    this.imageId = imageId;
+    this.expectedFrontier = expectedFrontier;
+    this.changeCount = changeCount;
+  }
+}
+
 // Matched by name, never by class identity: an embedder's backend raises its own classes
 // (docs/domain-agent-rules.md).
 const isBackendContractConflict = (error) =>
@@ -617,7 +637,9 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
 
   // Phase 4 — ONE backend transaction, conditional on the frontier and on every stored version.
   // Before the first put is issued nothing can have been written, and a contract conflict aborts
-  // the transaction (ADR 0032): both are refusals. Any other failure leaves the outcome unknown.
+  // the transaction (ADR 0032): both are refusals. Any other failure is a confirmed non-commit
+  // when the backend itself says its transaction committed nothing, and otherwise leaves the
+  // outcome unknown. The service never reads a backend's failure to decide that.
   requireLocalGuardedCreation(service, 'record publication');
   let issued = false;
   let stored;
@@ -629,10 +651,10 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
   } catch (error) {
     if (!issued || isBackendContractConflict(error)) throw error;
     for (const id of byId.keys()) service.locator.invalidate?.(objectRef(imageId, id));
-    throw new RecordPublicationOutcomeUnknownError(
-      {imageId, expectedFrontier, changeCount: staged.length},
-      {cause: error},
-    );
+    const Outcome = service.backend.confirmsNoCommit?.(error) === true
+      ? RecordPublicationNotCommittedError
+      : RecordPublicationOutcomeUnknownError;
+    throw new Outcome({imageId, expectedFrontier, changeCount: staged.length}, {cause: error});
   }
   for (const id of byId.keys()) service.locator.invalidate?.(objectRef(imageId, id));
   return Object.freeze({
@@ -880,6 +902,8 @@ class ImageService {
   // a stored version other than the expected one (VersionConflictError); a frontier other than
   // the expected one, before or inside the transaction (StreamRevisionConflictError). A failure
   // after the first write was issued that is not one of those two conflicts raises
+  // RecordPublicationNotCommittedError when the backend itself confirms that its transaction
+  // committed nothing (the optional backend capability `confirmsNoCommit`), and otherwise
   // RecordPublicationOutcomeUnknownError: the publication may or may not have been committed.
   //
   // A trusted GraphImageService substrate seam: not an authority surface, not a cross-Image
@@ -1007,4 +1031,4 @@ class ImageService {
   }
 }
 
-export {ImageService, RecordPublicationOutcomeUnknownError};
+export {ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError};
