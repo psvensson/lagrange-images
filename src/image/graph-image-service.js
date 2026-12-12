@@ -567,10 +567,16 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
       if (!live) {
         throw new TypeError(`record not found for ${action === 'remove' ? 'sweep' : 'update'}: ${imageId}/${id}`);
       }
-      // A change of kind is refused by the single-record owner below (`validateCandidateRecord`
-      // with the stored record), as in every single-record put.
-      if (action === 'update' && !REPLACEABLE_RECORD_KINDS.has(candidate.kind)) {
-        throw new TypeError(`a stored ${candidate.kind} record is never replaced: ${imageId}/${id}`);
+      if (action === 'update') {
+        // An update never changes what kind of record an id names. The single-record owner
+        // refuses that only for a lexical-environment candidate, so an Object written over a
+        // stored Shape or lexical environment is refused here.
+        if (current.kind !== candidate.kind) {
+          throw new TypeError(`record already exists with another kind: ${imageId}/${id}`);
+        }
+        if (!REPLACEABLE_RECORD_KINDS.has(candidate.kind)) {
+          throw new TypeError(`a stored ${candidate.kind} record is never replaced: ${imageId}/${id}`);
+        }
       }
       if (current._version !== entry.expectedVersion) throw conflict(entry.expectedVersion);
       if (action === 'update') {

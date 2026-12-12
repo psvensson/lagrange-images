@@ -366,6 +366,46 @@ for (const [backendName, create] of BACKENDS) {
     });
   });
 
+  test(`${backendName}: an update never changes the kind of a stored record`, async () => {
+    await withImage(create, async ({backend, images}) => {
+      await images.putShape(IMAGE, {id: 'spare-shape', slots: []});
+      await images.putLexicalEnvironment(IMAGE, {id: 'env', bindings: {}});
+      const version = async (id) => (await backend.get(records(IMAGE), id))._version;
+      const environment = (id) => ({kind: 'lexical-environment', id, bindings: {}});
+      // Stored kind, then the candidate of another kind. Only Objects and lexical environments
+      // are ever replaced, so these are all the kind changes an update could otherwise make.
+      const refused = [
+        ['spare-shape', numbered('spare-shape', 5)],
+        // The Shape other Objects are made of, by an Object that names it as its own Shape.
+        ['shape', numbered('shape', 5)],
+        ['env', numbered('env', 5)],
+        ['a', environment('a')],
+        ['spare-shape', environment('spare-shape')],
+      ];
+      const before = await storedState(backend);
+      const frontier = await images.frontier(IMAGE);
+      for (const [id, candidate] of refused) {
+        // eslint-disable-next-line no-await-in-loop
+        await assert.rejects(
+          images.publishRecordChangesAtFrontier(IMAGE, [{update: candidate, expectedVersion: await version(id)}], frontier),
+          (error) => error instanceof TypeError && /record already exists with another kind/.test(error.message),
+          `${candidate.kind} over the stored record ${id}`,
+        );
+        // eslint-disable-next-line no-await-in-loop
+        assert.deepEqual(await storedState(backend), before, `${candidate.kind} over ${id}`);
+      }
+      // Controls: the same updates within the kind are published.
+      const result = await images.publishRecordChangesAtFrontier(IMAGE, [
+        {update: numbered('a', 5), expectedVersion: await version('a')},
+        {update: environment('env'), expectedVersion: await version('env')},
+      ], frontier);
+      assert.deepEqual(result.records.map(({id, kind, _version}) => ({id, kind, _version})), [
+        {id: 'a', kind: 'object', _version: 2},
+        {id: 'env', kind: 'lexical-environment', _version: 2},
+      ]);
+    });
+  });
+
   test(`${backendName}: a publication on an Image with peer topology is refused before any effect`, async () => {
     await withImage(create, async ({backend, images, frontier, changes, before}) => {
       const peer = new MockBackend();
