@@ -398,6 +398,18 @@ guarantee across existing, missing, and dangling definitions), and delegates sem
 locator to the backing native Smalltalk class, which the caller can browse through
 `authorizedDescribeSmalltalkClass` under that class's own grant.
 
+The same module holds the authorized install and replace seams (ADR 0111). They accept only
+`common-lisp/namespace/v1`, and the installer describes the whole program before its first write:
+
+```text
+install program   object/write on the namespace object, then common-lisp-definition/write on every
+                  definition the install would overwrite, in canonical (kind, name) order
+install system    object/write on the namespace object and common-lisp-definition/write on the
+                  system, then the program demands for each component before it is installed
+replace           object/write on the namespace object and common-lisp-definition/write on the named
+                  position; the source must define exactly that definition after package resolution
+```
+
 ## Authorized native Smalltalk method replacement
 
 `src/language/smalltalk-authorized-method-replacement.js` (ADR 0088, bead lagrange-images-qax slice C2,

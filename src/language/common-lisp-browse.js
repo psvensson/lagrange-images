@@ -87,6 +87,39 @@ const writeDemand = (imageId, objectId) => ({
   resource: objectResource(imageId, objectId),
 });
 
+// INSTALL AND REPLACE (ADR 0111). The Common Lisp owner writes every definition into the namespace
+// object COMMON_LISP_NAMESPACE_ID, so that is the only namespace these seams accept and demand
+// `object/write` on. A package namespace is a view of that namespace's `PKG::NAME` entries, not a
+// second place to install into: its definitions are named `PKG::NAME` in the Common Lisp namespace.
+function assertInstallNamespace(namespaceId, label) {
+  if (namespaceId !== COMMON_LISP_NAMESPACE_ID) {
+    throw new TypeError(
+      `${label} writes definitions into the Common Lisp namespace ${COMMON_LISP_NAMESPACE_ID}; `
+      + 'namespaceId must name that namespace',
+    );
+  }
+}
+
+function compareText(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// The demands an install plan needs beyond the namespace write. The owner calls this with its plan
+// after it has expanded the whole program and before it writes anything, so a refusal here leaves
+// the image as it was. Every definition the install would overwrite needs the same
+// `common-lisp-definition/write` the replace seam demands, in canonical (kind, name) order.
+function requireInstallPlan(require, imageId, namespaceId, plan) {
+  const redefined = [...plan.redefines].sort(
+    (a, b) => compareText(String(a.kind), String(b.kind)) || compareText(a.name, b.name),
+  );
+  for (const {kind, name} of redefined) {
+    require({
+      operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+      resource: commonLispDefinitionResource(imageId, kind, name, {namespaceId}),
+    });
+  }
+}
+
 async function authorizedDescribeCommonLispNamespace({
   images,
   imageId,
@@ -380,6 +413,7 @@ async function authorizedInstallCommonLispProgram({
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(namespaceId, 'namespaceId');
+  assertInstallNamespace(namespaceId, 'authorizedInstallCommonLispProgram');
   assertRequire(require, 'authorizedInstallCommonLispProgram');
   const parsedForms = typeof source === 'string'
     ? readCommonLispSource(requiredText(source, 'authorizedInstallCommonLispProgram source'))
@@ -399,6 +433,7 @@ async function authorizedInstallCommonLispProgram({
     imageId,
     source: parsedForms,
     lane,
+    admit: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
   });
 
   return Object.freeze({
@@ -429,6 +464,7 @@ async function authorizedInstallCommonLispSystem({
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(namespaceId, 'namespaceId');
+  assertInstallNamespace(namespaceId, 'authorizedInstallCommonLispSystem');
   requiredText(asdSource, 'authorizedInstallCommonLispSystem asdSource');
   assertRequire(require, 'authorizedInstallCommonLispSystem');
 
@@ -450,6 +486,7 @@ async function authorizedInstallCommonLispSystem({
     systems,
     systemName: sysDef.name,
     lane,
+    admit: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
   });
 
   return Object.freeze({
@@ -574,6 +611,7 @@ async function authorizedReplaceCommonLispDefinition({
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(namespaceId, 'namespaceId');
+  assertInstallNamespace(namespaceId, 'authorizedReplaceCommonLispDefinition');
   const validKind = assertCommonLispDefinitionKind(
     kind,
     'authorizedReplaceCommonLispDefinition kind',
@@ -615,6 +653,24 @@ async function authorizedReplaceCommonLispDefinition({
     imageId,
     source: forms,
     lane,
+    admit: (plan) => {
+      // The form must define the demanded definition and nothing else. The owner names what the
+      // source defines after package resolution, so `(defun vault::fee ...)` is VAULT::FEE, not FEE.
+      const [defined, ...others] = plan.definitions;
+      if (others.length > 0 || defined?.kind !== validKind || defined?.name !== canonicalName) {
+        throw new SyntaxError(
+          `Common Lisp ${validKind} replacement form defines `
+          + `${plan.definitions.map((d) => `${d.kind} ${d.name}`).join(', ') || 'nothing'}, `
+          + `expected ${validKind} ${canonicalName}`,
+        );
+      }
+      // That definition's write was demanded above, before the existence read. Anything else the
+      // form would overwrite (a generated function landing on another definition) is demanded here.
+      requireInstallPlan(require, imageId, namespaceId, {
+        ...plan,
+        redefines: plan.redefines.filter((d) => d.kind !== validKind || d.name !== canonicalName),
+      });
+    },
   });
 
   return Object.freeze({

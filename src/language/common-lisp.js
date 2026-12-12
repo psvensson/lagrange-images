@@ -1,5 +1,6 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
 import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {TupleSet} from '../support/tuple-map.js';
 import {LAGRANGE_CODE_V2} from '../code/lagrange-code-v1.js';
 import {CompilationService, createDefaultCodeCompilerRegistry} from '../compilation/index.js';
 import {NEUTRAL_EXPRESSION_V2} from '../execution/neutral-expression-v1.js';
@@ -19,6 +20,7 @@ import {
   textValue,
 } from '../value/index.js';
 import {installWasmV1BlockTree} from '../wasm/tree-installer-v1.js';
+import {COMMON_LISP_DEFINITION_KIND} from './common-lisp-definition-resource.js';
 import {installSmalltalkAllocationProtocol} from './smalltalk-allocation.js';
 import {
   assertMethodLane,
@@ -9660,6 +9662,144 @@ function parseTopLevelDefvar(form) {
   };
 }
 
+// The function position a top-level DEFUN form writes: its namespace name, and the reader when the
+// name is (SETF reader). One decision, shared by the install plan and the binding pre-seed.
+function topLevelDefunName(form) {
+  const nameSpec = form.elements[1];
+  const setfReader = parseSetfFunctionName(nameSpec);
+  const fnName = setfReader
+    ? canonicalSetfFunctionName(setfReader)
+    : nameSpec?.kind === 'symbol'
+      ? nameSpec.name
+      : null;
+  return {setfReader, fnName};
+}
+
+function isTopLevelDefunForm(form) {
+  return form?.kind === 'list' && form.elements[0]?.kind === 'symbol' && form.elements[0].name === 'DEFUN';
+}
+
+// Which definition a namespace binding currently holds, by the binding id its owner minted. The
+// namespace maps one name to one binding, so a function and a variable of the same name share an
+// entry: writing either one rebinds whatever the entry holds.
+const COMMON_LISP_DEFINITION_KIND_BY_BINDING_PREFIX = Object.freeze([
+  ['common-lisp/function-binding/', COMMON_LISP_DEFINITION_KIND.FUNCTION],
+  ['common-lisp/variable-binding/', COMMON_LISP_DEFINITION_KIND.VARIABLE],
+  ['common-lisp/macro-binding/', COMMON_LISP_DEFINITION_KIND.MACRO],
+  ['common-lisp/struct-binding/', COMMON_LISP_DEFINITION_KIND.STRUCT],
+  ['common-lisp/class-binding/', COMMON_LISP_DEFINITION_KIND.CLASS],
+  ['common-lisp/generic-binding/', COMMON_LISP_DEFINITION_KIND.GENERIC],
+]);
+
+function definitionKindOfBinding(bindingRef) {
+  const bindingId = bindingRef?.objectId ?? '';
+  for (const [prefix, kind] of COMMON_LISP_DEFINITION_KIND_BY_BINDING_PREFIX) {
+    if (bindingId.startsWith(prefix)) return kind;
+  }
+  return null;
+}
+
+// The functions a DEFSTRUCT, DEFCLASS or generic definition generates. They belong to that
+// definition: reinstalling it rewrites them under its own position.
+function generatedFunctionNames(owner, definition, classes) {
+  const forms = owner.kind === COMMON_LISP_DEFINITION_KIND.STRUCT
+    ? buildDefstructProgramForms(definition)
+    : owner.kind === COMMON_LISP_DEFINITION_KIND.CLASS
+      ? buildDefclassProgramForms(definition)
+      : buildDefgenericProgramForms(definition, classes);
+  const names = new Set();
+  for (const form of forms) {
+    if (!isTopLevelDefunForm(form)) continue;
+    const {fnName} = topLevelDefunName(form);
+    if (fnName) names.add(fnName);
+  }
+  return names;
+}
+
+// The marker for a generated function no single definition owns (the MAKE-INSTANCE dispatcher over
+// the whole class table).
+const GENERATED_BY_THE_INSTALLER = Object.freeze({kind: null, name: null});
+
+// What a program install is about to do, decided from the expanded program and the namespace as it
+// stands, before the install writes or runs anything (ADR 0111).
+//
+//   definitions  the definitions the source itself defines, after package resolution and macro
+//                expansion: {kind, name}, each once. Functions a DEFSTRUCT, DEFCLASS or generic
+//                generates are not listed; they ride with the definition that generates them.
+//   redefines    the definitions already in the namespace that the install would overwrite:
+//                {kind, name}, each once, named by what the namespace entry holds today. `kind` is
+//                null when the entry holds a binding the definition vocabulary cannot name.
+//
+// A generated function is not a redefinition when the same definition, as installed today, already
+// generates it. A generated function that collides with any other existing definition is.
+function describeCommonLispProgramInstall({
+  forms,
+  written,
+  generatedFormOwner,
+  definedBefore,
+  namespaceEntries,
+}) {
+  const definitions = [];
+  const defined = new TupleSet(2);
+  const define = (kind, name) => {
+    if (defined.has([kind, name])) return;
+    defined.add([kind, name]);
+    definitions.push(Object.freeze({kind, name}));
+  };
+  const redefines = [];
+  const overwritten = new Set();
+  const overwrite = (entry, name) => {
+    const existing = namespaceEntries.get(entry);
+    if (!existing || overwritten.has(entry)) return;
+    overwritten.add(entry);
+    redefines.push(Object.freeze({kind: definitionKindOfBinding(existing), name}));
+  };
+  const generatedBefore = new Map();
+  const alreadyGenerated = (owner, fnName) => {
+    if (owner === GENERATED_BY_THE_INSTALLER) return true;
+    const previous = definedBefore[owner.kind][owner.name];
+    if (!previous) return false;
+    if (!generatedBefore.has(owner)) {
+      generatedBefore.set(
+        owner,
+        generatedFunctionNames(owner, previous, definedBefore[COMMON_LISP_DEFINITION_KIND.CLASS]),
+      );
+    }
+    return generatedBefore.get(owner).has(fnName);
+  };
+
+  for (const {kind, name, entry} of written) {
+    define(kind, name);
+    overwrite(entry, name);
+  }
+  for (const form of forms) {
+    if (isTopLevelDefunForm(form)) {
+      const {fnName} = topLevelDefunName(form);
+      if (!fnName) continue;
+      const owner = generatedFormOwner.get(form) ?? null;
+      if (!owner) define(COMMON_LISP_DEFINITION_KIND.FUNCTION, fnName);
+      if (owner && alreadyGenerated(owner, fnName)) continue;
+      overwrite(fnName, fnName);
+      continue;
+    }
+    const defvar = parseTopLevelDefvar(form);
+    if (!defvar) continue;
+    define(COMMON_LISP_DEFINITION_KIND.VARIABLE, defvar.name);
+    // DEFVAR keeps the value of a bound variable. Under a package-qualified name it still
+    // republishes that value through the package entry, which rebinds whatever else holds it.
+    const keepsBinding = defvar.kind === 'DEFVAR' && (
+      !defvar.name.includes('::')
+      || definitionKindOfBinding(namespaceEntries.get(defvar.name)) === COMMON_LISP_DEFINITION_KIND.VARIABLE
+    );
+    if (!keepsBinding) overwrite(defvar.name, defvar.name);
+  }
+
+  return Object.freeze({
+    definitions: Object.freeze(definitions),
+    redefines: Object.freeze(redefines),
+  });
+}
+
 async function installCommonLispProgram({
   images,
   compilation = null,
@@ -9668,11 +9808,15 @@ async function installCommonLispProgram({
   source,
   lane = 'neutral',
   skipRuntimeEnsure = false,
+  admit = null,
 } = {}) {
   const effectiveImages = images ?? runtime?.images;
   const effectiveCompilation = resolveCompilation(effectiveImages, compilation ?? runtime?.compilation ?? null);
   requiredText(imageId, 'image id');
   assertMethodLane(lane);
+  if (admit !== null && typeof admit !== 'function') {
+    throw new TypeError('installCommonLispProgram admit must be a function of the install plan');
+  }
 
   if (!skipRuntimeEnsure) {
     await installCommonLispRuntime({
@@ -9689,6 +9833,19 @@ async function installCommonLispProgram({
 
   // Expand any top-level DEFPACKAGE, IN-PACKAGE, DEFMACRO, DEFSETF, DEFSTRUCT, DEFCLASS, DEFGENERIC, and DEFMETHOD
   // forms first so subsequent DEFUNs and expressions in the same program can use them immediately.
+  //
+  // The expansion only decides (ADR 0111). It updates the in-memory compile context, records in
+  // `written` the namespace positions the program defines, and queues every write in `effects`, in
+  // source order. Nothing is written until the whole program is expanded and, where the caller
+  // supplied `admit`, the plan is admitted.
+  const effects = [];
+  const written = [];
+  const generatedFormOwner = new Map();
+  const definedBefore = Object.freeze({
+    [COMMON_LISP_DEFINITION_KIND.STRUCT]: {...compileContext.structs},
+    [COMMON_LISP_DEFINITION_KIND.CLASS]: {...compileContext.classes},
+    [COMMON_LISP_DEFINITION_KIND.GENERIC]: {...compileContext.generics},
+  });
   const expandedTopForms = [];
   const macros = {};
   const structs = {};
@@ -9713,33 +9870,35 @@ async function installCommonLispProgram({
         exports: [...new Set([...(prevPkg?.exports ?? []), ...defpkg.exports])],
       });
       const serialized = JSON.stringify(mergedPkg);
-      await ensureCodeArtifact(effectiveImages, imageId, {
-        id: commonLispPackageArtifactId(mergedPkg.name, serialized),
-        languageId: COMMON_LISP_ID,
-        representation: COMMON_LISP_PACKAGE_V0,
-        content: textValue(serialized),
-        metadata: {commonLisp: 'defpackage', packageName: mergedPkg.name},
-      });
-      await ensureGlobalBindingInNamespace({
-        images: effectiveImages,
-        imageId,
-        namespaceId: COMMON_LISP_NAMESPACE_ID,
-        name: `%PACKAGE:${mergedPkg.name}`,
-        bindingId: commonLispPackageBindingId(mergedPkg.name),
-        value: textValue(serialized),
-      });
-      const pkgNsId = commonLispPackageNamespaceId(mergedPkg.name);
-      const existingPkgNs = await findNamespace({images: effectiveImages, imageId, namespaceId: pkgNsId});
-      if (!existingPkgNs) {
-        await createNamespace({
-          images: effectiveImages,
-          imageId,
-          namespaceId: pkgNsId,
-          parent: COMMON_LISP_NAMESPACE_ID,
-        });
-      }
       compileContext.packages[mergedPkg.name] = mergedPkg;
       packages[mergedPkg.name] = mergedPkg;
+      effects.push(async () => {
+        await ensureCodeArtifact(effectiveImages, imageId, {
+          id: commonLispPackageArtifactId(mergedPkg.name, serialized),
+          languageId: COMMON_LISP_ID,
+          representation: COMMON_LISP_PACKAGE_V0,
+          content: textValue(serialized),
+          metadata: {commonLisp: 'defpackage', packageName: mergedPkg.name},
+        });
+        await ensureGlobalBindingInNamespace({
+          images: effectiveImages,
+          imageId,
+          namespaceId: COMMON_LISP_NAMESPACE_ID,
+          name: `%PACKAGE:${mergedPkg.name}`,
+          bindingId: commonLispPackageBindingId(mergedPkg.name),
+          value: textValue(serialized),
+        });
+        const pkgNsId = commonLispPackageNamespaceId(mergedPkg.name);
+        const existingPkgNs = await findNamespace({images: effectiveImages, imageId, namespaceId: pkgNsId});
+        if (!existingPkgNs) {
+          await createNamespace({
+            images: effectiveImages,
+            imageId,
+            namespaceId: pkgNsId,
+            parent: COMMON_LISP_NAMESPACE_ID,
+          });
+        }
+      });
       continue;
     }
 
@@ -9785,233 +9944,107 @@ async function installCommonLispProgram({
     const rmDesc = parseTopLevelReaderMacroForm(rawForm);
     if (rmDesc) {
       const serialized = JSON.stringify(rmDesc);
-      await ensureCodeArtifact(effectiveImages, imageId, {
-        id: commonLispReaderMacroArtifactId(rmDesc.key, serialized),
-        languageId: COMMON_LISP_ID,
-        representation: COMMON_LISP_READER_MACRO_V0,
-        content: textValue(serialized),
-        metadata: {commonLisp: 'reader-macro', key: rmDesc.key},
-      });
-      await ensureGlobalBindingInNamespace({
-        images: effectiveImages,
-        imageId,
-        namespaceId: COMMON_LISP_NAMESPACE_ID,
-        name: `%READER-MACRO:${rmDesc.key}`,
-        bindingId: commonLispReaderMacroBindingId(rmDesc.key),
-        value: textValue(serialized),
-      });
       compileContext.readerMacros[rmDesc.key] = rmDesc;
       readerMacros[rmDesc.key] = rmDesc;
+      effects.push(async () => {
+        await ensureCodeArtifact(effectiveImages, imageId, {
+          id: commonLispReaderMacroArtifactId(rmDesc.key, serialized),
+          languageId: COMMON_LISP_ID,
+          representation: COMMON_LISP_READER_MACRO_V0,
+          content: textValue(serialized),
+          metadata: {commonLisp: 'reader-macro', key: rmDesc.key},
+        });
+        await ensureGlobalBindingInNamespace({
+          images: effectiveImages,
+          imageId,
+          namespaceId: COMMON_LISP_NAMESPACE_ID,
+          name: `%READER-MACRO:${rmDesc.key}`,
+          bindingId: commonLispReaderMacroBindingId(rmDesc.key),
+          value: textValue(serialized),
+        });
+      });
       continue;
     }
 
     const defsetf = parseTopLevelDefsetf(rawForm);
     if (defsetf) {
       const serialized = JSON.stringify(defsetf);
-      await ensureCodeArtifact(effectiveImages, imageId, {
-        id: commonLispSetfArtifactId(defsetf.name, serialized),
-        languageId: COMMON_LISP_ID,
-        representation: COMMON_LISP_SETF_V0,
-        content: textValue(serialized),
-        metadata: {commonLisp: 'defsetf', accessFn: defsetf.name},
-      });
-      await ensureGlobalBindingInNamespace({
-        images: effectiveImages,
-        imageId,
-        namespaceId: COMMON_LISP_NAMESPACE_ID,
-        name: `%SETF:${defsetf.name}`,
-        bindingId: commonLispSetfBindingId(defsetf.name),
-        value: textValue(serialized),
-      });
-      if (defsetf.name.includes('::')) {
-        const [pkgPart, bare] = defsetf.name.split('::');
+      compileContext.setfExpanders[defsetf.name] = defsetf;
+      setfExpanders[defsetf.name] = defsetf;
+      effects.push(async () => {
+        await ensureCodeArtifact(effectiveImages, imageId, {
+          id: commonLispSetfArtifactId(defsetf.name, serialized),
+          languageId: COMMON_LISP_ID,
+          representation: COMMON_LISP_SETF_V0,
+          content: textValue(serialized),
+          metadata: {commonLisp: 'defsetf', accessFn: defsetf.name},
+        });
         await ensureGlobalBindingInNamespace({
           images: effectiveImages,
           imageId,
-          namespaceId: commonLispPackageNamespaceId(pkgPart),
-          name: `%SETF:${bare}`,
+          namespaceId: COMMON_LISP_NAMESPACE_ID,
+          name: `%SETF:${defsetf.name}`,
           bindingId: commonLispSetfBindingId(defsetf.name),
           value: textValue(serialized),
         });
-      }
-      compileContext.setfExpanders[defsetf.name] = defsetf;
-      setfExpanders[defsetf.name] = defsetf;
+        if (defsetf.name.includes('::')) {
+          const [pkgPart, bare] = defsetf.name.split('::');
+          await ensureGlobalBindingInNamespace({
+            images: effectiveImages,
+            imageId,
+            namespaceId: commonLispPackageNamespaceId(pkgPart),
+            name: `%SETF:${bare}`,
+            bindingId: commonLispSetfBindingId(defsetf.name),
+            value: textValue(serialized),
+          });
+        }
+      });
       continue;
     }
 
     const defmacro = parseTopLevelDefmacro(rawForm);
     if (defmacro) {
       const serialized = JSON.stringify(defmacro);
-      await ensureCodeArtifact(effectiveImages, imageId, {
-        id: commonLispMacroArtifactId(defmacro.name, serialized),
-        languageId: COMMON_LISP_ID,
-        representation: COMMON_LISP_MACRO_V0,
-        content: textValue(serialized),
-        metadata: {commonLisp: 'defmacro', macroName: defmacro.name},
+      compileContext.macros[defmacro.name] = defmacro;
+      macros[defmacro.name] = defmacro;
+      written.push({
+        kind: COMMON_LISP_DEFINITION_KIND.MACRO,
+        name: defmacro.name,
+        entry: `%MACRO:${defmacro.name}`,
       });
-      await ensureGlobalBindingInNamespace({
-        images: effectiveImages,
-        imageId,
-        namespaceId: COMMON_LISP_NAMESPACE_ID,
-        name: `%MACRO:${defmacro.name}`,
-        bindingId: commonLispMacroBindingId(defmacro.name),
-        value: textValue(serialized),
-      });
-      if (defmacro.name.includes('::')) {
-        const [pkgPart, bare] = defmacro.name.split('::');
+      effects.push(async () => {
+        await ensureCodeArtifact(effectiveImages, imageId, {
+          id: commonLispMacroArtifactId(defmacro.name, serialized),
+          languageId: COMMON_LISP_ID,
+          representation: COMMON_LISP_MACRO_V0,
+          content: textValue(serialized),
+          metadata: {commonLisp: 'defmacro', macroName: defmacro.name},
+        });
         await ensureGlobalBindingInNamespace({
           images: effectiveImages,
           imageId,
-          namespaceId: commonLispPackageNamespaceId(pkgPart),
-          name: `%MACRO:${bare}`,
+          namespaceId: COMMON_LISP_NAMESPACE_ID,
+          name: `%MACRO:${defmacro.name}`,
           bindingId: commonLispMacroBindingId(defmacro.name),
           value: textValue(serialized),
         });
-      }
-      compileContext.macros[defmacro.name] = defmacro;
-      macros[defmacro.name] = defmacro;
+        if (defmacro.name.includes('::')) {
+          const [pkgPart, bare] = defmacro.name.split('::');
+          await ensureGlobalBindingInNamespace({
+            images: effectiveImages,
+            imageId,
+            namespaceId: commonLispPackageNamespaceId(pkgPart),
+            name: `%MACRO:${bare}`,
+            bindingId: commonLispMacroBindingId(defmacro.name),
+            value: textValue(serialized),
+          });
+        }
+      });
       continue;
     }
 
     const defstruct = parseTopLevelDefstruct(rawForm, compileContext.structs);
     if (defstruct) {
-      const superclassRef = defstruct.parentClassName
-        ? objectRef(imageId, `smalltalk/class/${defstruct.parentClassName}`)
-        : kernel.objectClass;
-      const structSlotDefaults = {};
-      for (const s of defstruct.localSlots) {
-        const df = s.defaultForm ?? NIL_NODE;
-        if (isNilSymbol(df)) {
-          structSlotDefaults[s.varName] = kernel.nil;
-        } else if (isTSymbol(df)) {
-          structSlotDefaults[s.varName] = await ensureInternedSymbol(effectiveImages, imageId, 'T');
-        } else if (df.kind === 'integer') {
-          structSlotDefaults[s.varName] = integerValue(BigInt(df.value));
-        } else if (df.kind === 'string') {
-          structSlotDefaults[s.varName] = textValue(df.value);
-        } else if (df.kind === 'symbol' && df.keyword) {
-          structSlotDefaults[s.varName] = await ensureInternedSymbol(
-            effectiveImages,
-            imageId,
-            df.spelling || df.name,
-          );
-        } else if (
-          df.kind === 'list'
-          && df.elements.length === 2
-          && df.elements[0]?.kind === 'symbol'
-          && df.elements[0].name === 'QUOTE'
-          && df.elements[1]?.kind === 'symbol'
-        ) {
-          structSlotDefaults[s.varName] = await ensureInternedSymbol(
-            effectiveImages,
-            imageId,
-            df.elements[1].spelling || df.elements[1].name,
-          );
-        } else if (runtime?.invocations && runtime?.executor) {
-          const initBlock = await installCommonLispBlock({
-            images: effectiveImages,
-            compilation: effectiveCompilation,
-            imageId,
-            source: [df],
-            lane,
-            compileContext,
-          });
-          const activation = await runtime.invocations.invokeBlock(
-            objectRef(imageId, initBlock.block.id),
-            [],
-          );
-          structSlotDefaults[s.varName] = await runtime.executor.execute(activation);
-        } else {
-          structSlotDefaults[s.varName] = kernel.nil;
-        }
-      }
-      const {classRef, migrationReceipt: structMigrationReceipt = null} = await ensureClassFromDeclaration({
-        images: effectiveImages,
-        imageId,
-        name: defstruct.className,
-        superclassRef,
-        instanceVariables: defstruct.localSlots.map((s) => s.varName),
-        allowShapeEvolution: true,
-        defaultSlotValues: structSlotDefaults,
-        defaultSlotValue: kernel.nil,
-      });
-      await publishSmalltalkClassGlobals({
-        images: effectiveImages,
-        imageId,
-        names: [defstruct.className],
-      });
-      const slotMethods = [];
-      for (const s of defstruct.localSlots) {
-        slotMethods.push({selector: s.varName, source: `[ ^ ${s.varName} ]`});
-        slotMethods.push({selector: `${s.varName}:`, source: `[ :v | ${s.varName} := v. ^ self ]`});
-      }
-      slotMethods.push({
-        selector: `isClStruct_${defstruct.name}`,
-        source: '[ ^ self ]',
-      });
-      slotMethods.push({
-        selector: `isClClass_${defstruct.name}`,
-        source: '[ ^ self ]',
-      });
-      slotMethods.push({
-        selector: 'clTypeName',
-        source: `[ ^ '${defstruct.name}' ]`,
-      });
-      await reconcileMethodsFromSource({
-        images: effectiveImages,
-        compilation: effectiveCompilation,
-        imageId,
-        lane,
-        classRef,
-        methods: slotMethods,
-      });
-      await reconcileMethodsFromSource({
-        images: effectiveImages,
-        compilation: effectiveCompilation,
-        imageId,
-        lane,
-        classRef: objectRef(imageId, `smalltalk/metaclass/${defstruct.className}`),
-        methods: [{selector: 'clClassName', source: `[ ^ '${defstruct.name}' ]`}],
-      });
-      await reconcileMethodsFromSource({
-        images: effectiveImages,
-        compilation: effectiveCompilation,
-        imageId,
-        lane,
-        classRef: kernel.objectClass,
-        methods: [
-          {selector: `isClStruct_${defstruct.name}`, source: '[ ^ nil ]'},
-          {selector: `isClClass_${defstruct.name}`, source: '[ ^ nil ]'},
-        ],
-      });
-
-      const serialized = JSON.stringify(defstruct);
-      await ensureCodeArtifact(effectiveImages, imageId, {
-        id: commonLispStructArtifactId(defstruct.name, serialized),
-        languageId: COMMON_LISP_ID,
-        representation: COMMON_LISP_STRUCT_V0,
-        content: textValue(serialized),
-        metadata: {commonLisp: 'defstruct', structName: defstruct.name, className: defstruct.className},
-      });
-      await ensureGlobalBindingInNamespace({
-        images: effectiveImages,
-        imageId,
-        namespaceId: COMMON_LISP_NAMESPACE_ID,
-        name: `%STRUCT:${defstruct.name}`,
-        bindingId: commonLispStructBindingId(defstruct.name),
-        value: textValue(serialized),
-      });
-      if (defstruct.name.includes('::')) {
-        const [pkgPart, bare] = defstruct.name.split('::');
-        await ensureGlobalBindingInNamespace({
-          images: effectiveImages,
-          imageId,
-          namespaceId: commonLispPackageNamespaceId(pkgPart),
-          name: `%STRUCT:${bare}`,
-          bindingId: commonLispStructBindingId(defstruct.name),
-          value: textValue(serialized),
-        });
-      }
       compileContext.structs[defstruct.name] = defstruct;
       compileContext.globals[defstruct.className] = `smalltalk/global-binding/${defstruct.className}`;
       if (defstruct.constructorName) {
@@ -10020,162 +10053,311 @@ async function installCommonLispProgram({
           struct: defstruct,
         };
       }
-      structs[defstruct.name] = Object.freeze({...defstruct, classRef, migrationReceipt: structMigrationReceipt});
-      expandedTopForms.push(...buildDefstructProgramForms(defstruct));
+      const structOwner = Object.freeze({kind: COMMON_LISP_DEFINITION_KIND.STRUCT, name: defstruct.name});
+      written.push({...structOwner, entry: `%STRUCT:${defstruct.name}`});
+      const structForms = buildDefstructProgramForms(defstruct);
+      for (const generated of structForms) generatedFormOwner.set(generated, structOwner);
+      expandedTopForms.push(...structForms);
+      effects.push(async () => {
+        const superclassRef = defstruct.parentClassName
+          ? objectRef(imageId, `smalltalk/class/${defstruct.parentClassName}`)
+          : kernel.objectClass;
+        const structSlotDefaults = {};
+        for (const s of defstruct.localSlots) {
+          const df = s.defaultForm ?? NIL_NODE;
+          if (isNilSymbol(df)) {
+            structSlotDefaults[s.varName] = kernel.nil;
+          } else if (isTSymbol(df)) {
+            structSlotDefaults[s.varName] = await ensureInternedSymbol(effectiveImages, imageId, 'T');
+          } else if (df.kind === 'integer') {
+            structSlotDefaults[s.varName] = integerValue(BigInt(df.value));
+          } else if (df.kind === 'string') {
+            structSlotDefaults[s.varName] = textValue(df.value);
+          } else if (df.kind === 'symbol' && df.keyword) {
+            structSlotDefaults[s.varName] = await ensureInternedSymbol(
+              effectiveImages,
+              imageId,
+              df.spelling || df.name,
+            );
+          } else if (
+            df.kind === 'list'
+            && df.elements.length === 2
+            && df.elements[0]?.kind === 'symbol'
+            && df.elements[0].name === 'QUOTE'
+            && df.elements[1]?.kind === 'symbol'
+          ) {
+            structSlotDefaults[s.varName] = await ensureInternedSymbol(
+              effectiveImages,
+              imageId,
+              df.elements[1].spelling || df.elements[1].name,
+            );
+          } else if (runtime?.invocations && runtime?.executor) {
+            const initBlock = await installCommonLispBlock({
+              images: effectiveImages,
+              compilation: effectiveCompilation,
+              imageId,
+              source: [df],
+              lane,
+              compileContext,
+            });
+            const activation = await runtime.invocations.invokeBlock(
+              objectRef(imageId, initBlock.block.id),
+              [],
+            );
+            structSlotDefaults[s.varName] = await runtime.executor.execute(activation);
+          } else {
+            structSlotDefaults[s.varName] = kernel.nil;
+          }
+        }
+        const {classRef, migrationReceipt: structMigrationReceipt = null} = await ensureClassFromDeclaration({
+          images: effectiveImages,
+          imageId,
+          name: defstruct.className,
+          superclassRef,
+          instanceVariables: defstruct.localSlots.map((s) => s.varName),
+          allowShapeEvolution: true,
+          defaultSlotValues: structSlotDefaults,
+          defaultSlotValue: kernel.nil,
+        });
+        await publishSmalltalkClassGlobals({
+          images: effectiveImages,
+          imageId,
+          names: [defstruct.className],
+        });
+        const slotMethods = [];
+        for (const s of defstruct.localSlots) {
+          slotMethods.push({selector: s.varName, source: `[ ^ ${s.varName} ]`});
+          slotMethods.push({selector: `${s.varName}:`, source: `[ :v | ${s.varName} := v. ^ self ]`});
+        }
+        slotMethods.push({
+          selector: `isClStruct_${defstruct.name}`,
+          source: '[ ^ self ]',
+        });
+        slotMethods.push({
+          selector: `isClClass_${defstruct.name}`,
+          source: '[ ^ self ]',
+        });
+        slotMethods.push({
+          selector: 'clTypeName',
+          source: `[ ^ '${defstruct.name}' ]`,
+        });
+        await reconcileMethodsFromSource({
+          images: effectiveImages,
+          compilation: effectiveCompilation,
+          imageId,
+          lane,
+          classRef,
+          methods: slotMethods,
+        });
+        await reconcileMethodsFromSource({
+          images: effectiveImages,
+          compilation: effectiveCompilation,
+          imageId,
+          lane,
+          classRef: objectRef(imageId, `smalltalk/metaclass/${defstruct.className}`),
+          methods: [{selector: 'clClassName', source: `[ ^ '${defstruct.name}' ]`}],
+        });
+        await reconcileMethodsFromSource({
+          images: effectiveImages,
+          compilation: effectiveCompilation,
+          imageId,
+          lane,
+          classRef: kernel.objectClass,
+          methods: [
+            {selector: `isClStruct_${defstruct.name}`, source: '[ ^ nil ]'},
+            {selector: `isClClass_${defstruct.name}`, source: '[ ^ nil ]'},
+          ],
+        });
+
+        const serialized = JSON.stringify(defstruct);
+        await ensureCodeArtifact(effectiveImages, imageId, {
+          id: commonLispStructArtifactId(defstruct.name, serialized),
+          languageId: COMMON_LISP_ID,
+          representation: COMMON_LISP_STRUCT_V0,
+          content: textValue(serialized),
+          metadata: {commonLisp: 'defstruct', structName: defstruct.name, className: defstruct.className},
+        });
+        await ensureGlobalBindingInNamespace({
+          images: effectiveImages,
+          imageId,
+          namespaceId: COMMON_LISP_NAMESPACE_ID,
+          name: `%STRUCT:${defstruct.name}`,
+          bindingId: commonLispStructBindingId(defstruct.name),
+          value: textValue(serialized),
+        });
+        if (defstruct.name.includes('::')) {
+          const [pkgPart, bare] = defstruct.name.split('::');
+          await ensureGlobalBindingInNamespace({
+            images: effectiveImages,
+            imageId,
+            namespaceId: commonLispPackageNamespaceId(pkgPart),
+            name: `%STRUCT:${bare}`,
+            bindingId: commonLispStructBindingId(defstruct.name),
+            value: textValue(serialized),
+          });
+        }
+        structs[defstruct.name] = Object.freeze({...defstruct, classRef, migrationReceipt: structMigrationReceipt});
+      });
       continue;
     }
 
     const defclass = parseTopLevelDefclass(rawForm, compileContext.classes);
     if (defclass) {
-      const superclassRef = defclass.parentClassName
-        ? objectRef(imageId, `smalltalk/class/${defclass.parentClassName}`)
-        : kernel.objectClass;
-      const classSlotDefaults = {};
-      for (const s of defclass.backingLocalSlots) {
-        const df = s.initform ?? NIL_NODE;
-        if (isNilSymbol(df)) {
-          classSlotDefaults[s.varName] = kernel.nil;
-        } else if (isTSymbol(df)) {
-          classSlotDefaults[s.varName] = await ensureInternedSymbol(effectiveImages, imageId, 'T');
-        } else if (df.kind === 'integer') {
-          classSlotDefaults[s.varName] = integerValue(BigInt(df.value));
-        } else if (df.kind === 'string') {
-          classSlotDefaults[s.varName] = textValue(df.value);
-        } else if (df.kind === 'symbol' && df.keyword) {
-          classSlotDefaults[s.varName] = await ensureInternedSymbol(
-            effectiveImages,
-            imageId,
-            df.spelling || df.name,
-          );
-        } else if (
-          df.kind === 'list'
-          && df.elements.length === 2
-          && df.elements[0]?.kind === 'symbol'
-          && df.elements[0].name === 'QUOTE'
-          && df.elements[1]?.kind === 'symbol'
-        ) {
-          classSlotDefaults[s.varName] = await ensureInternedSymbol(
-            effectiveImages,
-            imageId,
-            df.elements[1].spelling || df.elements[1].name,
-          );
-        } else if (runtime?.invocations && runtime?.executor) {
-          const initBlock = await installCommonLispBlock({
-            images: effectiveImages,
-            compilation: effectiveCompilation,
-            imageId,
-            source: [df],
-            lane,
-            compileContext,
-          });
-          const activation = await runtime.invocations.invokeBlock(
-            objectRef(imageId, initBlock.block.id),
-            [],
-          );
-          classSlotDefaults[s.varName] = await runtime.executor.execute(activation);
-        } else {
-          classSlotDefaults[s.varName] = kernel.nil;
+      compileContext.classes[defclass.name] = defclass;
+      compileContext.globals[defclass.className] = `smalltalk/global-binding/${defclass.className}`;
+      classesModified = true;
+      const classOwner = Object.freeze({kind: COMMON_LISP_DEFINITION_KIND.CLASS, name: defclass.name});
+      written.push({...classOwner, entry: `%CLASS:${defclass.name}`});
+      const classForms = buildDefclassProgramForms(defclass);
+      for (const generated of classForms) generatedFormOwner.set(generated, classOwner);
+      expandedTopForms.push(...classForms);
+      effects.push(async () => {
+        const superclassRef = defclass.parentClassName
+          ? objectRef(imageId, `smalltalk/class/${defclass.parentClassName}`)
+          : kernel.objectClass;
+        const classSlotDefaults = {};
+        for (const s of defclass.backingLocalSlots) {
+          const df = s.initform ?? NIL_NODE;
+          if (isNilSymbol(df)) {
+            classSlotDefaults[s.varName] = kernel.nil;
+          } else if (isTSymbol(df)) {
+            classSlotDefaults[s.varName] = await ensureInternedSymbol(effectiveImages, imageId, 'T');
+          } else if (df.kind === 'integer') {
+            classSlotDefaults[s.varName] = integerValue(BigInt(df.value));
+          } else if (df.kind === 'string') {
+            classSlotDefaults[s.varName] = textValue(df.value);
+          } else if (df.kind === 'symbol' && df.keyword) {
+            classSlotDefaults[s.varName] = await ensureInternedSymbol(
+              effectiveImages,
+              imageId,
+              df.spelling || df.name,
+            );
+          } else if (
+            df.kind === 'list'
+            && df.elements.length === 2
+            && df.elements[0]?.kind === 'symbol'
+            && df.elements[0].name === 'QUOTE'
+            && df.elements[1]?.kind === 'symbol'
+          ) {
+            classSlotDefaults[s.varName] = await ensureInternedSymbol(
+              effectiveImages,
+              imageId,
+              df.elements[1].spelling || df.elements[1].name,
+            );
+          } else if (runtime?.invocations && runtime?.executor) {
+            const initBlock = await installCommonLispBlock({
+              images: effectiveImages,
+              compilation: effectiveCompilation,
+              imageId,
+              source: [df],
+              lane,
+              compileContext,
+            });
+            const activation = await runtime.invocations.invokeBlock(
+              objectRef(imageId, initBlock.block.id),
+              [],
+            );
+            classSlotDefaults[s.varName] = await runtime.executor.execute(activation);
+          } else {
+            classSlotDefaults[s.varName] = kernel.nil;
+          }
         }
-      }
-      const {classRef, migrationReceipt: classMigrationReceipt = null} = await ensureClassFromDeclaration({
-        images: effectiveImages,
-        imageId,
-        name: defclass.className,
-        superclassRef,
-        instanceVariables: defclass.backingLocalSlots.map((s) => s.varName),
-        allowShapeEvolution: true,
-        defaultSlotValues: classSlotDefaults,
-        defaultSlotValue: kernel.nil,
-      });
-      await publishSmalltalkClassGlobals({
-        images: effectiveImages,
-        imageId,
-        names: [defclass.className],
-      });
-      const classMethods = [];
-      for (const s of defclass.backingLocalSlots) {
-        classMethods.push({selector: s.varName, source: `[ ^ ${s.varName} ]`});
-        classMethods.push({selector: `${s.varName}:`, source: `[ :v | ${s.varName} := v. ^ self ]`});
-        for (const r of [...s.readers, ...s.accessors]) {
-          const cleanR = stripPackagePrefix(r);
-          classMethods.push({selector: `clAcc_${cleanR}`, source: `[ ^ ${s.varName} ]`});
-        }
-        for (const a of s.accessors) {
-          const cleanA = stripPackagePrefix(a);
-          classMethods.push({selector: `clSetAcc_${cleanA}:`, source: `[ :v | ${s.varName} := v. ^ v ]`});
-        }
-        for (const w of s.writers) {
-          const cleanW = stripPackagePrefix(w);
-          classMethods.push({selector: `clWriter_${cleanW}:`, source: `[ :v | ${s.varName} := v. ^ v ]`});
-        }
-      }
-      for (const anc of defclass.cpl) {
-        classMethods.push({
-          selector: `isClClass_${anc}`,
-          source: '[ ^ self ]',
+        const {classRef, migrationReceipt: classMigrationReceipt = null} = await ensureClassFromDeclaration({
+          images: effectiveImages,
+          imageId,
+          name: defclass.className,
+          superclassRef,
+          instanceVariables: defclass.backingLocalSlots.map((s) => s.varName),
+          allowShapeEvolution: true,
+          defaultSlotValues: classSlotDefaults,
+          defaultSlotValue: kernel.nil,
         });
-      }
-      classMethods.push({
-        selector: 'clTypeName',
-        source: `[ ^ '${defclass.name}' ]`,
-      });
-      await reconcileMethodsFromSource({
-        images: effectiveImages,
-        compilation: effectiveCompilation,
-        imageId,
-        lane,
-        classRef,
-        methods: classMethods,
-      });
-      await reconcileMethodsFromSource({
-        images: effectiveImages,
-        compilation: effectiveCompilation,
-        imageId,
-        lane,
-        classRef: objectRef(imageId, `smalltalk/metaclass/${defclass.className}`),
-        methods: [{selector: 'clClassName', source: `[ ^ '${defclass.name}' ]`}],
-      });
-      await reconcileMethodsFromSource({
-        images: effectiveImages,
-        compilation: effectiveCompilation,
-        imageId,
-        lane,
-        classRef: kernel.objectClass,
-        methods: [{selector: `isClClass_${defclass.name}`, source: '[ ^ nil ]'}],
-      });
+        await publishSmalltalkClassGlobals({
+          images: effectiveImages,
+          imageId,
+          names: [defclass.className],
+        });
+        const classMethods = [];
+        for (const s of defclass.backingLocalSlots) {
+          classMethods.push({selector: s.varName, source: `[ ^ ${s.varName} ]`});
+          classMethods.push({selector: `${s.varName}:`, source: `[ :v | ${s.varName} := v. ^ self ]`});
+          for (const r of [...s.readers, ...s.accessors]) {
+            const cleanR = stripPackagePrefix(r);
+            classMethods.push({selector: `clAcc_${cleanR}`, source: `[ ^ ${s.varName} ]`});
+          }
+          for (const a of s.accessors) {
+            const cleanA = stripPackagePrefix(a);
+            classMethods.push({selector: `clSetAcc_${cleanA}:`, source: `[ :v | ${s.varName} := v. ^ v ]`});
+          }
+          for (const w of s.writers) {
+            const cleanW = stripPackagePrefix(w);
+            classMethods.push({selector: `clWriter_${cleanW}:`, source: `[ :v | ${s.varName} := v. ^ v ]`});
+          }
+        }
+        for (const anc of defclass.cpl) {
+          classMethods.push({
+            selector: `isClClass_${anc}`,
+            source: '[ ^ self ]',
+          });
+        }
+        classMethods.push({
+          selector: 'clTypeName',
+          source: `[ ^ '${defclass.name}' ]`,
+        });
+        await reconcileMethodsFromSource({
+          images: effectiveImages,
+          compilation: effectiveCompilation,
+          imageId,
+          lane,
+          classRef,
+          methods: classMethods,
+        });
+        await reconcileMethodsFromSource({
+          images: effectiveImages,
+          compilation: effectiveCompilation,
+          imageId,
+          lane,
+          classRef: objectRef(imageId, `smalltalk/metaclass/${defclass.className}`),
+          methods: [{selector: 'clClassName', source: `[ ^ '${defclass.name}' ]`}],
+        });
+        await reconcileMethodsFromSource({
+          images: effectiveImages,
+          compilation: effectiveCompilation,
+          imageId,
+          lane,
+          classRef: kernel.objectClass,
+          methods: [{selector: `isClClass_${defclass.name}`, source: '[ ^ nil ]'}],
+        });
 
-      const serialized = JSON.stringify(defclass);
-      await ensureCodeArtifact(effectiveImages, imageId, {
-        id: commonLispClassArtifactId(defclass.name, serialized),
-        languageId: COMMON_LISP_ID,
-        representation: COMMON_LISP_CLASS_V0,
-        content: textValue(serialized),
-        metadata: {commonLisp: 'defclass', className: defclass.name, backingClassName: defclass.className},
-      });
-      await ensureGlobalBindingInNamespace({
-        images: effectiveImages,
-        imageId,
-        namespaceId: COMMON_LISP_NAMESPACE_ID,
-        name: `%CLASS:${defclass.name}`,
-        bindingId: commonLispClassBindingId(defclass.name),
-        value: textValue(serialized),
-      });
-      if (defclass.name.includes('::')) {
-        const [pkgPart, bare] = defclass.name.split('::');
+        const serialized = JSON.stringify(defclass);
+        await ensureCodeArtifact(effectiveImages, imageId, {
+          id: commonLispClassArtifactId(defclass.name, serialized),
+          languageId: COMMON_LISP_ID,
+          representation: COMMON_LISP_CLASS_V0,
+          content: textValue(serialized),
+          metadata: {commonLisp: 'defclass', className: defclass.name, backingClassName: defclass.className},
+        });
         await ensureGlobalBindingInNamespace({
           images: effectiveImages,
           imageId,
-          namespaceId: commonLispPackageNamespaceId(pkgPart),
-          name: `%CLASS:${bare}`,
+          namespaceId: COMMON_LISP_NAMESPACE_ID,
+          name: `%CLASS:${defclass.name}`,
           bindingId: commonLispClassBindingId(defclass.name),
           value: textValue(serialized),
         });
-      }
-      compileContext.classes[defclass.name] = defclass;
-      compileContext.globals[defclass.className] = `smalltalk/global-binding/${defclass.className}`;
-      classes[defclass.name] = Object.freeze({...defclass, classRef, migrationReceipt: classMigrationReceipt});
-      classesModified = true;
-      expandedTopForms.push(...buildDefclassProgramForms(defclass));
+        if (defclass.name.includes('::')) {
+          const [pkgPart, bare] = defclass.name.split('::');
+          await ensureGlobalBindingInNamespace({
+            images: effectiveImages,
+            imageId,
+            namespaceId: commonLispPackageNamespaceId(pkgPart),
+            name: `%CLASS:${bare}`,
+            bindingId: commonLispClassBindingId(defclass.name),
+            value: textValue(serialized),
+          });
+        }
+        classes[defclass.name] = Object.freeze({...defclass, classRef, migrationReceipt: classMigrationReceipt});
+      });
       continue;
     }
 
@@ -10214,39 +10396,67 @@ async function installCommonLispProgram({
   }
 
   if (classesModified) {
-    expandedTopForms.push(buildDynamicMakeInstanceDefun(compileContext.classes));
+    const makeInstanceForm = buildDynamicMakeInstanceDefun(compileContext.classes);
+    generatedFormOwner.set(makeInstanceForm, GENERATED_BY_THE_INSTALLER);
+    expandedTopForms.push(makeInstanceForm);
   }
 
   for (const genName of touchedGenerics) {
     const genRecord = compileContext.generics[genName];
     const serialized = JSON.stringify(genRecord);
-    await ensureCodeArtifact(effectiveImages, imageId, {
-      id: commonLispGenericArtifactId(genRecord.name, serialized),
-      languageId: COMMON_LISP_ID,
-      representation: COMMON_LISP_GENERIC_V0,
-      content: textValue(serialized),
-      metadata: {commonLisp: 'defgeneric', genericName: genRecord.name},
-    });
-    await ensureGlobalBindingInNamespace({
-      images: effectiveImages,
-      imageId,
-      namespaceId: COMMON_LISP_NAMESPACE_ID,
-      name: `%GENERIC:${genRecord.name}`,
-      bindingId: commonLispGenericBindingId(genRecord.name),
-      value: textValue(serialized),
-    });
-    if (genRecord.name.includes('::')) {
-      const [pkgPart, bare] = genRecord.name.split('::');
+    const genericOwner = Object.freeze({kind: COMMON_LISP_DEFINITION_KIND.GENERIC, name: genRecord.name});
+    written.push({...genericOwner, entry: `%GENERIC:${genRecord.name}`});
+    const genericForms = buildDefgenericProgramForms(genRecord, compileContext.classes);
+    for (const generated of genericForms) generatedFormOwner.set(generated, genericOwner);
+    expandedTopForms.push(...genericForms);
+    effects.push(async () => {
+      await ensureCodeArtifact(effectiveImages, imageId, {
+        id: commonLispGenericArtifactId(genRecord.name, serialized),
+        languageId: COMMON_LISP_ID,
+        representation: COMMON_LISP_GENERIC_V0,
+        content: textValue(serialized),
+        metadata: {commonLisp: 'defgeneric', genericName: genRecord.name},
+      });
       await ensureGlobalBindingInNamespace({
         images: effectiveImages,
         imageId,
-        namespaceId: commonLispPackageNamespaceId(pkgPart),
-        name: `%GENERIC:${bare}`,
+        namespaceId: COMMON_LISP_NAMESPACE_ID,
+        name: `%GENERIC:${genRecord.name}`,
         bindingId: commonLispGenericBindingId(genRecord.name),
         value: textValue(serialized),
       });
-    }
-    expandedTopForms.push(...buildDefgenericProgramForms(genRecord, compileContext.classes));
+      if (genRecord.name.includes('::')) {
+        const [pkgPart, bare] = genRecord.name.split('::');
+        await ensureGlobalBindingInNamespace({
+          images: effectiveImages,
+          imageId,
+          namespaceId: commonLispPackageNamespaceId(pkgPart),
+          name: `%GENERIC:${bare}`,
+          bindingId: commonLispGenericBindingId(genRecord.name),
+          value: textValue(serialized),
+        });
+      }
+    });
+  }
+
+  // The program is fully expanded and nothing has been written. An authorized caller admits the
+  // plan here; a refusal leaves the image as it was.
+  if (admit) {
+    const namespace = await findNamespace({
+      images: effectiveImages,
+      imageId,
+      namespaceId: COMMON_LISP_NAMESPACE_ID,
+    });
+    await admit(describeCommonLispProgramInstall({
+      forms: expandedTopForms,
+      written,
+      generatedFormOwner,
+      definedBefore,
+      namespaceEntries: namespace?.entries ?? new Map(),
+    }));
+  }
+  for (const effect of effects) {
+    await effect();
   }
 
   // Pre-seed all DEFUN (and their signatures) and DEFPARAMETER/DEFVAR global bindings so recursive
@@ -10254,15 +10464,9 @@ async function installCommonLispProgram({
   const preMacroCtx = createMacroContext(compileContext);
   const preExistingVariables = new Map();
   for (const form of expandedTopForms) {
-    if (form?.kind === 'list' && form.elements[0]?.kind === 'symbol' && form.elements[0].name === 'DEFUN') {
-      const nameSpec = form.elements[1];
+    if (isTopLevelDefunForm(form)) {
       const paramForm = form.elements[2] ?? NIL_NODE;
-      const setfReader = parseSetfFunctionName(nameSpec);
-      const fnName = setfReader
-        ? canonicalSetfFunctionName(setfReader)
-        : nameSpec?.kind === 'symbol'
-          ? nameSpec.name
-          : null;
+      const {setfReader, fnName} = topLevelDefunName(form);
       if (setfReader && fnName) {
         const setfDesc = Object.freeze({
           name: setfReader,
@@ -11337,6 +11541,7 @@ async function installCommonLispSystem({
   systems = {},
   systemName = null,
   lane = 'neutral',
+  admit = null,
   _parsedSysDef = null,
   _visiting = new Set(),
   _installed = new Map(),
@@ -11397,6 +11602,7 @@ async function installCommonLispSystem({
         systems,
         systemName: depName,
         lane,
+        admit,
         _visiting,
         _installed,
       });
@@ -11432,6 +11638,33 @@ async function installCommonLispSystem({
     const sourceText = typeof fileSource === 'string'
       ? fileSource
       : fileSource.map(formatCommonLispForm).join('\n');
+    const progResult = await installCommonLispProgram({
+      images: effectiveImages,
+      compilation: effectiveCompilation,
+      runtime,
+      imageId,
+      source: fileSource,
+      lane,
+      skipRuntimeEnsure: true,
+      admit,
+    });
+    if (progResult.expressions.length > 0 && runtime?.invocations && runtime?.executor) {
+      const exprBlock = await installCommonLispBlock({
+        images: effectiveImages,
+        compilation: effectiveCompilation,
+        imageId,
+        source: progResult.expressions,
+        lane,
+        compileContext: progResult.compileContext,
+      });
+      const activation = await runtime.invocations.invokeBlock(
+        objectRef(imageId, exprBlock.block.id),
+        [],
+      );
+      await runtime.executor.execute(activation);
+    }
+    // The component's source is recorded only after its program was admitted and installed, so a
+    // refused component leaves nothing behind.
     const componentArtifact = await ensureCodeArtifact(effectiveImages, imageId, {
       id: commonLispSystemComponentArtifactId(sysDef.name, componentPath, sourceText),
       languageId: COMMON_LISP_ID,
@@ -11450,30 +11683,6 @@ async function installCommonLispSystem({
       role: `component:${componentPath}`,
       artifact: componentRef,
     });
-    const progResult = await installCommonLispProgram({
-      images: effectiveImages,
-      compilation: effectiveCompilation,
-      runtime,
-      imageId,
-      source: fileSource,
-      lane,
-      skipRuntimeEnsure: true,
-    });
-    if (progResult.expressions.length > 0 && runtime?.invocations && runtime?.executor) {
-      const exprBlock = await installCommonLispBlock({
-        images: effectiveImages,
-        compilation: effectiveCompilation,
-        imageId,
-        source: progResult.expressions,
-        lane,
-        compileContext: progResult.compileContext,
-      });
-      const activation = await runtime.invocations.invokeBlock(
-        objectRef(imageId, exprBlock.block.id),
-        [],
-      );
-      await runtime.executor.execute(activation);
-    }
     programs[componentPath] = progResult;
   }
 
