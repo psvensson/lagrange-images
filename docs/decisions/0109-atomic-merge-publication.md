@@ -77,7 +77,7 @@ transaction.
 | --- | --- |
 | Image with peer topology | `TypeError` (`record publication requires a local Image with no peer topology`) |
 | Malformed change list, unknown kind, unknown field, `_version` in a spec, two changes on one id | `TypeError` |
-| Removal of the Image root; removal or update of a record that is not live; update that changes the kind; update of a Shape, CodeArtifact or Block (never replaced, as in their single-record puts); insert of anything but an Object at a swept id; a relocated record | `TypeError` |
+| Removal of the Image root; removal or update of a record that is not live; update whose kind differs from the stored record's kind, whatever the two kinds are (checked by the publication itself: the single-record validation refuses this only for a lexical-environment candidate); update of a Shape, CodeArtifact or Block (never replaced, as in their single-record puts); insert of anything but an Object at a swept id; a relocated record at a named id | `TypeError` |
 | Relational validation (a missing Shape, an Object not matching its Shape, and so on) | the single-record owner's `TypeError` |
 | A stored version other than the expected one, an insert where a live record is | `VersionConflictError`, before the transaction or from the conditional put inside it |
 | A frontier other than the expected one | `StreamRevisionConflictError`, before the transaction or from the conditional append inside it |
@@ -88,17 +88,47 @@ reads, an unmoved frontier means they saw the state the caller observed, and a m
 the publication stale whatever they saw. So a writer that got in first is always reported as a
 conflict, never as "record not found".
 
-**Unknown outcome.** Once the first put of the transaction has been issued, a failure that is not
-one of the backend's two contract conflicts raises `RecordPublicationOutcomeUnknownError` with
-the failure as `cause`. It means the publication may or may not have been committed. It is not a
-refusal, and no caller may treat it as "nothing was written". A contract conflict is a refusal
-because the backend contract says a conflict aborts the transaction (ADR 0032); the Lagrange
-adapter returns its own conflict only from Core's completed-rollback envelope and leaves every
-other failure, a rollback failure included, in that envelope. The service does not look inside
-it. This is deliberately coarse: a failure in the middle of the transaction on the mock or the
-SQLite stand-in is also reported as unknown, although those backends did roll back.
+**After the first write: three answers, kept apart.** Once the first put of the transaction has
+been issued, a failure is one of:
 
-A contract conflict is matched by name, as everywhere (`docs/domain-agent-rules.md`).
+1. *A contract conflict* (`VersionConflictError`, `StreamRevisionConflictError`, matched by name
+   as everywhere, `docs/domain-agent-rules.md`): a refusal. The backend contract says a conflict
+   aborts the transaction (ADR 0032), and the Lagrange adapter returns its own conflict only out
+   of Core's completed-rollback envelope.
+2. *A confirmed non-commit*, `RecordPublicationNotCommittedError` with the failure as `cause`:
+   the backend failed with something else, and the backend itself establishes that its
+   transaction committed nothing. The Image holds exactly what it held. It says nothing about why
+   the backend failed; it may be another writer or an infrastructure failure.
+3. *An unknown outcome*, `RecordPublicationOutcomeUnknownError` with the failure as `cause`:
+   everything else. The publication may or may not have been committed. It is not a refusal and
+   no caller may treat it as "nothing was written".
+
+The service does not read a backend's failure to tell 2 from 3. It asks the backend, through an
+explicit optional capability of the backend contract (`src/backend/backend-contract.js`):
+`confirmsNoCommit(error)` answers true only when `error`, as that backend's `transaction()`
+rejected with it, establishes that nothing was committed. A backend without the method, and any
+other answer, leaves the outcome unknown. So the mock, which has no such method, still reports a
+failure in the middle of its transaction as unknown although it did roll back, and so does the
+SQL adapter over the SQLite stand-in, which rethrows the callback's error without an envelope.
+
+The Lagrange adapter implements the capability (`LagrangeBackend.confirmsNoCommit`), as the one
+reader of Core's public `ApplicationDatabase` envelope. Read at the integration pin (Core
+`fdfeb23`, `src/query/application-database.js`,
+`src/query/distributed/distributed-transaction-commit-point.js`), `transaction(callback)` rejects,
+once BEGIN has succeeded, in exactly these ways:
+
+| Core's rejection | Envelope | Confirms |
+| --- | --- | --- |
+| A rejected callback or failed statement, then one successful ROLLBACK. COMMIT is never sent. | the failure itself: `ApplicationDatabaseError`, `operation: 'query'`, `rollbackError: null` | yes |
+| The same with a failed ROLLBACK | a wrapper with the same code and `rollbackError` set | no |
+| A failed COMMIT the engine typed as before its commit point (`commitPointReached: false`, "the engine establishes that nothing was committed") | the plain failure, `operation: 'commit'`, `rollbackError: null` | yes |
+| Any other failed COMMIT | code `TRANSACTION_OUTCOME_UNKNOWN` | no |
+
+A failed BEGIN and anything that is not this envelope confirm nothing. `DISTRIBUTED_PARTICIPANT_FAILURE`,
+the code the loser of an overlap received in the real lane (see below), is not Core's conflict
+signal (Core has `TRANSACTION_CONFLICT` and `WRITE_CONFLICT` for that): it is a general
+participant failure, so it is classified as a confirmed non-commit by its envelope and never as a
+conflict.
 
 There is no automatic retry and no reading back to settle an unknown outcome inside the service.
 
@@ -138,8 +168,13 @@ with the branch advance alone. The unreachable pure fast-forward branch is remov
 path exists that is not conditional on the observed frontier.
 
 `mergeBranches` translates the two contract conflicts into `BranchConflictError`, without cause
-and without the backend's versions. `RecordPublicationOutcomeUnknownError` passes through
-unchanged.
+and without the backend's versions. `RecordPublicationNotCommittedError` and
+`RecordPublicationOutcomeUnknownError` pass through unchanged, each as itself: neither is a
+branch conflict.
+
+`authorizedMergeBranches` raises those two without their `cause`: the same class, the same closed
+fields (Image, expected frontier, change count), fixed text. A caller restricted to its grants
+receives no backend-derived text, as it already receives no backend conflict.
 
 ### 3. Working-record divergence is refused; branch bookkeeping is not divergence
 
@@ -155,23 +190,44 @@ branch write only these. They are left out of every side of the comparison, so t
 alone is never divergence. Every other record is a working record, Project records included.
 
 **A working record diverges** (`mergePlanWorkingDivergence`, `src/graph/merge.js`) when its
-content at the observed head differs from its content at the target branch frontier, unless the
-plan decides that record (writes or removes it) and the head holds either what the plan leaves
-there or what the source branch frontier holds there. Content is compared as the plan compares
-it (`normalizeRecordForDiff`: no version, no timestamps); a record present on one side only is
-different.
+content at the observed head differs from its content at the target branch frontier, unless
 
-- Not changed since the target branch frontier: never divergent.
-- Already in its merged state: not divergent, and nothing is written for it. This is what makes a
-  merge after an unknown outcome converge.
-- Decided by the plan and holding the source branch's content: not divergent. That content is an
-  input of this merge, and the plan's answer replaces it. Inside one Image this is the ordinary
-  case, because the working records are the later branch's records.
-- Anything else is a change on neither branch, or one the plan does not decide (an unresolved
-  conflict applied with `allowConflicts`). The merge is refused with `BranchDivergenceError`
-  naming the record ids, before `beforeApply` and before any write. It is not a
-  `BranchConflictError`: merging again gives the same answer until the change is committed to
-  the branch (advance it), resolved or undone.
+- (a) the plan decides that record (writes or removes it) and the head already holds what the
+  plan leaves there; or
+- (b) the plan decides that record, the **source** branch changed it since the base, and the head
+  holds what the source branch frontier holds there. "The source changed it" is read from the
+  plan: its action for the record is not `added-left`, `modified-left` or `removed-left`.
+
+Content is compared as the plan compares it (`normalizeRecordForDiff`: no version, no
+timestamps); a record present on one side only is different.
+
+| Working record, compared with the target branch frontier | Answer |
+| --- | --- |
+| Not changed | not divergent |
+| Changed, and already what the plan leaves there | not divergent; nothing is written for it. This makes a merge after an unknown outcome converge. |
+| Changed to the source's content, where the source changed the record (`added-right`, `modified-right`, `removed-right`, a merged Object or lexical environment, a resolved conflict) | not divergent: that content is an input of this merge, and the plan's answer replaces it |
+| Changed to the source's content, where only the target branch changed the record (`added-left`, `modified-left`, `removed-left`) | **divergent.** The source's content is then just the base content: this is a working revert, re-creation or deletion of its own, which the plan would undo |
+| Changed to anything else, or on a record the plan does not decide (not in the plan, or an unresolved conflict applied with `allowConflicts`) | **divergent** |
+
+A divergent merge is refused with `BranchDivergenceError` naming the record ids, before
+`beforeApply` and before any write. It is not a `BranchConflictError`: merging again gives the
+same answer until the change is committed to the branch (advance it), resolved or undone.
+
+**Same-Image merges this refuses that an ordinary user would expect to apply.** For a source
+branch in the target's own Image, `mergeBranches` takes the source's `parentRevision` as the
+default base. That revision is the source branch's previous frontier, which can be later than
+the target branch. A record changed between the target branch and that base is then read by the
+plan as changed by the target only (`modified-left`), and the plan carries the target branch's
+OLD content for it. Two ordinary flows hit this:
+
+- work on `x`, then create branch `feature`, work on `y`, advance `feature`, merge into `main`;
+- create `feature`, work on `x`, advance `feature`, work on `y`, advance `feature` again, merge.
+
+In both the working `x` holds the newer content, and the plan would write `main`'s old `x` over
+it. Before this decision the apply did exactly that. The divergence rule now refuses these
+merges (naming `x`) instead of overwriting. The base is a separate defect with its own Bead and
+is not changed here; passing `baseBranch` or `baseFrontier` at or before the target avoids it.
+With a base at or before the target, a same-Image merge whose source is ahead applies.
 
 The comparison is by state, from the replay at the observed head, so a change that was made and
 undone is not divergence. `apply: false` returns the plan as before.
@@ -202,6 +258,10 @@ anything, with the rule guarded creation already has. `mergeBranches` with `appl
   write a record naming its Shape in a third Image (ADR 0107 amendment), as the single-record
   puts may. As there, any intervening history event refuses; unrelated writes are not
   distinguished, and nothing retries.
+- **ADR 0032** owns the backend transaction contract. This decision adds one optional backend
+  capability to it, `confirmsNoCommit(error)`, beside `appendAtRevision`: explicit, and absent
+  means "says nothing". The adapter's existing rule (a contract conflict leaves Core's envelope
+  only after a completed rollback) is unchanged. ADR 0032's text is not edited.
 - **ADR 0107** "Not decided here: apply atomicity" and "Images with records on peers" are decided
   by this ADR, as recorded in its amendment.
 - The older ADR texts are not edited.
@@ -221,6 +281,14 @@ Established, on the mock backend and on the SQL adapter over the SQLite stand-in
   `expectedFrontier + 1 …`, each carrying the stored entry.
 - A failure after the backend committed is reported as an unknown outcome, the Image is fully
   merged, and a second merge publishes the branch advance and writes no record again.
+- A failure the backend confirms as not committed is reported as a confirmed non-commit, at every
+  mutating call, with the stored state identical and the same publication then going through;
+  the same failure with a failed ROLLBACK, with an unknown commit outcome, without an envelope,
+  or on a backend that confirms nothing, stays unknown. Core's envelopes are emulated above the
+  adapter for this; the adapter's reading of them is proven on emulated envelopes too
+  (`test/lagrange-backend.test.js`).
+- Through `authorizedMergeBranches` neither of those two failures carries the backend's failure.
+- An update never changes the kind of a stored record, in the publication and through the merge.
 - The merge refuses working divergence before any effect and does not refuse bookkeeping.
 - The merge makes one mutating call on the Image service, in one backend transaction, after
   `beforeApply` returned. Its expected frontier is the frontier read before the plan was made,
@@ -234,22 +302,49 @@ Established, on the mock backend and on the SQL adapter over the SQLite stand-in
 Established on the mock only (the SQLite stand-in has one connection): a reader during the
 publication's transaction sees the Image as it was; writers started inside it land after it.
 
-To be established by the real Lagrange lane, on the exact head in CI, and not by anything above:
-two publications at the same expected frontier in two transactions open at the same time on real
-Core (source checkout `fdfeb23`, three Core processes on one host): exactly one is in the Image,
-whole; every answer agrees with what is stored; a reader outside both transactions does not see
-uncommitted changes. The scenario records which class the loser received. The mock and the test
-backends in `test/support/overlapping-test-backends.js` exercise the scenario's own logic only.
+The real Lagrange lane (CI job `lagrange-backend-integration`, Core source checkout `fdfeb23`,
+three Core processes on one host; it runs nowhere else):
+
+- **Observed on head `4c8ca95`**, the first run. Two colliding publications at one frontier, in
+  two transactions both begun before either issued an operation and both finished before either
+  commit was released: exactly one in the Image, whole; a reader outside both saw the Image as it
+  was; the winner was reported committed. The loser was reported with an *unknown outcome*
+  (cause `ApplicationDatabaseError`, code `DISTRIBUTED_PARTICIPANT_FAILURE`), and reading showed
+  it not committed. So on real Core the loser of an ordinary overlap received neither contract
+  conflict, and the publication as it then was could not tell it that nothing was committed.
+- **Asserted from the next head on, not yet observed.** The loser must be told: a contract
+  conflict or a confirmed non-commit, never unknown (`requireConfirmedLoser`). The same for a
+  *disjoint* pair, whose publications name no common record, so that only the conditional append
+  at the frontier decides. A committed publication whose answer is lost must stay unknown. The
+  lane's test refuses a report in which a claim would be vacuous (`assertPublicationProofs`): no
+  overlap, nothing held for the outside reader, a blocked reader, a commit released before both
+  colliding transactions had run, an unknown loser, a missing proof.
+
+The mock and the test backends in `test/support/overlapping-test-backends.js` exercise the
+scenario's own logic and that gate only. They say nothing about Core.
 
 Not established:
 
-- **Images with peers.** Refused, not solved.
+- **Images with peers.** Refused, not solved. The refusal is keyed on the Image service's
+  locator having a peer registered. An Image that holds relocation markers and is opened by a
+  service with no peer registered is not recognized as such: the publication refuses a relocated
+  record only at an id it names.
+- **Which of Core's two confirming envelopes the loser of an overlap receives.** The first run
+  recorded the failure's name and code, not its `operation` or `rollbackError`. Both confirming
+  envelopes carry that code, and so does the failed-ROLLBACK wrapper, which confirms nothing. The
+  scenario now records all four fields. If the lane shows the wrapper, or `operation: 'begin'`,
+  the loser stays unknown, the lane fails on `requireConfirmedLoser`, and the classification must
+  not be widened to pass it: that would need Core to state what such an envelope establishes.
+- **That Core's envelope is honoured by Core.** The adapter relies on Core's own code and typed
+  commit point at the pin. Core's capability notes say that conflict, reconstruction and
+  public-path recovery qualification is unverified at this pin. Nothing here verifies it.
 - **Distributed isolation beyond that one scenario.** Two overlapping transactions from one
   application process, on one host. Not transactions from different nodes, not more than two,
   not under failure, partition or recovery, not an installed package, and not the isolation
   level Core provides in general. Lagrange owns that proof.
-- **Core rollback of a transaction that failed in the middle.** On real Core an arbitrary failure
-  inside the transaction is reported as an unknown outcome and nothing more is claimed.
+- **Core rollback of a transaction that failed in the middle**, beyond what its envelope says.
+  No failure is injected inside a transaction on real Core. The lane injects only a lost answer
+  after a commit, above the adapter.
 - **Batch size.** Nothing bounds the number of changes in one transaction, and no proof measures
   a limit. The real lane's own scenario publishes three changes; its kernel proof
   (`fixtures/real-lagrange-backend-scenarios.js`) commits creation batches of 22 records.
@@ -265,7 +360,10 @@ Not established:
   not apply the plan's removals unless given them, as before.
 - **Root and Image-row changes.** The divergence rule compares records. A changed Image root is
   not a record change; it does move the frontier.
-- **Retry.** A caller that receives a conflict or an unknown outcome decides for itself.
+- **Retry.** A caller that receives a conflict, a confirmed non-commit or an unknown outcome
+  decides for itself.
+- **The default base of a same-Image merge.** See decision 3: two ordinary flows are refused
+  because of it. Not changed here.
 
 ## Consequences
 
@@ -280,8 +378,15 @@ Not established:
   in the sweep after the record writes.
 - Any write to the target Image between the merge's observation and its commit refuses the
   merge, an unrelated one included.
-- `RecordPublicationOutcomeUnknownError` and `BranchDivergenceError` are new public error
-  classes.
+- A same-Image merge whose default base is later than the target branch, and that has a record
+  changed between the two, is refused with `BranchDivergenceError` (decision 3). Before, it
+  silently wrote the target branch's old content over the working record.
+- A target branch advanced by another writer while an authorized merge applies now refuses the
+  merge with `BranchConflictError` and nothing written. Before, the merge failed with
+  `ObjectMutationConflictError` from the final branch advance, after its records had landed.
+- `RecordPublicationNotCommittedError`, `RecordPublicationOutcomeUnknownError` and
+  `BranchDivergenceError` are new public error classes; `confirmsNoCommit` is a new optional
+  backend capability.
 
 ## Falsification
 
@@ -310,8 +415,27 @@ third file where one is given) were run on the lab, 2026-12-12. Every removal we
 | Source-content allowance of the divergence rule | six same-Image merges of `test/put-validation-authority.test.js`; "…replaced only where the plan decides it" |
 | "Only where the plan decides" in that allowance | "a working record holding the source branch's content is replaced only where the plan decides it" |
 
-One removal stayed green and the code was removed instead: a kind-change check in the publication
-duplicated the single-record owner's refusal, which the publication already calls.
+Second round, after the review of PR #419 (lab, same day), every removal red:
+
+| Guard removed | Witnesses that went red |
+| --- | --- |
+| "Only where the source changed the record" in that allowance | the three target-only working changes (revert, re-creation, deletion) and the same-Image flow, on both backends |
+| Kind check on an update in the publication | "an update never changes the kind of a stored record"; "a merge that would change the kind of a target record is refused with nothing written" |
+| `rollbackError === null` in the adapter's confirmation | the adapter's envelope table; the publication's "failed ROLLBACK stays unknown" |
+| The `TRANSACTION_OUTCOME_UNKNOWN` exclusion there | the same two |
+| The `operation` condition there | the adapter's envelope table (failed BEGIN, operation absent) |
+| Asking the backend at all (always unknown) | every confirmed-non-commit witness: publication, merge, authorized seam, both scenario controls, the report gate |
+| Requiring the backend to say yes (anything but "no" confirms) | 11 tests: every unknown-outcome witness on the mock, the lost answer, the unconfirming controls |
+| Cause removed at the authorized seam | both "reaches the authorized caller without the backend's failure" |
+| `requireConfirmedLoser` in the scenario | both "without confirmation leaves an unknown loser" controls |
+| The outside-reader condition of the report gate; its "both transactions ran before a commit" condition | "the report gate of the real lane passes complete proofs and refuses every vacuous one" |
+| The scenario file in the m6-profile warm fingerprint | "warm binding changes when any suite scenario or support input changes" |
+
+A correction. In the first round the kind check on an update was removed and the suite stayed
+green, and the check was deleted as a duplicate of the single-record owner's refusal. That was
+wrong: the only row then was a lexical environment written over an Object, which is the one kind
+change the single-record validation refuses. An Object written over a Shape or a lexical
+environment was published. The check is back, with rows for those.
 
 ## Alternatives rejected
 
@@ -331,4 +455,9 @@ duplicated the single-record owner's refusal, which the publication already call
 - **Refusing every record changed since the target branch frontier.** It would refuse every merge
   inside one Image whose source branch is ahead, since the working records are then the source's.
   The rule above refuses what is on neither branch.
-- **A new backend capability, a Core change or a new history event.** None is needed.
+- **A Core change or a new history event.** None is needed.
+- **Reading Core's envelope in the Image service, or treating every failure inside the
+  transaction as "not committed".** The adapter is the one reader of Core's envelope, and a
+  failure that nothing confirms stays unknown.
+- **Widening the source-content allowance until every same-Image merge applies.** It would wave
+  through working changes the source never made. The base is the defect, and it has its own Bead.
