@@ -1,4 +1,4 @@
-import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlEncode, utf8EncodeStrict} from '../support/portable-bytes.js';
 
 // Public authority vocabulary for reading the CURRENT in-image Common Lisp definition at one
 // logical namespace position. The position is stable while immutable Block/CodeArtifact revisions
@@ -43,8 +43,9 @@ function assertCommonLispDefinitionKind(kind, label = 'Common Lisp definition ki
   return kind;
 }
 
-function encodePart(value) {
-  return base64urlEncode(utf8Encode(value));
+// Ill-formed text is refused, never replaced by U+FFFD: the name stays injective (ADR 0108).
+function encodePart(value, label) {
+  return base64urlEncode(utf8EncodeStrict(value, label));
 }
 
 function commonLispDefinitionResource(
@@ -58,10 +59,10 @@ function commonLispDefinitionResource(
   const validKind = assertCommonLispDefinitionKind(kind, 'Common Lisp definition resource kind');
   const canonicalName = requiredText(name, 'Common Lisp definition resource name').toUpperCase();
   return [
-    encodePart(localImageId),
-    encodePart(localNamespaceId),
-    encodePart(validKind),
-    encodePart(canonicalName),
+    encodePart(localImageId, 'Common Lisp definition resource imageId'),
+    encodePart(localNamespaceId, 'Common Lisp definition resource namespaceId'),
+    encodePart(validKind, 'Common Lisp definition resource kind'),
+    encodePart(canonicalName, 'Common Lisp definition resource name'),
   ].join(PART_SEPARATOR);
 }
 

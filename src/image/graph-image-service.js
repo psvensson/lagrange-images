@@ -8,6 +8,7 @@ import {
   assertBackendTransaction,
 } from '../backend/backend-contract.js';
 import {ObjectLocator, RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from '../graph/locator.js';
+import {requireWellFormedText} from '../support/portable-bytes.js';
 import {RemoteRecordResolver} from '../graph/remote-resolution.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {assertObjectMatchesShape, createObjectRecord, createShapeRecord, normalizeMetadata} from '../object/index.js';
@@ -652,6 +653,10 @@ class ImageService {
 
   async createImage({id = randomUUID(), name = id, language = 'symmetric-smalltalk', metadata = {}} = {}) {
     const at = this.now();
+    // An Image id is an identifier (ADR 0108): well-formed Unicode text. Refused before the first
+    // backend access, so no Image is ever stored under an ill-formed id. Nothing else about the
+    // ids this method accepts changes here.
+    if (typeof id === 'string') requireWellFormedText(id, 'image id');
     if (await this.backend.get(IMAGE_COLLECTION, id)) throw new TypeError(`image already exists: ${id}`);
     const image = await putWithHistory(this.backend, {
       collection: IMAGE_COLLECTION,
@@ -989,6 +994,7 @@ class ImageService {
   }
 
   async snapshot(imageId, {id = randomUUID(), label = null} = {}) {
+    if (typeof id === 'string') requireWellFormedText(id, 'snapshot id');
     const image = await this.getImage(imageId);
     const data = {id, imageId, label, createdAt: this.now(), image, records: await this.listRecords(imageId)};
     return await this.backend.put(snapshots(imageId), id, data, {expectedVersion: 0});

@@ -1,4 +1,4 @@
-import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlEncode, utf8EncodeStrict} from '../support/portable-bytes.js';
 import {integerValue, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {
   objectVersionToken,
@@ -75,7 +75,8 @@ function normalizeRevisionNumber(frontierOrRevision, label = 'frontier revision'
 
 function branchObjectId(name) {
   const validName = requiredText(name, 'branch name');
-  return `${BRANCH_OBJECT_PREFIX}${base64urlEncode(utf8Encode(validName))}`;
+  // Strict: two branch names never share one head object (ADR 0108).
+  return `${BRANCH_OBJECT_PREFIX}${base64urlEncode(utf8EncodeStrict(validName, 'branch name'))}`;
 }
 
 function isBranchHeadRecord(record) {

@@ -256,9 +256,10 @@ Not established:
 - **Writes that append no history.** A raw backend write, a relocation marker and a write on a
   peer do not move the frontier. A raw write to a record the publication names is caught by its
   expected version; one to any other record is not seen.
-- **Other multi-write seams.** The file-projection import apply (`lagrange-images-wnxa`) and the
-  managed upgrade (`lagrange-images-awai`) still write in several steps. They are to reuse this
-  owner.
+- **Other multi-write seams.** Nothing but the branch merge uses the publication. The
+  file-projection import apply (`lagrange-images-wnxa`) and the managed upgrade
+  (`lagrange-images-awai`; its demands are ADR 0113) were not examined or changed here. Where
+  such a seam publishes several records in steps, it is to reuse this owner, not add another.
 - **`applyImageMerge` called directly.** It publishes atomically at the frontier it reads, and
   writes over whatever the Image holds: the divergence rule belongs to `mergeBranches`. It does
   not apply the plan's removals unless given them, as before.
