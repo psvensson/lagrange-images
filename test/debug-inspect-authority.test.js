@@ -8,6 +8,7 @@ import {
   AuthorityError,
   BLOCK_EXECUTE_OPERATION,
   ConditionRuntime,
+  ExecutedInspectionFailedError,
   ExecutedInspectionRefusedError,
   OBJECT_READ_OPERATION,
   authorizedInspectExecutionCondition,
@@ -19,9 +20,11 @@ import {
   installSymmetricSmalltalkBlock,
   installSymmetricSmalltalkStandardImage,
   integerValue,
+  listAvailableRestarts,
   objectRef,
   objectResource,
   parseObjectResource,
+  pinnedRef,
   publishSmalltalkClassGlobals,
   textValue,
 } from '../src/runtime.js';
@@ -51,6 +54,13 @@ import {
 // itself; any other ref is an opaque token local to the result. Selectors, languages,
 // representations, metadata, receiver Values and condition text are not returned, on the clean,
 // the handled, the unhandled and the cancelled path alike.
+//
+// (d) AND (e) (ADR 0112 decisions 8 and 10). A failed call says which of three things happened and
+// nothing else: nothing ran; the executor was entered; the run completed and the report was
+// refused or failed. The value the run answers follows the identity rule of the report.
+//
+// POSITIVE CONTROLS. Every refusal and every withheld item has a control beside it: the same call
+// with the missing grant runs and writes, or the trusted helper returns what was withheld.
 //
 // The (b) and first (c) tests use a caller that is allowed every demand EXCEPT an `object/read` it
 // holds no grant for. That keeps them red or green on their own claim, whatever (a) demands.
@@ -244,12 +254,28 @@ function assertRefusedAfterExecution(error, denied) {
   assert.ok(error instanceof ExecutedInspectionRefusedError, `expected ExecutedInspectionRefusedError, got ${error}`);
   assert.ok(error instanceof AuthorityError);
   assert.equal(error.name, 'ExecutedInspectionRefusedError');
-  assert.equal(error.executed, true);
+  assert.deepEqual([error.executed, error.phase, error.reason], [true, 'execution-completed', 'authority-refused']);
   assert.equal(error.operation, OBJECT_READ_OPERATION);
   assert.equal(error.resource, objectResource(denied.imageId, denied.objectId));
   for (const text of [SECRET_RESTART_NAME, FAR_RESTART_NAME, 'chain/', 'restart-target']) {
     assert.ok(!error.message.includes(text), `the refusal message names ${text}`);
   }
+}
+
+// The positive control of a refusal before execution: the same call with the grants it lacked
+// reaches the executor, and the Block really writes the object the caller holds nothing on.
+async function assertAdmittedRunWrites({inspect, hitsOf, victim}, options) {
+  const result = await inspect(options);
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.value, integerValue(99n));
+  assert.deepEqual(await hitsOf(victim), integerValue(99n), 'positive control: the Block ran and wrote');
+}
+
+// The positive control of a withheld restart chain: the trusted helper reads the same chain and
+// returns its names.
+async function trustedRestartNames(runtime, binding) {
+  const restarts = await listAvailableRestarts({images: runtime.images, restartBindingRef: binding});
+  return restarts.map((entry) => entry.name);
 }
 
 async function settle(promise) {
@@ -361,6 +387,12 @@ test('(a) object/read on a Block is not authority to run it: the seam refuses be
     );
     assert.equal(executions(timeline), 0, 'the executor must not be entered');
     assert.deepEqual(await hitsOf(victim), before, 'the ungranted object must not have been written');
+    assert.notDeepEqual(before, integerValue(99n));
+
+    await assertAdmittedRunWrites({inspect, hitsOf, victim}, {
+      block: mutator,
+      grants: [readDemand(mutator), executeDemand(mutator)],
+    });
   });
 });
 
@@ -404,11 +436,16 @@ test('(a) block/execute names one Block: a grant on another Block, or without ob
     );
     assert.equal(executions(timeline), 0, 'the executor must not be entered');
     assert.deepEqual(await hitsOf(victim), before);
+
+    await assertAdmittedRunWrites({inspect, hitsOf, victim}, {
+      block: mutator,
+      grants: [readDemand(mutator), executeDemand(mutator)],
+    });
   });
 });
 
 test('(a) an execution authority that is absent, null or not an AuthorityContext refuses the run before any demand', async () => {
-  await withWorld(async ({victim, installBlock, hitsOf, timeline, inspect}) => {
+  await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
     const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
     const before = await hitsOf(victim);
 
@@ -421,36 +458,88 @@ test('(a) an execution authority that is absent, null or not an AuthorityContext
     }
     assert.deepEqual(timeline, [], 'no demand, no read and no execution');
     assert.deepEqual(await hitsOf(victim), before);
+
+    // With an AuthorityContext, even one holding no grants, the same call runs.
+    await assertAdmittedRunWrites({inspect, hitsOf, victim}, {
+      block: mutator,
+      mode: 'allow-all',
+      executionAuthority: runtime.authority.issue({principal: 'principal:execution', grants: []}),
+    });
   });
 });
 
-test('(a) the Block demanded is the Block that runs: an activation that is not frozen data is refused before any demand', async () => {
+// Immutable data all the way down: a primitive, or a frozen plain object or array whose own
+// properties are data properties holding such data.
+function isImmutableData(value) {
+  if (value === null || typeof value !== 'object') return typeof value !== 'function';
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== Array.prototype) return false;
+  if (!Object.isFrozen(value)) return false;
+  return Reflect.ownKeys(value).every((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return Object.hasOwn(descriptor, 'value') && isImmutableData(descriptor.value);
+  });
+}
+
+test('(a) the Block demanded is the Block that runs: only an activation the invocation service prepared is admitted', async () => {
   await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
     const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
     const decoy = await installBlock('decoy', '[ :p | 1 ]');
     const before = await hitsOf(victim);
     const real = await runtime.invocations.prepareActivation({block: mutator, arguments: [victim]});
     const shown = await runtime.invocations.prepareActivation({block: decoy, arguments: [victim]});
+    const sent = await runtime.invocations.sendMessage(
+      {languageId: LANG, receiver: victim, message: textValue('hits'), arguments: []},
+      {dispatchImage: IMAGE},
+    );
 
-    // Host-built: answers as the granted decoy until the last admission demand was allowed, then
-    // as the mutator. Frozen, but its properties are accessors.
+    // What the invocation service builds is immutable data all the way down, the code and
+    // environment refs included. That is the owner's material: the seam admits it by identity.
+    for (const prepared of [real, shown, sent]) assert.ok(isImmutableData(prepared));
+    assert.notEqual(shown.code.objectId, real.code.objectId);
+
+    // `admitted` flips once the last admission demand was allowed.
     let admitted = false;
+    // Answers as the granted decoy until admission, then as the mutator. Frozen, with accessors.
     const shifting = Object.freeze(Object.defineProperties({}, Object.fromEntries(
       Object.keys(real).map((key) => [key, {enumerable: true, get: () => (admitted ? real : shown)[key]}]),
     )));
+    // The executor compares the activation's code ref with the Block record, reading kind, imageId
+    // and objectId, and then reads imageId and objectId again to fetch the code. This frozen ref
+    // answers as the decoy's code for the comparison and as the mutator's for the fetch: an imageId
+    // read that directly follows an objectId read, after admission, is the fetch.
+    const shiftingCodeRef = () => {
+      let last = null;
+      let fetching = false;
+      const read = (name, value) => () => {
+        if (admitted && name === 'imageId' && last === 'objectId') fetching = true;
+        last = name;
+        return value();
+      };
+      return Object.freeze(Object.defineProperties({}, {
+        kind: {enumerable: true, get: read('kind', () => shown.code.kind)},
+        imageId: {enumerable: true, get: read('imageId', () => shown.code.imageId)},
+        objectId: {enumerable: true, get: read('objectId', () => (fetching ? real : shown).code.objectId)},
+      }));
+    };
+    const accessorBackedRef = (ref) => Object.freeze(Object.defineProperties({}, {
+      kind: {enumerable: true, value: ref.kind},
+      imageId: {enumerable: true, get: () => ref.imageId},
+      objectId: {enumerable: true, get: () => ref.objectId},
+    }));
+
     const attempts = [
+      // The reviewer's reproduction: the decoy's request with an accessor-backed code ref.
+      Object.freeze({...shown, code: shiftingCodeRef()}),
+      // The same for the lexical environment the executor resolves bindings in.
+      Object.freeze({...shown, environment: accessorBackedRef(objectRef(IMAGE, 'another-environment'))}),
       shifting,
-      // Data, but not frozen: it could be changed after admission.
+      // A Proxy over the service's own request, lying after admission, and one that never lies.
+      new Proxy(shown, {get: (target, key) => (admitted ? real : target)[key]}),
+      new Proxy(shown, {}),
+      // Copies: equal to the service's request in every property, frozen or not. Not the service's.
+      Object.freeze({...shown}),
       {...shown},
-      Object.freeze({...shown, block: {...shown.block}}),
-      // A frozen Block ref with no properties of its own: every read would go to its prototype.
-      Object.freeze({...shown, block: Object.freeze(Object.create(shown.block))}),
-      Object.freeze({...shown, arguments: [...shown.arguments]}),
-      // A frozen dispatch record with no properties of its own: every read goes to a prototype
-      // that is not frozen, so what the executor reads could change after admission.
-      Object.freeze({...shown, dispatch: Object.freeze(Object.create({message: {value: 'late'}}))}),
-      // Not the seven properties the invocation service builds.
-      Object.freeze({...shown, extra: true}),
       Object.freeze(Object.create(shown)),
     ];
     for (const activation of attempts) {
@@ -465,29 +554,26 @@ test('(a) the Block demanded is the Block that runs: an activation that is not f
             if (demand.operation === BLOCK_EXECUTE_OPERATION) admitted = true;
           },
         }),
-        (error) => error instanceof TypeError && /frozen activation-request/.test(error.message),
+        (error) => error instanceof TypeError
+          && error.executed === undefined
+          && /an activation the invocation service prepared/.test(error.message),
       );
     }
     assert.deepEqual(timeline, [], 'no demand, no read and no execution');
     assert.deepEqual(await hitsOf(victim), before, 'the Block that was not demanded must not have run');
 
-    // A Proxy over a real activation reports the target's frozen data, so it is admitted as the
-    // decoy. It cannot then answer as the mutator: the language refuses a Proxy that reports another
-    // value for a frozen data property. The decoy's grants never run the mutator.
-    admitted = false;
-    const lying = new Proxy(shown, {get: (target, key) => (admitted ? real : target)[key]});
-    await assert.rejects(
-      () => inspect({
-        block: decoy,
-        activation: lying,
-        grants: [readDemand(decoy), executeDemand(decoy)],
-        afterDemand: (demand) => {
-          if (demand.operation === BLOCK_EXECUTE_OPERATION) admitted = true;
-        },
-      }),
-      TypeError,
-    );
-    assert.deepEqual(await hitsOf(victim), before, 'the Block that was not demanded must not have run');
+    // Positive controls. The service's own request for the same Block is admitted with the same
+    // grants and runs the decoy.
+    const honest = await inspect({block: decoy, activation: shown, grants: [readDemand(decoy), executeDemand(decoy)]});
+    assert.deepEqual(honest.value, integerValue(1n));
+    assert.equal(executions(timeline), 1);
+    assert.deepEqual(await hitsOf(victim), before);
+    // And the accessor-backed code ref is a real attack: the executor, given it directly, compares
+    // the decoy's code, fetches the mutator's, runs it and writes the victim.
+    admitted = true;
+    const attacked = await runtime.executor.execute(Object.freeze({...shown, code: shiftingCodeRef()}));
+    assert.deepEqual(attacked, integerValue(99n));
+    assert.deepEqual(await hitsOf(victim), integerValue(99n));
   });
 });
 
@@ -500,6 +586,11 @@ test('(a) minimum: a caller holding only object/read on a Block does not write a
 
     assert.deepEqual(await hitsOf(victim), before, 'the ungranted object must not have been written');
     assert.equal(result, null, 'no value computed from the ungranted object may be returned');
+
+    await assertAdmittedRunWrites({inspect, hitsOf, victim}, {
+      block: mutator,
+      grants: [readDemand(mutator), executeDemand(mutator)],
+    });
   });
 });
 
@@ -522,6 +613,8 @@ test('(c) every object the seam reads while listing restarts is preceded by its 
     if (error) assert.ok(error instanceof AuthorityError, `expected AuthorityError, got ${error}`);
     const names = (result?.conditionReport?.restarts ?? []).map((entry) => entry.name);
     assert.ok(!names.includes(SECRET_RESTART_NAME), 'a name read from an ungranted object was returned');
+    // Positive control: the trusted helper reads that chain and returns the name.
+    assert.deepEqual(await trustedRestartNames(runtime, binding), [SECRET_RESTART_NAME]);
   });
 });
 
@@ -594,6 +687,21 @@ for (const denied of CHAIN_RECORD_IDS) {
       assert.deepEqual(undemandedReads(timeline), []);
       // The chain is only known after the run, so this refusal comes after the run's effects.
       assert.equal(executions(timeline), 1);
+
+      // Positive controls: the trusted helper returns the name, and so does the seam once the
+      // caller holds the denied record too.
+      assert.deepEqual(await trustedRestartNames(runtime, binding), [SECRET_RESTART_NAME]);
+      const granted = await inspect({
+        block: handled,
+        grants: [
+          readDemand(handled),
+          executeDemand(handled),
+          readDemand(binding),
+          ...CHAIN_RECORD_IDS.map((objectId) => readDemand(objectRef(IMAGE, objectId))),
+        ],
+        restartBindingRef: binding,
+      });
+      assert.deepEqual(granted.conditionReport.restarts.map((entry) => entry.name), [SECRET_RESTART_NAME]);
     });
   });
 }
@@ -618,6 +726,20 @@ test('(c) without object/read on the restart binding the call is refused before 
     );
     assert.equal(executions(timeline), 0);
     assert.ok(!timeline.some((entry) => entry.event === 'read'));
+
+    // Positive control: with the binding and its chain granted, the same call runs and lists.
+    const granted = await inspect({
+      block: handled,
+      grants: [
+        readDemand(handled),
+        executeDemand(handled),
+        readDemand(binding),
+        ...CHAIN_RECORD_IDS.map((objectId) => readDemand(objectRef(IMAGE, objectId))),
+      ],
+      restartBindingRef: binding,
+    });
+    assert.equal(executions(timeline), 1);
+    assert.deepEqual(granted.conditionReport.restarts.map((entry) => entry.name), [SECRET_RESTART_NAME]);
   });
 });
 
@@ -697,6 +819,25 @@ for (const denied of FAR_RECORDS) {
       assert.equal(result, null, 'no value and no report is returned');
       assert.ok(!wasRead(timeline, denied), `${label} was read`);
       assert.deepEqual(undemandedReads(timeline), []);
+
+      // Positive controls: the trusted helper returns both names, and so does the seam once the
+      // caller holds the denied record too.
+      assert.deepEqual(await trustedRestartNames(runtime, binding), [SECRET_RESTART_NAME, FAR_RESTART_NAME]);
+      const granted = await inspect({
+        block: handled,
+        grants: [
+          readDemand(handled),
+          executeDemand(handled),
+          readDemand(binding),
+          ...nearRecords.map(readDemand),
+          ...FAR_RECORDS.map(readDemand),
+        ],
+        restartBindingRef: binding,
+      });
+      assert.deepEqual(
+        granted.conditionReport.restarts.map((entry) => entry.name),
+        [SECRET_RESTART_NAME, FAR_RESTART_NAME],
+      );
     });
   });
 }
@@ -762,6 +903,10 @@ function assertAllowlistOnly(result, demanded) {
   };
 
   assert.deepEqual(keysOf(result), RESULT_KEYS, 'result keys');
+  // The value: nothing, an immediate Value, or an identity under the same rule as the report.
+  if (result.value !== null && (isOpaque(result.value) || ['ref', 'pinned-ref'].includes(result.value.kind))) {
+    assertIdentity(result.value.kind === 'pinned-ref' ? objectRef(result.value.imageId, result.value.objectId) : result.value, 'value');
+  }
   assert.ok(
     OUTCOMES.some(([status, errorName, description]) =>
       result.status === status && result.errorName === errorName && result.description === description),
@@ -897,6 +1042,19 @@ test('(b) unhandled path: only allowlisted fields, opaque identities, no receive
       ['demand', 'block/execute', IMAGE, 'leaker'],
       ['execute'],
     ]);
+
+    // Tokens are local to one result: a second call starts again at 1 and, for the same run, gives
+    // the same tokens. Nothing carries over from call to call.
+    const again = await inspect({block: leaker, grants: [readDemand(leaker)], mode: 'reads-only'});
+    for (const report of [result, again]) {
+      const tokens = [...new Set(reportText(report).match(/"opaqueId":\d+/g))].map((text) => Number(text.split(':')[1]));
+      assert.ok(tokens.length > 1);
+      assert.deepEqual(tokens.sort((a, b) => a - b), tokens.map((_, index) => index + 1), 'tokens count from 1');
+    }
+    assert.deepEqual(
+      again.stackReport.frames.map((frame) => [frame.block, frame.code, frame.receiver, frame.definingBehavior]),
+      frames.map((frame) => [frame.block, frame.code, frame.receiver, frame.definingBehavior]),
+    );
   });
 });
 
@@ -1066,6 +1224,15 @@ test('(b) whatever a run puts into the condition runtime, only allowlisted field
       },
     });
 
+    // Positive control: the trusted report of the same run carries all of it.
+    const trustedRuntime = new ConditionRuntime();
+    await hostileExecutor('completed').execute(null, {conditionRuntime: trustedRuntime});
+    const trustedText = JSON.stringify([captureActivationStackReport(trustedRuntime), trustedRuntime.lastSignalSnapshot()]);
+    for (const secret of ['SECRET-OBJECT', 'SECRET-SELECTOR', 'SECRET-METADATA', 'SECRET-DESCRIPTION', 'SECRET-RESTART-NAME']) {
+      assert.ok(trustedText.includes(secret), `the trusted report holds ${secret}`);
+    }
+    timeline.length = 0;
+
     for (const [ending, status] of [['completed', 'completed'], ['unhandled', 'unhandled-condition'], ['cancelled', 'cancelled']]) {
       // eslint-disable-next-line no-await-in-loop
       const result = await inspect({
@@ -1129,6 +1296,425 @@ test('(b) an identity demanded in this call is returned as itself, also when it 
     assert.deepEqual(asked.conditionReport.stackReport.frames[reached].block, signaller);
     assert.deepEqual(asked.conditionReport.stackReport.frames[0].block, entry);
     assert.ok(isOpaque(asked.conditionReport.stackReport.frames[reached].code), 'its code was not asked for');
+  });
+});
+
+// --- (e) the value the run answers (ADR 0112 decision 10) ---
+
+// Runs the activation for real, then answers `answer` in place of what the Block answered.
+const answering = (runtime, timeline, answer) => ({
+  async execute(activation, options) {
+    timeline.push({event: 'execute'});
+    await runtime.executor.execute(activation, options);
+    return answer;
+  },
+});
+
+test('(e) an immediate answer is returned as it is; a ref answer is itself only when it was demanded in this call', async () => {
+  await withWorld(async ({runtime, victim, installBlock, inspect}) => {
+    const trusted = async (block, args) => runtime.executor.execute(
+      await runtime.invocations.prepareActivation({block, arguments: args}),
+    );
+    const grantsFor = (block) => [readDemand(block), executeDemand(block)];
+
+    // Immediates: the Value the run answered, unchanged.
+    for (const [id, source, expected] of [
+      ['answers-integer', '[ :p | p poke. p hits ]', integerValue(99n)],
+      ['answers-text', "[ :p | 'plain text' ]", textValue('plain text')],
+      ['answers-boolean', '[ :p | true ]', {kind: 'boolean', value: true}],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      const block = await installBlock(id, source);
+      // eslint-disable-next-line no-await-in-loop
+      const result = await inspect({block, grants: grantsFor(block)});
+      assert.deepEqual(result.value, expected);
+      // eslint-disable-next-line no-await-in-loop
+      assert.deepEqual(await trusted(block, [victim]), expected);
+    }
+
+    // A fresh object: the caller was asked nothing about it, so its ref is a token.
+    const fresh = await installBlock('answers-fresh', '[ :p | Probe new ]');
+    const raw = await trusted(fresh, [victim]);
+    assert.ok(isRef(raw) && raw.objectId.length > 0, 'positive control: the trusted run answers the ref');
+    const made = await inspect({block: fresh, grants: grantsFor(fresh)});
+    assert.deepEqual(made.value, {opaqueId: 1});
+    assertAllowlistOnly(made, [fresh]);
+
+    // The Block answers its argument. Given itself, it answers a ref the caller was asked
+    // object/read for in this call: returned as itself. Given another Block, a token.
+    const echo = await installBlock('answers-argument', '[ :x | x ]');
+    const other = await installBlock('other', '[ :p | 1 ]');
+    assert.deepEqual(await trusted(echo, [echo]), echo);
+    assert.deepEqual(await trusted(echo, [other]), other);
+    assert.deepEqual((await inspect({block: echo, arguments: [echo], grants: grantsFor(echo)})).value, echo);
+    const hidden = await inspect({block: echo, arguments: [other], grants: [...grantsFor(echo), readDemand(other)]});
+    assert.deepEqual(hidden.value, {opaqueId: 1}, 'a grant the seam did not demand in this call does not count');
+    assert.ok(!JSON.stringify(hidden.value).includes('other'));
+
+    // In Symmetric Smalltalk nil is not an immediate Value: it is a ref to an object of the Image,
+    // and the seam, which knows no language, treats it as any other ref.
+    const nothing = await installBlock('answers-nil', '[ :p | nil ]');
+    assert.equal((await trusted(nothing, [victim])).kind, 'ref');
+    assert.deepEqual((await inspect({block: nothing, grants: grantsFor(nothing)})).value, {opaqueId: 1});
+  });
+});
+
+test('(e) an object that appears in a frame and is then answered has one token in the result', async () => {
+  await withWorld(async ({runtime, victim, installBlock, inspect}) => {
+    const giveBack = await installBlock('give-back', '[ :p | [ p fail ] on: Error do: [ :ex | ex return: p ] ]');
+    // Positive control: the trusted run answers the victim, which is the receiver of the `fail` frame.
+    const conditionRuntime = new ConditionRuntime();
+    const raw = await runtime.executor.execute(
+      await runtime.invocations.prepareActivation({block: giveBack, arguments: [victim]}),
+      {conditionRuntime},
+    );
+    assert.deepEqual(raw, victim);
+    const trustedFrames = captureActivationStackReport(conditionRuntime.lastSignalSnapshot().frames).frames;
+    const failing = trustedFrames.findIndex((frame) => frame.selector === 'fail');
+    assert.deepEqual(trustedFrames[failing].receiver, victim);
+
+    const result = await inspect({block: giveBack, grants: [readDemand(giveBack), executeDemand(giveBack)]});
+
+    assertAllowlistOnly(result, [giveBack]);
+    assert.ok(isOpaque(result.value));
+    assert.deepEqual(result.value, result.conditionReport.stackReport.frames[failing].receiver);
+    assert.ok(!JSON.stringify(result.value).includes(victim.objectId));
+  });
+});
+
+test('(e) a pinned ref is a ref, and an answer outside the Value grammar is not returned', async () => {
+  await withWorld(async ({runtime, victim, installBlock, timeline, inspect}) => {
+    const entry = await installBlock('entry', '[ :p | 1 ]');
+    const grants = [readDemand(entry), executeDemand(entry)];
+    const inspectAnswer = (answer) => settle(inspect({block: entry, grants, executor: answering(runtime, timeline, answer)}));
+    const rawAnswer = async (answer) => answering(runtime, [], answer).execute(
+      await runtime.invocations.prepareActivation({block: entry, arguments: [victim]}),
+      {},
+    );
+
+    // A pinned ref to an object the caller was asked nothing about: a token. To the entry Block:
+    // itself, revision included.
+    const pinnedSecret = pinnedRef(IMAGE, 'SECRET-OBJECT', 7);
+    assert.deepEqual(await rawAnswer(pinnedSecret), pinnedSecret);
+    assert.deepEqual((await inspectAnswer(pinnedSecret)).result.value, {opaqueId: 1});
+    const pinnedEntry = pinnedRef(IMAGE, entry.objectId, 7);
+    assert.deepEqual((await inspectAnswer(pinnedEntry)).result.value, pinnedEntry);
+
+    // The Value grammar has no composite. An answer that holds Values but is not one, here both
+    // kinds of ref and an immediate in an array or a record, is not walked and not returned.
+    for (const composite of [
+      [objectRef(IMAGE, 'SECRET-OBJECT'), entry, integerValue(1n)],
+      {kind: 'record', fields: {secret: objectRef(IMAGE, 'SECRET-OBJECT'), own: entry, count: integerValue(1n)}},
+      null,
+      undefined,
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      assert.deepEqual(await rawAnswer(composite), composite, 'positive control: the executor answers it');
+      // eslint-disable-next-line no-await-in-loop
+      const {result, error} = await inspectAnswer(composite);
+      assert.equal(result, null);
+      assertFailedAfterExecution(error, 'report-failed', ['SECRET', 'entry']);
+    }
+  });
+});
+
+// --- (d) the three ways the seam fails: before execution, execution entered, execution completed ---
+
+const RUN_FAILED_TEXT = 'the executor was entered and the activation ended with an error that is not reported. '
+  + 'Whether it ran, how far, and what it wrote are not known. Calling again executes the activation again';
+const REPORT_FAILED_TEXT = 'the activation was executed and its effects stand, but its inspection report could not be built. '
+  + 'Calling again executes the activation again';
+
+// ADR 0112 decision 8: fixed text, `executed: true`, a closed reason, and nothing of the error
+// underneath: not its class, message, fields or cause.
+function assertFailedAfterExecution(error, reason, secrets) {
+  assert.ok(error instanceof ExecutedInspectionFailedError, `expected ExecutedInspectionFailedError, got ${error}`);
+  assert.ok(!(error instanceof AuthorityError), 'not an AuthorityError: it names no demand of the seam');
+  assert.equal(error.message, reason === 'run-failed' ? RUN_FAILED_TEXT : REPORT_FAILED_TEXT);
+  assert.deepEqual(
+    Reflect.ownKeys(error).sort(),
+    ['executed', 'message', 'name', 'phase', 'reason', 'stack'],
+    'no operation, resource, selector, cause or other field',
+  );
+  assert.deepEqual(
+    [error.name, error.executed, error.phase, error.reason],
+    ['ExecutedInspectionFailedError', true, reason === 'run-failed' ? 'execution-entered' : 'execution-completed', reason],
+  );
+  assert.equal(error.cause, undefined);
+  for (const secret of secrets) {
+    assert.ok(!`${error.message}\n${error.stack}`.includes(secret), `the error discloses ${secret}`);
+  }
+}
+
+test('(d) an AuthorityError raised by the run is not a refusal before execution: run-failed, without the run\'s demand', async () => {
+  await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
+    const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
+    const before = await hitsOf(victim);
+    // The run writes the victim and then asks for a host capability its execution authority does
+    // not hold. The refusal is the authority service's own, raised the way the executor's `require`
+    // capability raises it for executed code: under the execution authority, naming the RUN's demand.
+    const runDemand = {operation: OBJECT_READ_OPERATION, resource: objectResource(IMAGE, 'RUN-SECRET')};
+    const executor = {
+      async execute(activation, options) {
+        timeline.push({event: 'execute'});
+        await runtime.executor.execute(activation, options);
+        runtime.authority.require(options.authority, runDemand);
+      },
+    };
+    // The fixture is real: run directly, it ends with that AuthorityError.
+    const executionAuthority = runtime.authority.issue({principal: 'principal:execution', grants: []});
+    await assert.rejects(
+      async () => executor.execute(
+        await runtime.invocations.prepareActivation({block: mutator, arguments: [victim]}),
+        {authority: executionAuthority},
+      ),
+      (error) => error instanceof AuthorityError && error.resource === runDemand.resource,
+    );
+    timeline.length = 0;
+
+    const {result, error} = await settle(inspect({
+      block: mutator,
+      executor,
+      executionAuthority,
+      grants: [readDemand(mutator), executeDemand(mutator)],
+    }));
+
+    assert.equal(result, null);
+    assertFailedAfterExecution(error, 'run-failed', ['RUN-SECRET', runDemand.resource, 'object/read']);
+    assert.equal(executions(timeline), 1);
+    assert.deepEqual(await hitsOf(victim), integerValue(99n), 'the run happened and its write stands');
+    assert.notDeepEqual(before, integerValue(99n));
+  });
+});
+
+test('(d) a message that is not understood leaves as run-failed, without its selector', async () => {
+  await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
+    const lost = await installBlock('lost', '[ :p | p poke. p secretSelector ]');
+    // The fixture is real: the trusted run ends with an error that names the selector.
+    const {error: trusted} = await settle(runtime.executor.execute(
+      await runtime.invocations.prepareActivation({block: lost, arguments: [victim]}),
+    ));
+    assert.match(trusted.message, /secretSelector/);
+    assert.ok(!(trusted instanceof ExecutedInspectionFailedError));
+
+    const {result, error} = await settle(inspect({block: lost, grants: [readDemand(lost), executeDemand(lost)]}));
+
+    assert.equal(result, null);
+    assertFailedAfterExecution(error, 'run-failed', ['secretSelector', 'Probe']);
+    assert.equal(executions(timeline), 1);
+    assert.deepEqual(await hitsOf(victim), integerValue(99n), 'the run happened and its write stands');
+  });
+});
+
+test('(d) a restart chain that leads to an Image that does not exist leaves as report-failed, without its name', async () => {
+  await withWorld(async ({runtime, installBlock, timeline, inspect}) => {
+    const restartBlock = await installBlock('restart-target', '[ :p | 7 ]');
+    const handled = await installBlock('handled', '[ :p | [ p fail ] on: Error do: [ :ex | ex return: 5 ] ]');
+    const binding = await installRestartChain(runtime, restartBlock, {next: objectRef('no-such-image', 'chain/cell')});
+    // The trusted helper is unchanged: it raises the read failure as it is.
+    await assert.rejects(
+      () => listAvailableRestarts({images: runtime.images, restartBindingRef: binding}),
+      /no-such-image/,
+    );
+
+    const {result, error} = await settle(inspect({block: handled, mode: 'allow-all', restartBindingRef: binding}));
+
+    assert.equal(result, null);
+    assertFailedAfterExecution(error, 'report-failed', ['no-such-image', 'chain/', SECRET_RESTART_NAME]);
+    assert.equal(executions(timeline), 1);
+  });
+});
+
+test('(d) what the caller\'s require throws after the run: a refusal names the seam\'s own demand, anything else is report-failed', async () => {
+  await withWorld(async ({runtime, installBlock, timeline, inspect}) => {
+    const restartBlock = await installBlock('restart-target', '[ :p | 7 ]');
+    const handled = await installBlock('handled', '[ :p | [ p fail ] on: Error do: [ :ex | ex return: 5 ] ]');
+    const binding = await installRestartChain(runtime, restartBlock);
+    const cell = objectRef(IMAGE, 'chain/cell');
+    const onCell = (thrown) => (demand) => {
+      if (demand.resource === objectResource(cell.imageId, cell.objectId)) throw thrown;
+    };
+
+    // An AuthorityError whose fields are not the demand that was made.
+    const forged = new AuthorityError('SECRET-TEXT', {operation: 'SECRET-OPERATION', resource: 'SECRET-RESOURCE'});
+    const refused = await settle(inspect({
+      block: handled,
+      mode: 'allow-all',
+      restartBindingRef: binding,
+      afterDemand: onCell(forged),
+    }));
+    assertRefusedAfterExecution(refused.error, cell);
+    assert.ok(!`${refused.error.message}\n${refused.error.stack}`.includes('SECRET'));
+    assert.equal(refused.error.cause, undefined);
+
+    // Not an AuthorityError: the report could not be built, and nothing says "refused".
+    const failed = await settle(inspect({
+      block: handled,
+      mode: 'allow-all',
+      restartBindingRef: binding,
+      afterDemand: onCell(new RangeError('SECRET-HOST-TEXT')),
+    }));
+    assertFailedAfterExecution(failed.error, 'report-failed', ['SECRET', 'chain/']);
+    assert.equal(executions(timeline), 2);
+
+    // Before the executor is entered, an error leaves as it is.
+    timeline.length = 0;
+    const early = new RangeError('before the run');
+    const before = await settle(inspect({
+      block: handled,
+      mode: 'allow-all',
+      restartBindingRef: binding,
+      afterDemand: (demand) => {
+        if (demand.operation === BLOCK_EXECUTE_OPERATION) throw early;
+      },
+    }));
+    assert.equal(before.error, early);
+    assert.equal(executions(timeline), 0);
+  });
+});
+
+test('(d) before execution: malformed input is a TypeError as it is, and nothing is demanded or run', async () => {
+  await withWorld(async ({runtime, victim, installBlock, hitsOf}) => {
+    const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
+    const before = await hitsOf(victim);
+    const demands = [];
+    const base = {
+      images: runtime.images,
+      executor: runtime.executor,
+      invocations: runtime.invocations,
+      activation: await runtime.invocations.prepareActivation({block: mutator, arguments: [victim]}),
+      authority: runtime.authority.issue({principal: 'principal:execution', grants: []}),
+      require: (demand) => {
+        demands.push(demand);
+      },
+    };
+    for (const override of [
+      {require: undefined},
+      {require: {}},
+      {executor: null},
+      {executor: {}},
+      {activation: null},
+      {activation: undefined},
+      {restartBindingRef: 'chain/binding'},
+      {restartBindingRef: pinnedRef(IMAGE, 'chain/binding', 1)},
+      // An id that is not well-formed text is not a ref at all (ADR 0108).
+      {restartBindingRef: {kind: 'ref', imageId: IMAGE, objectId: '\ud800'}},
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      const {error} = await settle(authorizedInspectExecutionCondition({...base, ...override}));
+      assert.ok(error instanceof TypeError, `${Object.keys(override)}: expected TypeError, got ${error}`);
+      assert.equal(error.executed, undefined);
+      assert.equal(error.phase, undefined);
+    }
+    assert.deepEqual(demands, []);
+    assert.deepEqual(await hitsOf(victim), before);
+
+    // Positive control: the same arguments, unchanged, run the Block.
+    const result = await authorizedInspectExecutionCondition(base);
+    assert.deepEqual(result.value, integerValue(99n));
+    assert.equal(demands.length, 2);
+    assert.deepEqual(await hitsOf(victim), integerValue(99n));
+  });
+});
+
+test('(d) execution entered: however the run ends in error, the caller learns only that the executor was entered', async () => {
+  await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
+    const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
+    const grants = [readDemand(mutator), executeDemand(mutator)];
+    const before = await hitsOf(victim);
+    const fieldThatThrows = () => Object.defineProperty(new Error('SECRET-FIELD-TEXT'), 'conditionSnapshot', {
+      get() {
+        throw new Error('SECRET-GETTER-TEXT');
+      },
+    });
+    const endings = [
+      // A host or backend failure after the Block wrote.
+      ['host failure', async (activation, options) => {
+        await runtime.executor.execute(activation, options);
+        throw new Error('SECRET-BACKEND-TEXT');
+      }],
+      ['synchronous throw', () => {
+        throw new RangeError('SECRET-SYNC-TEXT');
+      }],
+      ['error whose field throws when read', async () => {
+        throw fieldThatThrows();
+      }],
+      ['thrown value that is not an error', async () => {
+        // eslint-disable-next-line no-throw-literal
+        throw 'SECRET-STRING';
+      }],
+    ];
+    for (const [label, finish] of endings) {
+      // Positive control: called directly, the executor ends with the underlying error.
+      // eslint-disable-next-line no-await-in-loop
+      const direct = await settle((async () => finish(
+        await runtime.invocations.prepareActivation({block: mutator, arguments: [victim]}),
+        {},
+      ))());
+      assert.ok(String(direct.error?.message ?? direct.error).includes('SECRET'), label);
+
+      const executor = {
+        execute(activation, options) {
+          timeline.push({event: 'execute'});
+          return finish(activation, options);
+        },
+      };
+      // eslint-disable-next-line no-await-in-loop
+      const {result, error} = await settle(inspect({block: mutator, grants, executor}));
+      assert.equal(result, null, label);
+      assertFailedAfterExecution(error, 'run-failed', ['SECRET']);
+    }
+    assert.equal(executions(timeline), endings.length);
+    assert.notDeepEqual(before, integerValue(99n));
+    assert.deepEqual(await hitsOf(victim), integerValue(99n), 'the host-failure run wrote before it failed');
+  });
+});
+
+test('(d) execution completed: a refusal or a failure while reporting says the run returned, and nothing else', async () => {
+  await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
+    const restartBlock = await installBlock('restart-target', '[ :p | 7 ]');
+    const handled = await installBlock('handled', '[ :p | p poke. [ p fail ] on: Error do: [ :ex | ex return: 5 ] ]');
+    const binding = await installRestartChain(runtime, restartBlock);
+    const bindingResource = objectResource(binding.imageId, binding.objectId);
+
+    // The caller's object/read on the binding is allowed at admission and refused when the seam
+    // demands it again before reading: the grant was withdrawn while the Block ran.
+    let asked = 0;
+    const revoked = await settle(inspect({
+      block: handled,
+      mode: 'allow-all',
+      restartBindingRef: binding,
+      afterDemand: (demand) => {
+        if (demand.resource !== bindingResource) return;
+        asked += 1;
+        if (asked === 2) throw new AuthorityError('withdrawn', {operation: demand.operation, resource: demand.resource});
+      },
+    }));
+    assertRefusedAfterExecution(revoked.error, binding);
+    assert.ok(!wasRead(timeline, binding), 'the binding was read');
+    assert.deepEqual(await hitsOf(victim), integerValue(99n), 'the run returned and its write stands');
+    // Positive control: the trusted helper reads the binding and lists the restart.
+    assert.deepEqual(await trustedRestartNames(runtime, binding), [SECRET_RESTART_NAME]);
+
+    // A cancellation was captured, and its frames cannot be read.
+    const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
+    const unreadable = () => Object.defineProperty(new ActivationCancelledError('SECRET-REASON'), 'frames', {
+      get() {
+        throw new Error('SECRET-FRAMES-TEXT');
+      },
+    });
+    assert.throws(() => captureActivationStackReport(unreadable().frames), /SECRET-FRAMES-TEXT/, 'positive control');
+    const cancelled = await settle(inspect({
+      block: mutator,
+      grants: [readDemand(mutator), executeDemand(mutator)],
+      executor: {
+        async execute() {
+          timeline.push({event: 'execute'});
+          throw unreadable();
+        },
+      },
+    }));
+    assertFailedAfterExecution(cancelled.error, 'report-failed', ['SECRET']);
   });
 });
 

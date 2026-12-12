@@ -45,7 +45,8 @@ whole report: its fields, its identities and its text.
 
 ## Decision
 
-Decisions 1, 3, 5, 7, 8 and 9 are the owner's, recorded on the Bead on 2026-12-11.
+Decisions 1, 3, 5, 7, 8, 9 and 10 are the owner's, recorded on the Bead on 2026-12-11 and
+2026-12-12.
 
 ### 1. Starting a Block is its own permission
 
@@ -73,8 +74,9 @@ has stopped this seam from starting that Block. It has not stopped sends.
 3. `block/execute` on the entry Block.
 4. Enter the executor, once.
 
-A denial in step 2 or 3 is a plain `AuthorityError`. The seam has read nothing and nothing runs.
-What was read to build the activation, before the seam was called, is under "Not established".
+A denial in step 2 or 3 leaves as the caller's `require` raised it: a plain `AuthorityError`. The
+seam has read nothing and nothing runs (decision 8, outcome 1). What was read to build the
+activation, before the seam was called, is under "Not established".
 
 ### 3. The execution authority is required and explicit
 
@@ -169,16 +171,19 @@ occurrence, and the `block` of a restart the condition runtime registered:
   itself: the entry Block, the restart binding, and each restart record demanded after the run;
 - any other ref is returned as an opaque token `{opaqueId: n}`. Within one result the same object
   has the same token and different objects have different tokens, so the stack stays readable.
-  `n` counts from 1 in order of first appearance. It is not derived from the object's id;
-- a value that is not a ref, such as an immediate receiver, is `null`.
+  `n` counts from 1 in order of first appearance, and starts again in every call. It is not
+  derived from the object's id;
+- a pinned ref is a ref: it names the same object and gets that object's token, or is returned
+  as itself, revision included, when the object was demanded;
+- in the report, a value that is not a ref, such as an immediate receiver, is `null`.
 
 Also returned:
 
-- `value`: what the run answered, when it completed. An execute grant permits that, as in
-  ADR 0104.
+- `value`: what the run answered, when it completed, under decision 10.
 - a restart read from the Image: its `name` and `block`. Both are content of records the caller
   was asked `object/read` for (decision 4).
-- `invocations`: the caller's own argument, unchanged.
+- `invocations`: the caller's own argument, the identical object. It is not produced by the run
+  and carries no Value from it.
 
 **What is returned for the condition:** whether it was handled, the id of the scope that handled
 it, and its identity under the rule above. Not its class, not its description, not its state.
@@ -203,41 +208,88 @@ report through those helpers and then copies the allowlisted fields out of it.
 The trusted `captureActivationStackReport`, `captureConditionAndStackReport` and
 `listAvailableRestarts` return what they returned before.
 
-### 7. The request is validated once, and the Block demanded is the Block that runs
+### 7. Admission is bound to the exact execution material consumed
 
-The executor reads the activation again after admission. The seam has to hand it the caller's
-activation object itself: the dispatch frame of a method activation is recorded against that
-object (ADR 0050 decision 5b), so a copy would run without it.
+The executor reads the activation again after admission: it compares the activation's code ref
+with the Block record and then reads it again to fetch the code. A frozen host object whose code
+ref answered through an accessor passed every check on its shape, answered as the admitted
+Block's code for the comparison and as another Block's code for the fetch. The admitted Block's
+grants ran other code and wrote an object the caller held nothing on.
 
-So the seam does not copy. It requires exactly what `prepareActivation` and `sendMessage` build:
+The owner's decision: bind admission to the exact execution material consumed, and prefer the
+invocation owner's provenance to ever more elaborate structural checks on arbitrary host objects.
 
-- a frozen object with exactly the seven properties `kind`, `block`, `code`, `environment`,
-  `receiver`, `arguments` and `dispatch`, each an own data property;
-- `kind`, `block`, `receiver`, `arguments` and `dispatch` immutable data all the way down: frozen
-  plain objects and arrays whose own properties are data properties.
+So the seam does not inspect the caller's object at all.
 
-Such a property answers the same on every read. The seam reads the Block ref once and demands on
-what it read, and the executor reads the same ref. A request that is not in this form is refused
-with a `TypeError` before any demand: an accessor-backed object, an object that is not frozen, a
-Block ref or an arguments array that is not frozen, a different set of properties.
+- The invocation service (`src/dispatch/invocation-service.js`) is the only producer of an
+  activation request. `prepareActivation`, which `invokeBlock`, `sendMessage`, `prepareDispatch`
+  and `prepareResolvedDispatch` all go through, builds the request from canonical frozen parts,
+  the Block record's code and environment refs included, and records the exact object it returns.
+  What it returns is immutable data all the way down.
+- It exposes one question, `preparedActivationOf(candidate)`: the service's own request when it
+  prepared this exact object, otherwise `null`.
+- The seam asks that question once. An object the service did not prepare is malformed caller
+  input, refused with a `TypeError` before any demand: a host-built object, a copy that is equal
+  in every property, an object with accessors, a `Proxy` over a prepared activation.
+- From then on the seam uses only what the service answered. The Block it demands is read from
+  that request, and the executor is handed that request. What was admitted is what runs, by
+  construction: no accessor, Proxy or later change to a host object sits between the two.
 
-The invocation service does not freeze `code` and `environment`. They are the Block record's own
-refs. The executor compares them with the Block record before it uses them. See "Not
-established".
+The dispatch frame of a method activation is recorded by the same service against the same
+object (ADR 0050 decision 5b), so a method activation keeps its frame.
 
-Only host JavaScript can build a request in another form, so this is not a principal's
-escalation. It keeps the authorized material and the consumed material the same.
+**Behaviour change for callers.** The seam accepts only an activation that an
+`InvocationService` of the same loaded module prepared. A hand-built object that the earlier
+forms of this decision admitted, because it had the right frozen shape, is refused. Every
+existing caller and test already passed a prepared activation. The seam does not prepare the
+activation itself: preparation reads the Block record, the code artifact and the lexical
+environment, and for a message send it resolves the method, and none of those reads has a demand
+today (see "Not established").
 
-### 8. A refusal before execution and a refusal to report after it are different errors
+### 8. Three outcomes of a failed call, and what the caller may conclude from each
 
-- Before the executor is entered, a refused demand is a plain `AuthorityError`. Nothing ran.
-- After the run, a refused demand on a restart record is an `ExecutedInspectionRefusedError`. It
-  is an `AuthorityError`, so a caller that treats every `AuthorityError` as a denial still does.
-  Its `executed` is `true`, its `operation` and `resource` are those of the denied demand, and
-  its message is fixed text. It carries nothing else about the run or the record.
+A failed call tells the caller which of three things happened, and nothing else.
 
-`executed: true` means the activation ran and its effects stand. Calling again runs it again.
-A caller must not treat this error as "nothing happened", and replay is not thereby safe.
+| outcome | what the caller receives | what the caller may conclude |
+| --- | --- | --- |
+| 1. before execution | the error as it is: a `TypeError`, or the `AuthorityError` the caller's own `require` raised. No `executed`, no `phase` | nothing ran, nothing was read |
+| 2. execution entered | `ExecutedInspectionFailedError`, `phase: 'execution-entered'`, `reason: 'run-failed'` | the executor was entered. Whether the activation ran, how far, and what it wrote are not known |
+| 3. execution completed | `ExecutedInspectionRefusedError`, `phase: 'execution-completed'`, `reason: 'authority-refused'`, with the `operation` and `resource` of the seam's own demand; or `ExecutedInspectionFailedError`, `phase: 'execution-completed'`, `reason: 'report-failed'` | the run returned: a value, a condition or a cancellation was captured. Its effects stand. No part of the report is returned |
+
+In outcomes 2 and 3 the error also carries `executed: true`. It says only that the executor was
+entered. **Calling again is not safe in either: it executes the activation again.** A caller
+must not read an `AuthorityError` after execution as "nothing happened":
+`ExecutedInspectionRefusedError` is an `AuthorityError`, so that a caller treating every
+`AuthorityError` as a denial still does, and its `phase` says the run completed.
+
+The text of each error is fixed. In outcomes 2 and 3 the error never carries the underlying
+error, its class, its message, its fields or a `cause`, or anything else derived from the Image.
+`operation` and `resource` on a refusal are those of the demand the seam was making, never
+fields of what `require` threw. An `AuthorityError` raised inside the run, by a host capability
+the execution authority lacks, names the run's demand and not the seam's: it is outcome 2 and
+its fields are not reported.
+
+Every place the seam can fail:
+
+| where | what fails | outcome |
+| --- | --- | --- |
+| input validation | `require` is not a function; no executor; the activation is not one the invocation service prepared (decision 7); `restartBindingRef` is not an unpinned ref, which includes an id that is not well-formed text (ADR 0108) | 1, `TypeError` |
+| input validation | the execution authority is not an `AuthorityContext` | 1, `AuthorityError` with null `operation` and `resource` |
+| admission | `require` refuses `object/read` on the entry Block or the binding, or `block/execute`; or throws anything else | 1, as thrown |
+| the executor | any error that is not a condition or a cancellation: an `AuthorityError` raised in the run, a message that is not understood, a host or backend failure, a synchronous throw, a thrown value that is not an error | 2 |
+| classifying the run's error | reading the error's own fields throws | 2 |
+| the binding, demanded again after the run | `require` refuses | 3, `authority-refused` |
+| a restart record's demand | `require` refuses | 3, `authority-refused` |
+| any demand after the run | `require` throws something that is not an `AuthorityError` | 3, `report-failed` |
+| a restart record's read | the read fails, for example the chain names an Image that does not exist | 3, `report-failed` |
+| building the report | the captured frames or snapshot cannot be read; the answered value is not a Value (decision 10) | 3, `report-failed` |
+
+A condition and a cancellation are not failures of the call. They are reported, with the closed
+vocabulary of decision 5.
+
+The trusted helpers are unchanged. `listAvailableRestarts`, `captureConditionAndStackReport` and
+`captureActivationStackReport` raise a read failure as it is, and a trusted caller of the
+executor receives the run's own error.
 
 ### 9. Execute-and-capture is not passive inspection
 
@@ -254,6 +306,28 @@ someone else started, and no authority here implies another:
 `invokeCapturedRestart` and the capture helpers remain trusted-host functions. There is no
 authorized seam for invoking a restart or for inspecting a run in progress.
 
+### 10. The value the run answers follows the identity rule of this seam
+
+The run's answer is one Value. The Value grammar has seven kinds and no composite
+(`src/value/kinds.js`): boolean, integer, float64, text, bytes, ref and pinned ref.
+
+- An immediate is returned as it is.
+- A ref or pinned ref goes through the identity rule of decision 5, with the same token table as
+  the report: itself when the caller was asked `object/read` for that object in this call,
+  otherwise the token that object has everywhere else in the result. A grant the caller holds but
+  the seam did not demand in this call does not count.
+- An answer that is not a Value, such as an array or a record holding Values, is not walked and
+  not returned. The call fails as outcome 3, `report-failed`.
+- When the run did not complete, `value` is `null`.
+
+This rule is this seam's. **It does not change the execution-result contract of ADR 0104 or of
+any other executor.** The Project test runner returns what it returned, and the executor, the
+invocation service and the trusted helpers return the raw value.
+
+What a language represents as an object is a ref, whatever the language calls it. In Symmetric
+Smalltalk `nil`, a Symbol and a Character are refs to objects of the Image, so this seam, which
+imports nothing from `src/language/`, returns a token for them. See "Not established".
+
 ## What a caller must grant
 
 ```text
@@ -269,21 +343,29 @@ needs. For image-native code that is a context with no grants.
 
 ## What this establishes, and what it does not
 
-Established, each by a witness in `test/debug-inspect-authority.test.js`:
+Established, each by a witness in `test/debug-inspect-authority.test.js`. Every refusal there has
+a positive control beside it: the same call with the missing grant runs and writes, or the trusted
+helper returns what was withheld.
 
 - `object/read` on a Block does not run it. One missing admission grant runs nothing.
 - An execute grant on one Block does not admit another.
 - An execution authority that is absent or not an `AuthorityContext` refuses the run before any
   demand. The run carries the supplied context.
-- A request that is not the frozen form the invocation service builds is refused before any
-  demand.
+- Only an activation the invocation service prepared is admitted. A request with an
+  accessor-backed `code` or `environment` ref, a Proxy over a prepared activation and an equal
+  copy are refused before any demand, and nothing runs. Given to the executor directly, that
+  code ref runs another Block's code.
 - Every record the seam reads is demanded before it is read, naming the right Image, on every
   cell of a chain and for a handler target that is a wrapper object. Without any one of them the
-  call returns nothing, that record is not read, and the error says the run happened.
+  call returns nothing, that record is not read, and the error says the run completed.
 - The report holds exactly the allowlisted fields on the clean, handled, unhandled and cancelled
   paths. No id, selector, language, representation, metadata, receiver Value or condition text
   the caller holds no grant on is in it, also for a run that fills every field of the condition
-  runtime with such content.
+  runtime with such content. Tokens start again in every call.
+- The answered value: an immediate unchanged, a fresh object's ref as a token, a ref demanded in
+  this call as itself, an object that is in a frame and is answered with one token, a pinned ref
+  as a ref, and an answer outside the Value grammar not returned.
+- Each row of the table in decision 8, with the fixed text, the fields and nothing else.
 
 Not established:
 
@@ -293,44 +375,83 @@ Not established:
   not a sandbox (ADR 0104 decision 8).
 - The Block's code can be reached by sends that are late-bound. Whoever may replace a method
   changes what an execute grant runs (ADR 0104, honest limits).
-- **The value the run answers is returned as it is**, also when it is a ref to an object the
-  caller holds nothing on. ADR 0104 returns each entry's answer on the same ground. The identity
-  rule of decision 5 is not applied to it.
-- **An error that escapes the run is rethrown unchanged**, when it is neither a condition nor a
-  cancellation: a host failure, a message that is not understood, an `AuthorityError` from a host
-  capability the execution authority lacks. Its class and message are not on the allowlist and
-  can name selectors, ids and values. An `AuthorityError` among them cannot be told from a
-  refusal before execution, and none of them says that the activation ran.
-- A denial on a restart record comes after the run. It withholds the output. It does not undo
-  the run's effects.
+- **`nil` is returned as a token.** The owner's decision lists nil among the immediates to
+  preserve. In the Value grammar it is not one: Symmetric Smalltalk's `nil`, Symbols and
+  Characters are refs. The seam knows no language and cannot tell them from other objects, so a
+  caller cannot tell an answer of `nil` from an answer of another object it was not asked about.
+  Open for the owner. One way that keeps the rule: let the caller name refs to be demanded
+  `object/read` at admission, which then count as demanded in this call.
+- Outcome 2 does not say how far the run got. An executor that fails before it starts the Block
+  is reported the same way as a Block that wrote and then failed.
+- The seam classifies by the error the executor ends with. Any error that carries a condition
+  snapshot is reported as an unhandled condition, whatever its class.
+- A denial or failure while reporting comes after the run. It withholds the output. It does not
+  undo the run's effects.
 - Admission is not re-checked during the run. A caller grant revoked after admission does not
-  stop the run.
+  stop the run. The binding is demanded again after the run, so a revoked binding grant stops
+  the report.
 - **Building the activation reads before any demand.** The caller prepares the activation
   before it calls the seam. `prepareActivation` reads the Block record, its code artifact and its
   lexical environment with no demand, and fails differently for a Block that does not exist.
   That is trusted preparation, outside this seam: the seam's own reads are the ones decision 4
   covers. A host that offers this seam to a principal must decide who may prepare an activation;
   an admission boundary for preparation is not part of this decision.
-- **`code` and `environment` are not immutable in a prepared activation.** The invocation
-  service passes the Block record's own ref objects without freezing them. The seam cannot
-  require what the service does not build. The executor compares both with the Block record
-  before use, which binds them to the admitted Block unless host JavaScript changes those objects
-  between that comparison and the use.
-- The executor reads the activation's receiver, arguments and dispatch fields from the caller's
-  object. They are immutable (decision 7), and the grant does not name them.
+- The grant does not name the activation's receiver, arguments or dispatch record. They are
+  the invocation service's immutable material (decision 7), built from what the caller asked it
+  to prepare.
+- Provenance is per loaded module. An activation prepared by another copy of the runtime, a
+  bundled one for example, is refused.
 - The structure that is returned is itself information: how deep the stack was, which frames
-  share an object, which lanes ran, how many scopes and frames the run had entered.
+  share an object, which lanes ran, how many scopes and frames the run had entered, and whether
+  the answer is an object that also appears in a frame.
 - An immediate receiver and an absent receiver are both reported as `null`. The report does not
   say which.
+- A restart read from the Image is returned with the Block ref its record holds, also when that
+  ref was found inside a wrapper object and was not itself demanded: it is content of a demanded
+  record.
 - No code in `src/` registers a restart on a condition runtime, so `condition-runtime` restarts
-  reach this seam only through a caller-supplied executor. The witness uses one.
+  reach this seam only through a caller-supplied executor. The witness uses one. The same holds
+  for an answer that is a pinned ref or is outside the Value grammar, and for an
+  `AuthorityError` raised in the run: the witness raises the authority service's own refusal
+  from a test executor after the real Block ran.
 - `invokeCapturedRestart` is a trusted helper. It demands nothing.
 - The seam has no caller in `src/`. It is exported only. No host composes it yet.
 
 ## Falsification
 
-Each mutation of `src/execution/debug-inspect.js` was applied alone, run on the lab against
-`test/debug-inspect-authority.test.js`, and reverted. Each turned a specific witness red.
+Each mutation was applied alone, run on the lab against `test/debug-inspect-authority.test.js`,
+and reverted. Each turned a specific witness red.
+
+On the final seam, for decisions 7, 8 and 10 and the token table. The second and third are
+mutations of `src/dispatch/invocation-service.js`, the others of
+`src/execution/debug-inspect.js`. The first three rows ran on the final tree. The rows after them
+ran one step earlier, before the request check became the provenance check; the code they mutate
+did not change in that step:
+
+| mutation | witnesses that turned red |
+| --- | --- |
+| the seam uses the caller's object without asking the invocation service | 1: (a) the Block demanded is the Block that runs |
+| `preparedActivationOf` answers for any object that looks like a request | 1: (a) the Block demanded is the Block that runs |
+| the invocation service records nothing | all 37: every prepared activation is refused |
+| an error of the run rethrown as it is | 3: (d) an AuthorityError raised by the run is not a refusal before execution; (d) a message that is not understood leaves as run-failed, without its selector; (d) execution entered |
+| the phase set to completed before the run | 3: (d) an AuthorityError raised by the run is not a refusal before execution; (d) a message that is not understood leaves as run-failed, without its selector; (d) execution entered |
+| a failure while reporting rethrown as it is | 3: (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned; (d) a restart chain that leads to an Image that does not exist leaves as report-failed, without its name; (d) execution completed |
+| the phase never advanced to completed | 3: (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned; (d) a restart chain that leads to an Image that does not exist leaves as report-failed, without its name; (d) execution completed |
+| a refused demand after the run not replaced by the seam's own error | 11: (c) every object the seam reads while listing restarts is preceded by its own object/read demand; (c) without object/read on chain/cell the call is refused whole, and chain/cell is not read; (c) without object/read on chain/pair the call is refused whole, and chain/pair is not read; (c) without object/read on chain/name the call is refused whole, and chain/name is not read; (c) without object/read on restart-target the call is refused whole, and restart-target is not read; (c) two-cell chain; (d) what the caller's require throws after the run; (d) execution completed |
+| a refused demand before the run raised as `ExecutedInspectionRefusedError` | 1: (c) without object/read on the restart binding the call is refused before the run |
+| `operation` and `resource` taken from the error `require` threw | 1: (d) what the caller's require throws after the run |
+| any throw from `require` after the run labelled `authority-refused` | 1: (d) what the caller's require throws after the run |
+| the answered value returned raw | 3: (e) an immediate answer is returned as it is; a ref answer is itself only when it was demanded in this call; (e) an object that appears in a frame and is then answered has one token in the result; (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned |
+| the answered value given its own token table | 1: (e) an object that appears in a frame and is then answered has one token in the result |
+| an immediate answer withheld | 12: (a) object/read on a Block is not authority to run it; (a) block/execute on the entry Block admits the run; (a) block/execute names one Block; (a) an execution authority that is absent, null or not an AuthorityContext refuses the run before any demand; (a) the Block demanded is the Block that runs; (a) minimum; (b) completed path after a handled condition; (b) clean completed path; (b) whatever a run puts into the condition runtime, only allowlisted fields come back; (e) an immediate answer is returned as it is; a ref answer is itself only when it was demanded in this call; (d) before execution; control |
+| a pinned ref not treated as a ref | 1: (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned |
+| an answer outside the Value grammar returned | 1: (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned. On the lab the test process ended with `EXIT=1` while printing the failure; the failing assertion was read from a local run of that one file |
+| one token table shared by all calls | 4: (b) unhandled path; (b) whatever a run puts into the condition runtime, only allowlisted fields come back; (e) an immediate answer is returned as it is; a ref answer is itself only when it was demanded in this call; (e) a pinned ref is a ref, and an answer outside the Value grammar is not returned |
+
+On the seam as it was before decisions 7, 8 and 10 took their final form. The six rows on
+validating the request are superseded: that code was replaced by the provenance check above. The
+two rows on marking a refusal were repeated above in their final form. The others were not
+repeated; the code they mutate is unchanged:
 
 | mutation | witnesses that turned red |
 | --- | --- |
