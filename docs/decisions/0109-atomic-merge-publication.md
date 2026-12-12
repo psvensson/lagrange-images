@@ -194,9 +194,17 @@ content at the observed head differs from its content at the target branch front
 
 - (a) the plan decides that record (writes or removes it) and the head already holds what the
   plan leaves there; or
-- (b) the plan decides that record, the **source** branch changed it since the base, and the head
-  holds what the source branch frontier holds there. "The source changed it" is read from the
-  plan: its action for the record is not `added-left`, `modified-left` or `removed-left`.
+- (b) the source branch is a branch of the target Image itself (the plan's `rightImageId` is its
+  `targetImageId`), the plan decides that record, the **source** branch changed it since the
+  base, and the head holds what the source branch frontier holds there. "The source changed it"
+  is read from the plan: its action for the record is not `added-left`, `modified-left` or
+  `removed-left`.
+
+(b) exists because inside one Image the working records are where the source branch's content
+was made: the head holding the source's content is the ordinary state of a same-Image merge.
+Across Images that is not so. The source's content is in the other Image, and a target working
+record that happens to equal it is a working change made in the target, not the source branch's
+history. (b) never applies there.
 
 Content is compared as the plan compares it (`normalizeRecordForDiff`: no version, no
 timestamps); a record present on one side only is different.
@@ -205,13 +213,18 @@ timestamps); a record present on one side only is different.
 | --- | --- |
 | Not changed | not divergent |
 | Changed, and already what the plan leaves there | not divergent; nothing is written for it. This makes a merge after an unknown outcome converge. |
-| Changed to the source's content, where the source changed the record (`added-right`, `modified-right`, `removed-right`, a merged Object or lexical environment, a resolved conflict) | not divergent: that content is an input of this merge, and the plan's answer replaces it |
+| Source branch in the same Image: changed to the source's content, where the source changed the record (`added-right`, `modified-right`, `removed-right`, a merged Object or lexical environment, a resolved conflict) | not divergent: that content is an input of this merge, and the plan's answer replaces it |
+| Source in another Image: changed to the source's content, where the plan leaves something else (the source's side of a conflict resolved to the target's side; a deletion the source also made, resolved to keep the record; a record the plan merges by slot) | **divergent.** Before this rule the plan's answer silently replaced the working change, or resurrected the deleted record |
 | Changed to the source's content, where only the target branch changed the record (`added-left`, `modified-left`, `removed-left`) | **divergent.** The source's content is then just the base content: this is a working revert, re-creation or deletion of its own, which the plan would undo |
 | Changed to anything else, or on a record the plan does not decide (not in the plan, or an unresolved conflict applied with `allowConflicts`) | **divergent** |
 
 A divergent merge is refused with `BranchDivergenceError` naming the record ids, before
 `beforeApply` and before any write. It is not a `BranchConflictError`: merging again gives the
-same answer until the change is committed to the branch (advance it), resolved or undone.
+same answer until the change is committed to the branch (advance it) or undone. Its message
+carries the count and no record content; the ids are in `divergedIds`. It says that the records
+differ from the target branch and that the merge would overwrite them or leave them unmerged,
+which is true of every case above, and names `baseBranch` / `baseFrontier` as the way to state
+the common ancestor where the records are the source branch's own earlier work (next paragraph).
 
 **Same-Image merges this refuses that an ordinary user would expect to apply.** For a source
 branch in the target's own Image, `mergeBranches` takes the source's `parentRevision` as the
@@ -312,13 +325,30 @@ three Core processes on one host; it runs nowhere else):
   (cause `ApplicationDatabaseError`, code `DISTRIBUTED_PARTICIPANT_FAILURE`), and reading showed
   it not committed. So on real Core the loser of an ordinary overlap received neither contract
   conflict, and the publication as it then was could not tell it that nothing was committed.
-- **Asserted from the next head on, not yet observed.** The loser must be told: a contract
-  conflict or a confirmed non-commit, never unknown (`requireConfirmedLoser`). The same for a
-  *disjoint* pair, whose publications name no common record, so that only the conditional append
-  at the frontier decides. A committed publication whose answer is lost must stay unknown. The
-  lane's test refuses a report in which a claim would be vacuous (`assertPublicationProofs`): no
-  overlap, nothing held for the outside reader, a blocked reader, a commit released before both
-  colliding transactions had run, an unknown loser, a missing proof.
+- **Observed on head `d68e792`**, with the confirmation in place, for the colliding pair and for
+  a *disjoint* pair whose publications name no common record. For each pair: the two
+  transactions overlapped; both had finished their operations before either commit was
+  released; a reader outside both saw the Image as it was; the winner was reported committed;
+  the loser was reported `not committed, confirmed by the backend`, its cause an
+  `ApplicationDatabaseError` with code `DISTRIBUTED_PARTICIPANT_FAILURE`, `operation: 'query'`
+  and `rollbackError: null`. That is the first envelope of the table in decision 1: a failed
+  statement followed by a completed ROLLBACK, COMMIT never sent. A committed publication whose
+  answer was lost was reported unknown, and reading showed it stored.
+- **Asserted on every run.** The loser must be told: a contract conflict or a confirmed
+  non-commit, never unknown (`requireConfirmedLoser`). The lane's test refuses a report in which
+  a claim would be vacuous (`assertPublicationProofs`): no overlap, nothing held for the outside
+  reader, a blocked reader, a commit released before both transactions had run (for either
+  pair), an unknown loser, a missing proof.
+- **What those observations do not show.** On real Core the loser of the disjoint pair was
+  refused by a participant failure during its own statements, before any COMMIT, exactly as the
+  colliding loser was. It was not refused by the frontier condition (`appendAtRevision` raising
+  `StreamRevisionConflictError`). So the claim "where two publications share no record, the
+  conditional append at the frontier alone decides" is shown on the mock and the test backends
+  only, not on real Core: there Core's own handling of the overlap answered first, and the lane
+  shows that one of the two commits and the other is told that nothing was committed, not which
+  mechanism of Images would have decided otherwise. And the second confirming envelope, a COMMIT
+  that failed before its commit point (`operation: 'commit'`), was not produced by the lane; its
+  classification rests on Core's code at the pin and on emulated envelopes.
 
 The mock and the test backends in `test/support/overlapping-test-backends.js` exercise the
 scenario's own logic and that gate only. They say nothing about Core.
@@ -329,12 +359,15 @@ Not established:
   locator having a peer registered. An Image that holds relocation markers and is opened by a
   service with no peer registered is not recognized as such: the publication refuses a relocated
   record only at an id it names.
-- **Which of Core's two confirming envelopes the loser of an overlap receives.** The first run
-  recorded the failure's name and code, not its `operation` or `rollbackError`. Both confirming
-  envelopes carry that code, and so does the failed-ROLLBACK wrapper, which confirms nothing. The
-  scenario now records all four fields. If the lane shows the wrapper, or `operation: 'begin'`,
-  the loser stays unknown, the lane fails on `requireConfirmedLoser`, and the classification must
-  not be widened to pass it: that would need Core to state what such an envelope establishes.
+- **The frontier-only decision on real Core.** See the real lane above: the disjoint loser was
+  refused by Core's participant failure, not by the conditional append. Nothing observed on real
+  Core shows a publication refused by the frontier condition alone while it overlaps another.
+- **The envelope of a COMMIT that failed before its commit point, on real Core.** Emulated
+  evidence only. Likewise the failed-ROLLBACK wrapper and `TRANSACTION_OUTCOME_UNKNOWN`: the lane
+  produced neither. If a later run shows the loser of an overlap with the wrapper, or with
+  `operation: 'begin'`, it stays unknown, the lane fails on `requireConfirmedLoser`, and the
+  classification must not be widened to pass it: that would need Core to state what such an
+  envelope establishes.
 - **That Core's envelope is honoured by Core.** The adapter relies on Core's own code and typed
   commit point at the pin. Core's capability notes say that conflict, reconstruction and
   public-path recovery qualification is unverified at this pin. Nothing here verifies it.
@@ -371,6 +404,9 @@ Not established:
 - A merge over working changes that are on neither branch is refused with
   `BranchDivergenceError`. Before, it overwrote those on records it wrote and took the others
   into the target branch.
+- A cross-Image merge over a target working record that equals the source's content, where the
+  plan leaves something else, is refused in the same way. Advancing the target branch over that
+  record first makes it the branch's own, and the merge then applies.
 - A merge that must replace a Shape, CodeArtifact or Block, or change a record's kind, is refused
   before any write. Before, the first failed after earlier records were written, and the second
   silently replaced the record.
@@ -430,6 +466,17 @@ Second round, after the review of PR #419 (lab, same day), every removal red:
 | `requireConfirmedLoser` in the scenario | both "without confirmation leaves an unknown loser" controls |
 | The outside-reader condition of the report gate; its "both transactions ran before a commit" condition | "the report gate of the real lane passes complete proofs and refuses every vacuous one" |
 | The scenario file in the m6-profile warm fingerprint | "warm binding changes when any suite scenario or support input changes" |
+
+Third round, after the verification of head `d68e792` (lab, same day), every removal red:
+
+| Guard removed | Witnesses that went red |
+| --- | --- |
+| The same-Image condition of the source-content allowance | the three "across Images, a working record holding the source's content … is refused, not replaced" witnesses, on both backends |
+| The allowance itself, with that condition never true | six same-Image merges of `test/put-validation-authority.test.js`; "…replaced only where the plan decides it" |
+| The divergence message (the earlier wording back) | "inside one Image, work the plan reads as changed by the target only…", on both backends |
+| The report gate's "both transactions ran before a commit" for the disjoint pair | "the report gate of the real lane passes complete proofs and refuses every vacuous one" |
+| Conflict decided before the backend is asked (a confirmed conflict reported as not committed) | "a contract conflict stays a conflict on a backend that would confirm its error as not committed", on both backends |
+| The two publication error classes in the portable root | "portable-runtime exposes identical collaborative owner functions as runtime.js" |
 
 A correction. In the first round the kind check on an update was removed and the suite stayed
 green, and the check was deleted as a duplicate of the single-record owner's refusal. That was
