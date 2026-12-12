@@ -59,10 +59,10 @@ the record it would leave is held in the plan, where every later read finds it i
 storage holds. RESOLVE reads the existing Project and its descriptor and resolves every member to
 reuse, create or update, with the exact record ids involved. An id the import derives or mints is
 fixed in RESOLVE and is part of the plan: a CodeArtifact revision id `<id>@<hash>`, which the
-content of the caller's file decides, and the ids minted from a UUID, which no file decides (the
-`<id>@<uuid>` fallback and the ids of a bundle imported without an id mapping). The plan knows
-which ids it minted, and from which provider: the installed default, or a `crypto` the caller
-supplied.
+content of the caller's file decides, and the ids minted from a UUID: the ids of a bundle imported
+without an id mapping, and the `<id>@<uuid>` fallback, where the file decides the prefix `<id>`
+and no file decides the UUID. The plan knows which ids it minted, and from which provider: the
+installed default, or a `crypto` the caller supplied.
 
 **APPLY** makes exactly the writes of the plan, in the order RESOLVE planned them, each one the
 call RESOLVE recorded. A write that is conditional on a record the plan itself wrote earlier uses
@@ -159,6 +159,61 @@ grant.
 
 A record the plan holds is the plan's own content and is served from the plan without a demand.
 
+### Destinations a file cannot select
+
+A caller's files select member targets and their closures. They do not select a record of the
+Project's own representation as a destination. Those are, for the Project being imported:
+
+- the Project object;
+- the four representation records;
+- a member record the stored Project object links;
+- the member record id a manifest key derives, linked or not.
+
+Only the working-state owner writes these. A write the caller's files select at one of these ids
+is refused in RESOLVE, whatever grants the caller holds, with nothing written and nothing read that
+was not demanded. The ids that count as selected by the files are the ids a bundle maps its
+records to, the artifact ids, the revision ids, and the ids minted from either provider.
+
+The reason is the previous section. The import reads whatever the stored Project object's indexed
+part names, with no demand. A bundle that mapped an object record onto the caller's own Project
+object could write that indexed part, naming a record the caller could read at that moment; every
+later import holding only the Project grants would then read it. A grant held once would have
+become a standing read.
+
+One case is not a write and is dropped: an object identical to the record already at the id. A
+member whose closure reaches the representation records carries such copies. A subproject member
+does: its target is another Project's object, whose closure holds the representation Shapes and
+the "none" marker, and the bundle maps them to their own ids. The import of such a member still
+works, writes nothing at those ids and needs no `object/write` on them. Before, it rewrote the
+marker with the same content.
+
+The other Project's object and member records in such a closure are not this Project's
+representation. They are destinations like any other, under `object/read` and `object/write`.
+
+### Allocating a new id
+
+One helper decides whether an id is owner-allocated or caller-selected: `allocateRecordId` in
+`src/project/object-demands.js`. The plan's `mint` calls it for both minting sites. An
+owner-allocated id is left out of the demands only under four conditions:
+
+1. **Trusted composition.** The UUID comes from `getDefaultCryptoProvider()`, the provider the
+   host installed. A `crypto` that is passed to the seam is the caller's, whatever object it is,
+   the installed default provider's own object included. It never has allocator status: every id
+   minted from it is caller-selected, demanded with `object/read` in one round at the end of
+   RESOLVE and with `object/write` with the other writes.
+2. **Fresh.** The UUID is drawn at RESOLVE time for this record. A file can put a prefix before
+   it (`<id>@`), and cannot fix the UUID.
+3. **Insert-only.** The two minting sites store the record with `putCodeArtifact` and
+   `createRecords`, which create and never update.
+4. **Safe collision handling.** RESOLVE reads the record at every owner-allocated id. If one is
+   there the import is refused before any write, with a message that names neither the id nor
+   anything about the occupant.
+
+The managed upgrade (`src/project/managed-installation.js`) is not changed by this decision. On
+main it demands `object/read` and `object/write` on every id of its batch whatever provider minted
+it. Reconciling the two seams to this one rule, through this helper, is bead
+`lagrange-images-1q19`.
+
 ### The owner's decisions
 
 Recorded on bead `lagrange-images-wnxa`, 2026-12-11:
@@ -169,30 +224,35 @@ Recorded on bead `lagrange-images-wnxa`, 2026-12-11:
 - **Preserved: the class-scoped `object/create` contract, owner-minted allocation and the
   edge-write contract.** This import does not change the creation lanes that demand
   `object/create` on a class. A record at an id the import minted from the default crypto provider
-  is the owner's allocation: nothing the caller passes selects the id, nobody can hold a grant on
-  it, its write is insert-only, and it is not demanded by id. Writing a reference needs no grant on the record it names: a `derivedFrom` origin
-  and a namespace are stored as edges and are not read.
+  is the owner's allocation: nothing the caller passes selects its UUID, nobody can hold a grant
+  on it, its write is insert-only, and it is not demanded by id. Writing a reference needs no
+  grant on the record it names: a `derivedFrom` origin and a namespace are stored as edges and are
+  not read.
 - **No second persistence mechanism.** APPLY replays the plan through the Image service. It will
   reuse the atomic publication owner of bead `lagrange-images-7pe2` when that exists; none is built
   here.
 
-How this ADR reads "owner-minted allocation" for this seam, for the owner to confirm: the import
-of a bundle without an id mapping, and the `<id>@<uuid>` fallback, work again under authority. The
-records are created under the demands on the Project object and on the member record that will
-point at them, with no `object/create` demand, because a bundle record carries no class this seam
-could name.
+Recorded on the same bead, 2026-12-12:
 
-**The exemption holds only for the default provider.** The authorized seam accepts a `crypto`.
-Whoever supplies it decides what `uuid()` returns, and so selects the destination id: a `uuid()`
-returning `victim` would create a record at `victim`, or at `<artifactId>@victim`, and the insert
-would read whatever sits there. So an id is exempt only when no `crypto` was supplied and the UUID
-came from `getDefaultCryptoProvider()`. With a supplied `crypto`, every id minted from it is
-caller-selected: `object/read` on it is demanded before APPLY, because the insert reads the
-occupant, and `object/write` with the other writes, in the same canonical lists. The rule is in
-one place, the plan's `mint`. It is the rule the managed upgrade follows for ids minted through a
-supplied crypto (bead `lagrange-images-awai`). The unauthorised import is unchanged.
+- **Destination authority.** Both `object/read` and `object/write` stay demanded for a
+  caller-selected destination id. Read authority is not replaced by a uniform collision error.
+- **Member keys.** `object/read` on the member record id a new key derives, before the id is
+  inspected. The distinction between the records the Project canonically links and an id selected
+  through caller input is kept: see "The Project's own storage" and "Destinations a file cannot
+  select".
+- **Allocation.** A caller-supplied `crypto` never acquires trusted allocator status. The
+  default-provider exemption requires trusted composition, fresh allocation, insert-only behaviour
+  and safe collision handling: see "Allocating a new id". The import and the managed upgrade are
+  to be reconciled to one rule (bead `lagrange-images-1q19`).
+- **One demand-round helper.** The export, the import and the managed upgrade are to use one
+  helper in `src/project/object-demands.js`.
 
-Still defaults of this ADR, not confirmed:
+With the default provider, the import of a bundle without an id mapping, and the `<id>@<uuid>`
+fallback, work under authority. The records are created under the demands on the Project object
+and on the member record that will point at them, with no `object/create` demand, because a
+bundle record carries no class this seam could name.
+
+For the owner to confirm:
 
 1. **An id outside the Project's existing closure may be a target** when the caller holds the read
    and write grants on it. The import does not restrict targets to records the Project already
@@ -200,10 +260,12 @@ Still defaults of this ADR, not confirmed:
 2. **The import needs `object/read` on the Project object** as well as `object/write`. It reports
    added, updated, removed and unchanged member keys, which describe the existing Project. A
    write-only caller can no longer import.
-3. **The Project's own storage is read under the Project's read demand and written only under its
-   own write demands** (previous section).
-4. **A dependency needs `object/read`**, because the Image service reads it. The caller learns
+3. **A dependency needs `object/read`**, because the Image service reads it. The caller learns
    from the import whether it is a CodeArtifact.
+4. **Default-minted creation admits any record kind a bundle can hold**, Blocks included, on the
+   Project and member-record grants alone.
+5. **The import stores edges to records the caller holds no grant on** (a namespace, a
+   `derivedFrom` origin), with no demand.
 
 ## What this establishes, and what it does not
 
@@ -229,8 +291,18 @@ tap the storage backend, so they see the reads the Image service makes for itsel
 - No record is written without `object/write` on its id having been demanded, except at an id
   minted in RESOLVE from the default crypto provider. An id minted from a supplied `crypto` is
   demanded to read and to write: an occupied id and a free id are refused the same way, unread.
-- Nothing in the caller's files decides a default-minted id: a mapping that names an id for one
-  record of a bundle leaves that id untouched.
+- Nothing in the caller's files decides the UUID of a default-minted id: a mapping that names an
+  id for one record of a bundle leaves that id untouched, and the same files imported twice are
+  minted different ids.
+- A `crypto` that is passed never allocates for the owner, the installed default provider's own
+  object included, on the bundle path and on the `<id>@<uuid>` fallback.
+- A default-allocated id that is already in use refuses the import before any write, with a
+  message that says nothing of the occupant.
+- A file cannot select the Project object, a representation record, a linked member record or a
+  derived member record id as a destination, with every grant held. An identical object at such
+  an id is not written, so a subproject member still imports.
+- Each refusal of authority has a control in which the same files, with the grants added, reach
+  the record.
 - The writes made are the plan's writes and no others.
 - A caller holding every demanded grant gets the result the unauthorised import gives.
 
@@ -254,16 +326,23 @@ Not established:
   record is a member record of this Project. If the indexed part of a Project object names another
   Project's member record, the import reads it with no demand and returns its key, role and target
   in `removedMemberKeys` and the descriptor; if the import rewrites such a record, the Image
-  service reads the Shape it names. This import cannot put such a reference there: it links only
-  member records it wrote under their own write demand. The check belongs to the Project
-  working-state owner.
+  service reads the Shape it names. This import no longer lets a file write the Project object or
+  a member record of the Project (see "Destinations a file cannot select"), so it cannot put such
+  a reference there. A reference put there by another seam is still read (bead
+  `lagrange-images-ij3q`). The check belongs to the Project working-state owner.
 - **The representation records tell a caller whether the Image holds a Project.** They are read
   with no demand. A caller holding the grants on its own Project is asked for `object/write` on
   them only when they are missing, and gets a conflict if one differs from the module's.
-- **No creation authority for default-minted ids.** A caller holding the grants on its Project and on the
-  member record can make the import create records, of any kind a bundle can hold, at ids the
-  import mints. Nothing but that member reaches them. Whether that needs an authority of its own is
-  not decided here.
+- **No creation authority for default-minted ids.** A caller holding the grants on its Project
+  and on the member record can make the import create records, of any kind a bundle can hold,
+  Blocks included, at ids the import mints. Nothing but that member reaches them. Whether that
+  needs an authority of its own is the owner's to decide.
+- **A collision that arises after RESOLVE.** If another writer takes a default-allocated id
+  between RESOLVE's check and the insert, the insert fails as the storage conflict of that write,
+  which is not this import's message, and earlier writes of the plan stay applied.
+- **A Project that reaches itself.** If a member's closure holds this Project's own object or
+  member records (two Projects that name each other as subprojects), an import of that member in
+  place is refused unless those records are identical to what the plan holds.
 - **Member record ids are not collision-free.** `project/<projectId>/member/<key>` joins two ids
   that may both contain `/`, so a member record id of one Project can equal a record id of another
   (`project/a/member/k` is also the Project object of the Project `a/member/k`). The import now
@@ -293,7 +372,7 @@ Not established:
 - `test/project-file-projection.test.js` asserted that `object/write` on the Project object was
   enough to import a whole Project into an empty Image. It now asserts that the Project grants
   alone are refused with nothing written, and that the import succeeds with the full grant set.
-- The unauthorised import behaves as before, with three differences:
+- The unauthorised import behaves as before, with five differences:
   1. An import that fails in RESOLVE has written nothing. Before, a file missing for a later
      member was found after earlier members had been written.
   2. A concurrent identical insert is not adopted at APPLY (see "No convergence at APPLY").
@@ -302,6 +381,11 @@ Not established:
      unchanged, with one write, because the later member compares against the plan's record and
      not against what storage normalized. The stored result is the same. This difference was
      found and executed by the independent review, not by a witness in this repository.
+  4. A file that selects a record of the Project's own representation as a destination is
+     refused, and an identical object at such an id is not rewritten (the "none" marker keeps its
+     version when a subproject member is imported).
+  5. A default-allocated id that is already in use refuses the import in RESOLVE, before any
+     write. Before, the insert failed at APPLY.
 
 ## Falsification
 

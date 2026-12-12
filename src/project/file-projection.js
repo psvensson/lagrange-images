@@ -5,7 +5,7 @@ import {
   exportGraphBundleWithSourceMap,
   prepareGraphBundleImport,
 } from '../graph/bundle.js';
-import {ensureShape} from '../graph/ensure-records.js';
+import {ensureShape, objectProjection} from '../graph/ensure-records.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
@@ -18,7 +18,7 @@ import {
   textValue,
 } from '../value/index.js';
 import {normalizeProjectDescriptor} from './model.js';
-import {requireObjectsInCanonicalOrder} from './object-demands.js';
+import {allocateRecordId, requireObjectsInCanonicalOrder} from './object-demands.js';
 import {
   PROJECT_MEMBER_SHAPE_ID,
   PROJECT_SHAPE_ID,
@@ -906,15 +906,26 @@ class PlannedVersion {}
 // not link is only a name the caller's key produced. A record the plan itself holds is the
 // plan's content and is served as it is.
 //
-// `mint` makes an id from a UUID and remembers who chose it. With no `crypto` supplied the UUID
-// comes from the installed default provider: the id is the owner's allocation, which nothing the
-// caller passes decides. A supplied `crypto` is the caller's, so an id made from its UUID is
-// caller-selected like an id in a file, and is demanded like one (the rule of the managed upgrade,
-// bead `lagrange-images-awai`).
+// The caller's files select member targets and their closures. They never select a record of the
+// Project's own representation as a destination: the Project object, the representation records,
+// a member record the stored Project links, or the member record id a manifest key derives. Only
+// the working-state owner writes those, through `projectStorage`. A write through `records` at
+// such an id is refused in RESOLVE, with nothing written. One case is not a write and is dropped:
+// an object identical to the record already there, which a bundle carries when a member's closure
+// reaches the representation records (a subproject member does).
+//
+// `mint` allocates an id through `allocateRecordId` and remembers who selected it. An
+// owner-allocated id is left out of the demands under the four conditions stated there. Here (c)
+// holds because the two callers of `mint` store the record with an insert-only write
+// (`putCodeArtifact`, `createRecords`), and (d) because RESOLVE reads the id and refuses the
+// import, before any write and without describing the occupant, if a record is there
+// (`refuseOccupiedAllocations`). An id from a supplied `crypto` is caller-selected and is demanded
+// like an id in a file (the managed upgrade demands every batch id whatever the provider, bead
+// `lagrange-images-awai`).
 function createImportPlan(images, {project, demandRead, crypto}) {
   const stored = new TupleMap(2);
   const planned = new TupleMap(2);
-  const ownerMinted = new TupleSet(2);
+  const ownerMinted = new TupleMap(2);
   const callerMinted = [];
   const writes = [];
   let linked = null;
@@ -949,15 +960,36 @@ function createImportPlan(images, {project, demandRead, crypto}) {
       ? await current(imageId, objectId)
       : await demandedRecord(imageId, objectId);
   }
-  function mint(imageId, idOf = (uuid) => uuid) {
-    if (crypto === undefined || crypto === null) {
-      const id = idOf(getDefaultCryptoProvider().uuid());
-      ownerMinted.add([imageId, id]);
-      return id;
+  async function isProjectOwned(imageId, objectId) {
+    return (await isProjectStorage(imageId, objectId))
+      || (imageId === project.imageId && project.memberRecordIds.has(objectId));
+  }
+  // Decide a write the caller's files select. Null admits it; a record means the write is dropped
+  // because that identical record is already there.
+  async function admitSelectedWrite(imageId, kind, input) {
+    if (!(await isProjectOwned(imageId, input.id))) return null;
+    const existing = await current(imageId, input.id);
+    if (kind === 'object' && existing?.kind === 'object' && objectProjection(existing) === objectProjection(input)) {
+      return existing;
     }
-    const id = idOf(crypto.uuid());
-    callerMinted.push({imageId, objectId: id});
+    return fail(
+      `Project file projection import refused: a file selects ${imageId}/${input.id} as a destination, `
+      + "and that is a record of the Project's own representation",
+    );
+  }
+  function mint(imageId, idOf) {
+    const {id, ownerAllocated} = allocateRecordId({crypto, idOf});
+    if (ownerAllocated) ownerMinted.set([imageId, id], {imageId, objectId: id});
+    else callerMinted.push({imageId, objectId: id});
     return id;
+  }
+  async function refuseOccupiedAllocations() {
+    for (const {imageId, objectId} of ownerMinted.values()) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await fromStorage(imageId, objectId)) {
+        fail('Project file projection import refused: an id allocated for a new record is already in use; nothing was written');
+      }
+    }
   }
 
   function hold(imageId, kind, input) {
@@ -966,34 +998,43 @@ function createImportPlan(images, {project, demandRead, crypto}) {
     planned.set([imageId, record.id], record);
     return record;
   }
-  const planOne = (method, kind) => async (imageId, input, options) => {
+  const planOne = (method, kind, admit) => async (imageId, input, options) => {
+    const kept = admit ? await admit(imageId, kind, input) : null;
+    if (kept) return kept;
     const record = hold(imageId, kind, input);
     writes.push({method, imageId, args: options === undefined ? [input] : [input, options], records: [record]});
     return record;
   };
-  const view = (getRecord) => Object.freeze({
+  const view = (getRecord, admit) => Object.freeze({
     getRecord,
     async getObject(imageId, objectId) {
       const record = await getRecord(imageId, objectId);
       return record?.kind === 'object' ? record : null;
     },
-    putShape: planOne('putShape', 'shape'),
-    putObject: planOne('putObject', 'object'),
-    putCodeArtifact: planOne('putCodeArtifact', 'code-artifact'),
+    putShape: planOne('putShape', 'shape', admit),
+    putObject: planOne('putObject', 'object', admit),
+    putCodeArtifact: planOne('putCodeArtifact', 'code-artifact', admit),
     async createRecords(imageId, inputs) {
-      const records = inputs.map((input) => hold(imageId, input.kind, input));
-      writes.push({method: 'createRecords', imageId, args: [inputs], records});
+      const admitted = [];
+      for (const input of inputs) {
+        // eslint-disable-next-line no-await-in-loop
+        if (!admit || !(await admit(imageId, input.kind, input))) admitted.push(input);
+      }
+      if (admitted.length === 0) return [];
+      const records = admitted.map((input) => hold(imageId, input.kind, input));
+      writes.push({method: 'createRecords', imageId, args: [admitted], records});
       return records;
     },
   });
 
   return Object.freeze({
-    records: view(demandedRecord),
-    projectStorage: view(projectStorageRecord),
+    records: view(demandedRecord, admitSelectedWrite),
+    projectStorage: view(projectStorageRecord, null),
     observe: observer.observe,
     observeClosure: observer.observeClosure,
     mint,
     isOwnerMinted: (imageId, objectId) => ownerMinted.has([imageId, objectId]),
+    refuseOccupiedAllocations,
     callerMinted,
     writes,
   });
@@ -1021,7 +1062,11 @@ async function applyImportPlan(images, writes) {
 // here and is part of the plan. The result is the plan's writes and what the import will report.
 async function resolveProjectFileProjectionImport({images, imageId, files, manifest, crypto, demandRead}) {
   const plan = createImportPlan(images, {
-    project: {imageId, objectId: projectObjectId(manifest.projectId)},
+    project: {
+      imageId,
+      objectId: projectObjectId(manifest.projectId),
+      memberRecordIds: new Set(manifest.members.map((member) => projectMemberObjectId(manifest.projectId, member.key))),
+    },
     demandRead,
     crypto,
   });
@@ -1203,6 +1248,9 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
   // `crypto` is the caller's choice, so it is demanded to read here, as one round. The plan holds
   // the record, so RESOLVE itself reads nothing at that id.
   await plan.observe(plan.callerMinted);
+  // An id the default provider allocated is not demanded. If a record is already there the
+  // import stops here, before any write.
+  await plan.refuseOccupiedAllocations();
 
   return {
     writes: plan.writes,

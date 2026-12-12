@@ -1,4 +1,5 @@
 import {objectResource} from '../authority/object-resource.js';
+import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {TupleSet} from '../support/tuple-map.js';
 
 // Demand one operation on several image objects, for an authorized Project seam that reads more
@@ -31,4 +32,29 @@ function requireObjectsInCanonicalOrder(require, operation, identities) {
   for (const demand of demands) require(demand);
 }
 
-export {requireObjectsInCanonicalOrder};
+// Allocate the id of a record an authorized seam is about to create, and say who selected it
+// (ADR 0110). This is the one place that decides "owner-allocated or caller-selected".
+//
+// `ownerAllocated` is true only for an id made from a UUID of the installed default provider, with
+// no `crypto` passed. A `crypto` the seam was given is its caller's, whatever object it is, the
+// default provider's own object included: its `uuid()` returns what that caller wants, so an id
+// made from it is caller-selected and is demanded like an id the caller wrote in its input.
+//
+// A seam may leave an owner-allocated id out of its demands only if all four hold:
+//   (a) trusted composition: the UUID came from `getDefaultCryptoProvider()`, the provider the
+//       host installed. Decided here.
+//   (b) fresh: the UUID is drawn now, for this record. `idOf` may put seam text around it (a
+//       prefix from the caller's input, say); nothing the caller passes fixes the UUID itself.
+//       Decided here.
+//   (c) insert-only: the seam creates the record at the id and never updates a record there.
+//   (d) safe collision handling: if a record already sits at the id, the seam fails closed,
+//       overwrites nothing and says nothing about the occupant.
+// (c) and (d) are the seam's to keep.
+function allocateRecordId({crypto, idOf = (uuid) => uuid} = {}) {
+  if (crypto === undefined || crypto === null) {
+    return Object.freeze({id: idOf(getDefaultCryptoProvider().uuid()), ownerAllocated: true});
+  }
+  return Object.freeze({id: idOf(crypto.uuid()), ownerAllocated: false});
+}
+
+export {allocateRecordId, requireObjectsInCanonicalOrder};
