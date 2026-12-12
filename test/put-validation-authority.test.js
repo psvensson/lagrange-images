@@ -298,7 +298,9 @@ test('a write reads, in another Image, exactly the records resolvedReferencesOfR
 // its own reference, so only a tap on the backend object sees what a write resolves.
 
 const SOURCE = 'witness-s';
-const FOREIGN_IDS = ['c-code', 'c-env', 'c-shape'];
+// Each record kind names third-Image records of its own, so a listing that skipped one kind would
+// leave that kind's records undemanded and be seen.
+const FOREIGN_IDS = ['c-code-a', 'c-code-b', 'c-env-b', 'c-env-e', 'c-shape'];
 
 async function crossImageMerge(decide) {
   const runtime = await createRuntime({backend: {mode: 'mock'}});
@@ -307,9 +309,12 @@ async function crossImageMerge(decide) {
     await images.createImage({id: HOME});
     await images.createImage({id: FOREIGN});
     await images.putShape(FOREIGN, {id: 'c-shape', slots: [{id: 's1', name: 'one'}]});
-    await images.putCodeArtifact(FOREIGN, {id: 'c-code', representation: 'source', content: textValue('x')});
-    await images.putCodeArtifact(FOREIGN, {id: 'c-origin', representation: 'source', content: textValue('y')});
-    await images.putLexicalEnvironment(FOREIGN, {id: 'c-env'});
+    for (const id of ['c-code-a', 'c-code-b', 'c-origin']) {
+      // eslint-disable-next-line no-await-in-loop
+      await images.putCodeArtifact(FOREIGN, {id, representation: 'source', content: textValue(id)});
+    }
+    await images.putLexicalEnvironment(FOREIGN, {id: 'c-env-e'});
+    await images.putLexicalEnvironment(FOREIGN, {id: 'c-env-b'});
     await images.putObject(FOREIGN, {id: 'c-object', shape: objectRef(FOREIGN, 'c-shape'), slots: {s1: textValue('x')}});
     await images.putShape(HOME, {id: HOME_SHAPE, slots: [{id: 's1', name: 'one'}]});
     await createBranch({images, imageId: HOME, name: 'target'});
@@ -322,13 +327,13 @@ async function crossImageMerge(decide) {
     await images.putObject(SOURCE, {id: 's-object', shape: objectRef(FOREIGN, 'c-shape'), behavior: held, slots: {s1: held}});
     await images.putCodeArtifact(SOURCE, {
       id: 's-code', representation: 'source', content: textValue('z'),
-      dependencies: [{role: 'uses', artifact: objectRef(FOREIGN, 'c-code')}],
+      dependencies: [{role: 'uses', artifact: objectRef(FOREIGN, 'c-code-a')}],
       derivedFrom: [objectRef(FOREIGN, 'c-origin')],
     });
     await images.putLexicalEnvironment(SOURCE, {
-      id: 's-env', parent: objectRef(FOREIGN, 'c-env'), bindings: {b: {name: 'b', value: held}},
+      id: 's-env', parent: objectRef(FOREIGN, 'c-env-e'), bindings: {b: {name: 'b', value: held}},
     });
-    await images.putBlock(SOURCE, {id: 's-block', code: objectRef(FOREIGN, 'c-code'), environment: objectRef(FOREIGN, 'c-env')});
+    await images.putBlock(SOURCE, {id: 's-block', code: objectRef(FOREIGN, 'c-code-b'), environment: objectRef(FOREIGN, 'c-env-b')});
     await advanceBranch({images, imageId: SOURCE, name: 'source'});
 
     // From here on: every backend operation that names the foreign Image, every backend write
