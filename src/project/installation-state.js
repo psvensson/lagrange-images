@@ -96,9 +96,17 @@ async function ensureOneShape(images, targetImageId, expected) {
   });
 }
 
-async function ensureInstallationShapes({images, targetImageId} = {}) {
+// `beforeRead`, when given, is told the three Shape records before any of them is read
+// (ADR 0113). A throw from it reads nothing.
+async function ensureInstallationShapes({images, targetImageId, beforeRead = null} = {}) {
   requireImages(images, ['getRecord', 'putShape']);
   requiredText(targetImageId, 'targetImageId');
+  if (beforeRead !== null && typeof beforeRead !== 'function') {
+    throw new TypeError('beforeRead must be a function');
+  }
+  if (beforeRead !== null) {
+    beforeRead(INSTALLATION_SHAPES.map((shape) => ({imageId: targetImageId, objectId: shape.id})));
+  }
   for (const shape of INSTALLATION_SHAPES) {
     // eslint-disable-next-line no-await-in-loop
     await ensureOneShape(images, targetImageId, shape);
@@ -227,10 +235,20 @@ function requireStoredRef(value, label, targetImageId) {
   return normalized;
 }
 
-async function readManagedProjectInstallationState({images, targetImageId, projectId} = {}) {
+// `beforeReachedRead`, when given, is told which records the head leads to, a round at a time and
+// before any record of that round is read: the snapshot, then every member record (ADR 0113). A
+// throw from it reads nothing further. The head is the caller's own entry point: the caller knows
+// its id (`installationHeadObjectId`) and decides about reading it before calling.
+async function readManagedProjectInstallationState({images, targetImageId, projectId, beforeReachedRead = null} = {}) {
   requireImages(images, ['getRecord']);
   requiredText(targetImageId, 'targetImageId');
   requiredText(projectId, 'projectId');
+  if (beforeReachedRead !== null && typeof beforeReachedRead !== 'function') {
+    throw new TypeError('beforeReachedRead must be a function');
+  }
+  const reached = (objectIds) => {
+    if (beforeReachedRead !== null) beforeReachedRead(objectIds.map((objectId) => ({imageId: targetImageId, objectId})));
+  };
 
   const headId = installationHeadObjectId(projectId);
   const head = await images.getRecord(targetImageId, headId);
@@ -246,6 +264,7 @@ async function readManagedProjectInstallationState({images, targetImageId, proje
   if (headProjectId !== projectId) fail('head projectId does not match its stable head key');
   const snapshotRef = requireStoredRef(head.slots[SLOT.snapshot], 'head snapshot ref', targetImageId);
 
+  reached([snapshotRef.objectId]);
   const snapshot = await images.getRecord(targetImageId, snapshotRef.objectId);
   if (!snapshot) fail(`Project installation snapshot is missing: ${snapshotRef.objectId}`);
   requireStoredObject(snapshot, {
@@ -259,9 +278,11 @@ async function readManagedProjectInstallationState({images, targetImageId, proje
   if (snapshotProjectId !== headProjectId) fail('snapshot projectId does not match the stable head projectId');
   const releaseId = requireStoredText(snapshot.slots[SLOT.releaseId], 'snapshot releaseId');
 
+  const memberRefs = snapshot.indexed.map((storedRef, index) =>
+    requireStoredRef(storedRef, `snapshot member ref ${index}`, targetImageId));
+  reached(memberRefs.map((memberRef) => memberRef.objectId));
   const members = [];
-  for (const [index, storedRef] of snapshot.indexed.entries()) {
-    const memberRef = requireStoredRef(storedRef, `snapshot member ref ${index}`, targetImageId);
+  for (const [index, memberRef] of memberRefs.entries()) {
     // eslint-disable-next-line no-await-in-loop
     const member = await images.getRecord(targetImageId, memberRef.objectId);
     if (!member) fail(`Project installation member is missing: ${memberRef.objectId}`);
