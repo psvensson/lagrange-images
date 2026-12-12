@@ -1,5 +1,12 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
-import {BackendContractError, assertAppendRevision, assertBackend, assertBackendTransaction} from '../backend/backend-contract.js';
+import {
+  BackendContractError,
+  StreamRevisionConflictError,
+  VersionConflictError,
+  assertAppendRevision,
+  assertBackend,
+  assertBackendTransaction,
+} from '../backend/backend-contract.js';
 import {ObjectLocator, RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from '../graph/locator.js';
 import {RemoteRecordResolver} from '../graph/remote-resolution.js';
 import {referencesOfRecord} from '../graph/references.js';
@@ -128,36 +135,82 @@ function putEventForRecord(saved, at) {
   }
 }
 
-// The ONE owner of "N prepared candidate records + N history events -> one backend
-// transaction". Both `putObjects` (generic-object batch) and `createRecords`
-// (heterogeneous batch) delegate the actual atomic commit here, so there is exactly
-// one place that pairs a per-record put with its per-kind history append inside a
-// single transaction. A module-level function (not a private method) because the
-// service is consumed through lane wrappers that cannot reach private receivers.
-// expectedVersion is insert-only 0 unless a caller deliberately overrides (the ADR
-// 0067 batch's CAS-retry contract).
-async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier} = {}) {
+// The ONE owner of "N record changes + N history events -> one backend transaction". Every
+// multi-record write of this service commits here: `putObjects` (generic-object batch),
+// `createRecords` / `createRecordsAtFrontier` (heterogeneous insert-only batch) and
+// `publishRecordChangesAtFrontier` (mixed insert/update/remove publication, ADR 0109). There is
+// exactly one place that pairs a per-record put with its history append inside a single
+// transaction. A module-level function (not a private method) because the service is consumed
+// through lane wrappers that cannot reach private receivers.
+//
+// A change is `{value, expectedVersion, event}`: the entry to store at `value.id`, the version the
+// stored entry must have (0 for none; `undefined` leaves the put unconditional), and the history
+// event built from the stored entry. With `expectedFrontier` every event is appended
+// conditionally, the i-th at `expectedFrontier + i`, so the whole batch is published at that
+// frontier or not at all. `onStage` is called once, before the first put is issued.
+async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null} = {}) {
   return await backend.transaction(async (candidate) => {
     const transaction = assertBackendTransaction(candidate);
     const guarded = expectedFrontier !== undefined;
     if (guarded && typeof transaction.appendAtRevision !== 'function') {
-      throw new BackendContractError('guarded creation requires backend conditional append capability');
+      throw new BackendContractError('guarded publication requires backend conditional append capability');
     }
     const results = [];
-    for (const record of candidates) {
-      assertNoTransientIdentity(records(imageId), record.id, record, {keyIsObjectId: true});
-      const stored = await transaction.put(records(imageId), record.id, record, {expectedVersion});
-      const event = putEventForRecord(stored, at);
+    for (const {value, expectedVersion, event} of changes) {
+      assertNoTransientIdentity(records(imageId), value.id, value, {keyIsObjectId: true});
+      if (results.length === 0 && onStage) onStage();
+      const stored = await transaction.put(records(imageId), value.id, value, {expectedVersion});
       if (guarded) {
-        await transaction.appendAtRevision(history(imageId), expectedFrontier + results.length, event);
+        await transaction.appendAtRevision(history(imageId), expectedFrontier + results.length, event(stored));
       } else {
-        await transaction.append(history(imageId), event);
+        await transaction.append(history(imageId), event(stored));
       }
       results.push(stored);
     }
     return results;
   });
 }
+
+// N prepared candidate records at one uniform expected version: the creation batches' use of the
+// commit owner above. expectedVersion is insert-only 0 unless a caller deliberately overrides
+// (the ADR 0067 batch's CAS-retry contract).
+async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier} = {}) {
+  return await commitRecordChanges(
+    backend,
+    imageId,
+    candidates.map((record) => ({value: record, expectedVersion, event: (stored) => putEventForRecord(stored, at)})),
+    {expectedFrontier},
+  );
+}
+
+// The tombstone that replaces a swept record, and the history event of the sweep. One definition
+// for `sweepRecords` and for a removal inside a publication.
+function sweepTombstone(imageId, id, current, {reason, at}) {
+  return {
+    kind: SWEPT_RECORD_KIND,
+    id,
+    imageId,
+    previousKind: current.kind,
+    previousVersion: current._version,
+    reason,
+    sweptAt: at,
+  };
+}
+
+function sweptEventForRecord(id, current, saved, {reason, at}) {
+  return {
+    type: 'record.swept',
+    at,
+    recordId: id,
+    recordKind: current.kind,
+    previousVersion: current._version,
+    sweepVersion: saved._version,
+    reason,
+  };
+}
+
+const isLiveRecord = (entry) =>
+  Boolean(entry) && entry.kind !== RELOCATED_RECORD_KIND && entry.kind !== SWEPT_RECORD_KIND;
 
 // The field whitelist each kind's write seam enforces (identical to the single-record
 // put methods). One definition so the batch cannot drift.
@@ -276,12 +329,50 @@ async function validateCandidateRecord(candidate, {resolve, resolveKind, existin
 // topology. It cannot certify remote resolution, indirect cross-Image closure,
 // topology changes, or out-of-band storage mutation. Those are not the first
 // native Library installation lane.
-function requireLocalGuardedCreation(service) {
+function requireLocalGuardedCreation(service, label = 'guarded creation') {
   if (!(service.locator instanceof ObjectLocator)
     || service.locator.backend !== service.backend
     || service.locator.hasPeers()) {
-    throw new TypeError('guarded creation requires a local Image with no peer topology');
+    throw new TypeError(`${label} requires a local Image with no peer topology`);
   }
+}
+
+// Phase 1 of every batch, for one input — structural preparation, no durable effect. Builds the
+// canonical candidate via the existing record-model owner and enforces a spec object, a known
+// kind, no caller-supplied _version, an id no other member of the batch has (`byId` holds the
+// members admitted so far) and target-image membership. One definition for the creation batches
+// and the mixed publication; `label` names the entrypoint in the refusal.
+function admitBatchCandidate(label, imageId, input, index, {at, byId, versionRule}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new TypeError(`${label} input ${index} must be a record spec object`);
+  }
+  const kind = input.kind;
+  if (!Object.hasOwn(RECORD_INPUT_FIELDS, kind)) {
+    throw new TypeError(`${label} input ${index} has unknown record kind: ${kind}`);
+  }
+  if (Object.hasOwn(input, '_version')) {
+    throw new TypeError(`${label} input ${index} must not supply _version (${versionRule})`);
+  }
+  const record = prepareCandidateRecord(kind, imageId, input, {at, mintId: randomUUID});
+  if (byId.has(record.id)) {
+    throw new TypeError(`${label} duplicate candidate id: ${imageId}/${record.id}`);
+  }
+  if (record.imageId !== imageId) {
+    throw new TypeError(`${label} candidate ${record.id} belongs to image ${record.imageId}, not ${imageId}`);
+  }
+  return record;
+}
+
+// Phase 2 of every batch — the batch-local overlay resolver. Exactly one purpose: resolve(ref) is
+// what the batch leaves at ref if ref names one of its members (the prepared candidate, or null
+// for a record the batch removes), otherwise the existing durable record via GraphImageService.
+// Transaction/preparation-local only — not a new graph namespace or durable identity system.
+function batchOverlay(service, imageId, byId) {
+  const resolve = async (ref) => {
+    if (ref.imageId === imageId && byId.has(ref.objectId)) return byId.get(ref.objectId);
+    return await service.getRecord(ref.imageId, ref.objectId);
+  };
+  return {resolve, resolveKind: async (ref) => (await resolve(ref))?.kind ?? null};
 }
 
 // Both entrypoints use exactly the same structural, edge, history and atomic
@@ -307,23 +398,7 @@ async function createRecordBatch(service, imageId, inputs, expectedFrontier = un
   const candidates = [];
   const byId = new Map();
   for (const [index, input] of inputs.entries()) {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
-      throw new TypeError(`createRecords input ${index} must be a record spec object`);
-    }
-    const kind = input.kind;
-    if (!Object.hasOwn(RECORD_INPUT_FIELDS, kind)) {
-      throw new TypeError(`createRecords input ${index} has unknown record kind: ${kind}`);
-    }
-    if (Object.hasOwn(input, '_version')) {
-      throw new TypeError(`createRecords input ${index} must not supply _version (insert-only)`);
-    }
-    const record = prepareCandidateRecord(kind, imageId, input, {at, mintId: randomUUID});
-    if (byId.has(record.id)) {
-      throw new TypeError(`createRecords duplicate candidate id: ${imageId}/${record.id}`);
-    }
-    if (record.imageId !== imageId) {
-      throw new TypeError(`createRecords candidate ${record.id} belongs to image ${record.imageId}, not ${imageId}`);
-    }
+    const record = admitBatchCandidate('createRecords', imageId, input, index, {at, byId, versionRule: 'insert-only'});
     if (guarded && referencesOfRecord(record).some((ref) => ref.imageId !== imageId)) {
       throw new TypeError('guarded creation refuses direct cross-Image graph edges');
     }
@@ -331,15 +406,8 @@ async function createRecordBatch(service, imageId, inputs, expectedFrontier = un
     candidates.push(record);
   }
 
-  // Phase 2 — batch-local overlay resolver. Exactly one purpose: resolve(ref) is
-  // the prepared batch candidate if ref names one, otherwise the existing durable
-  // record via GraphImageService. Transaction/preparation-local only — not a new
-  // graph namespace or durable identity system.
-  const resolveOverlay = async (ref) => {
-    if (ref.imageId === imageId && byId.has(ref.objectId)) return byId.get(ref.objectId);
-    return await service.getRecord(ref.imageId, ref.objectId);
-  };
-  const resolveKind = async (ref) => (await resolveOverlay(ref))?.kind ?? null;
+  // Phase 2 — batch-local overlay resolver.
+  const {resolve: resolveOverlay, resolveKind} = batchOverlay(service, imageId, byId);
 
   // Phase 3 — relational validation via the overlay, reusing EXACTLY the
   // single-record semantic owners. Any failure -> ZERO records, ZERO history.
@@ -353,6 +421,217 @@ async function createRecordBatch(service, imageId, inputs, expectedFrontier = un
   // would emit. Any put/append/backend failure aborts the whole transaction.
   if (guarded) requireLocalGuardedCreation(service);
   return await commitCandidateRecords(service.backend, imageId, candidates, {at, expectedVersion: 0, expectedFrontier});
+}
+
+// ADR 0109. The outcome of a publication is unknown: the backend failed after the publication's
+// first write was issued, with something other than one of its two contract conflicts, so the
+// publication may or may not have been committed. This is NOT a refusal and must never be read as
+// "nothing was written": the Image holds either exactly what it held or exactly the whole
+// publication, and only reading it tells which. `cause` is the backend's failure.
+class RecordPublicationOutcomeUnknownError extends Error {
+  constructor({imageId, expectedFrontier, changeCount}, options = {}) {
+    super(
+      `the outcome of publishing ${changeCount} record change(s) at frontier ${expectedFrontier} of image `
+      + `${imageId} is unknown: it may or may not have been committed`,
+      options,
+    );
+    this.name = 'RecordPublicationOutcomeUnknownError';
+    this.imageId = imageId;
+    this.expectedFrontier = expectedFrontier;
+    this.changeCount = changeCount;
+  }
+}
+
+// Matched by name, never by class identity: an embedder's backend raises its own classes
+// (docs/domain-agent-rules.md).
+const isBackendContractConflict = (error) =>
+  error?.name === 'VersionConflictError' || error?.name === 'StreamRevisionConflictError';
+
+// The record kinds whose single-record put may replace what is stored at their id (`putObject`,
+// `putLexicalEnvironment`). Shapes, CodeArtifacts and Blocks are insert-only there and stay so in
+// a publication.
+const REPLACEABLE_RECORD_KINDS = new Set(['object', 'lexical-environment']);
+
+const PUBLICATION = 'publishRecordChangesAtFrontier';
+const CHANGE_FIELDS = Object.freeze({
+  insert: new Set(['insert']),
+  update: new Set(['update', 'expectedVersion']),
+  remove: new Set(['remove', 'expectedVersion', 'reason']),
+});
+
+function assertExpectedRecordVersion(change, index) {
+  if (!Number.isSafeInteger(change.expectedVersion) || change.expectedVersion < 1) {
+    throw new TypeError(`${PUBLICATION} change ${index} must state the expected version of a stored record (a positive integer)`);
+  }
+  return change.expectedVersion;
+}
+
+// ADR 0109: ONE mixed insert / update / remove publication at an expected frontier. Either every
+// change and its history event is committed, the i-th event at `expectedFrontier + i`, or none is.
+// Built from the owners the creation batches use: the same structural preparation, overlay,
+// relational validation, per-kind events, tombstone and commit owner. Not a second batch
+// implementation and not a second persistence mechanism.
+async function publishRecordChanges(service, imageId, changes, expectedFrontier) {
+  if (!Array.isArray(changes) || changes.length === 0) {
+    throw new TypeError(`${PUBLICATION} changes must be a non-empty array`);
+  }
+  if (!Number.isSafeInteger(expectedFrontier + changes.length)) {
+    throw new RangeError('guarded frontier and batch length exceed safe revision range');
+  }
+  // No transaction spans two backends, and a write to a record resident on a peer does not move
+  // this Image's home frontier: an Image with peer topology is refused, before anything is read.
+  requireLocalGuardedCreation(service, 'record publication');
+  const image = await service.getImage(imageId);
+  const at = service.now();
+
+  // Phase 1 — structural preparation, no durable effect. `byId` maps every id the publication
+  // touches to what it leaves there: the prepared candidate, or null for a removal.
+  const entries = [];
+  const byId = new Map();
+  for (const [index, change] of changes.entries()) {
+    if (!change || typeof change !== 'object' || Array.isArray(change)) {
+      throw new TypeError(`${PUBLICATION} change ${index} must be an object`);
+    }
+    const actions = Object.keys(CHANGE_FIELDS).filter((action) => Object.hasOwn(change, action));
+    if (actions.length !== 1) {
+      throw new TypeError(`${PUBLICATION} change ${index} must be exactly one of insert, update or remove`);
+    }
+    const [action] = actions;
+    assertAllowedFields(change, CHANGE_FIELDS[action], `${PUBLICATION} ${action} change`);
+    if (action === 'remove') {
+      const id = change.remove;
+      if (typeof id !== 'string' || id.length === 0) {
+        throw new TypeError(`${PUBLICATION} change ${index} must remove a non-empty record id`);
+      }
+      const reason = change.reason ?? 'unreachable';
+      if (typeof reason !== 'string' || reason.length === 0) {
+        throw new TypeError(`${PUBLICATION} change ${index} reason must be a non-empty string`);
+      }
+      if (byId.has(id)) throw new TypeError(`${PUBLICATION} duplicate candidate id: ${imageId}/${id}`);
+      if (image.rootObjectId && id === image.rootObjectId) {
+        throw new TypeError(`cannot sweep image rootObjectId: ${imageId}/${id}`);
+      }
+      byId.set(id, null);
+      entries.push({action, id, reason, expectedVersion: assertExpectedRecordVersion(change, index)});
+      continue;
+    }
+    if (action === 'update' && (typeof change.update?.id !== 'string' || change.update.id.length === 0)) {
+      throw new TypeError(`${PUBLICATION} change ${index} must name the record it updates`);
+    }
+    const candidate = admitBatchCandidate(PUBLICATION, imageId, change[action], index, {
+      at, byId, versionRule: 'state the expected version on the change',
+    });
+    assertNoTransientIdentity(records(imageId), candidate.id, candidate, {keyIsObjectId: true});
+    byId.set(candidate.id, candidate);
+    entries.push({
+      action,
+      id: candidate.id,
+      candidate,
+      expectedVersion: action === 'update' ? assertExpectedRecordVersion(change, index) : 0,
+    });
+  }
+
+  // Phases 2 and 3 — what is stored now at every touched id, then relational validation over the
+  // overlay. A refusal found here is held until the frontier has been compared: read after these
+  // reads, an unmoved frontier says they saw the state the caller observed, and a moved one makes
+  // the publication stale whatever they saw.
+  const stage = async () => {
+    const staged = [];
+    const validations = [];
+    for (const entry of entries) {
+      const {action, id, candidate} = entry;
+      // The Image is local (no peer topology), so its home record collection is the whole truth,
+      // tombstones included: `getRecord` hides them and with them the version a put must expect.
+      const current = await service.backend.get(records(imageId), id);
+      if (current?.kind === RELOCATED_RECORD_KIND) {
+        throw new TypeError(`record publication refuses a relocated record: ${imageId}/${id}`);
+      }
+      const live = isLiveRecord(current);
+      const conflict = (expectedVersion) => new VersionConflictError({
+        collection: records(imageId), key: id, expectedVersion, actualVersion: current?._version ?? 0,
+      });
+      if (action === 'insert') {
+        // An insert states that no live record is at the id.
+        if (live) throw conflict(0);
+        if (current && candidate.kind !== 'object') {
+          // What every single-record put but `putObject` refuses, with its put at version 0.
+          throw new TypeError(`a ${candidate.kind} record cannot be written at a swept id: ${imageId}/${id}`);
+        }
+        // Over a swept id an Object replaces the tombstone, as `putObject` does, so the put
+        // expects the tombstone's version.
+        staged.push({value: candidate, expectedVersion: current?._version ?? 0, event: (saved) => putEventForRecord(saved, at)});
+        validations.push({candidate, existing: null});
+        continue;
+      }
+      if (!live) {
+        throw new TypeError(`record not found for ${action === 'remove' ? 'sweep' : 'update'}: ${imageId}/${id}`);
+      }
+      // A change of kind is refused by the single-record owner below (`validateCandidateRecord`
+      // with the stored record), as in every single-record put.
+      if (action === 'update' && !REPLACEABLE_RECORD_KINDS.has(candidate.kind)) {
+        throw new TypeError(`a stored ${candidate.kind} record is never replaced: ${imageId}/${id}`);
+      }
+      if (current._version !== entry.expectedVersion) throw conflict(entry.expectedVersion);
+      if (action === 'update') {
+        staged.push({value: candidate, expectedVersion: entry.expectedVersion, event: (saved) => putEventForRecord(saved, at)});
+        validations.push({candidate, existing: current});
+      } else {
+        const {reason} = entry;
+        staged.push({
+          value: sweepTombstone(imageId, id, current, {reason, at}),
+          expectedVersion: entry.expectedVersion,
+          event: (saved) => sweptEventForRecord(id, current, saved, {reason, at}),
+        });
+      }
+    }
+    // Relational validation over the overlay, reusing EXACTLY the single-record semantic owners:
+    // a reference to a record the publication writes resolves to the candidate, and one to a
+    // record it removes resolves to nothing.
+    const {resolve, resolveKind} = batchOverlay(service, imageId, byId);
+    for (const {candidate, existing} of validations) {
+      await validateCandidateRecord(candidate, {resolve, resolveKind, existing});
+    }
+    return staged;
+  };
+  let staged = null;
+  let refusal = null;
+  try {
+    staged = await stage();
+  } catch (error) {
+    refusal = error;
+  }
+  const head = await service.backend.streamHead(history(imageId));
+  if (head !== expectedFrontier) {
+    throw new StreamRevisionConflictError({
+      stream: history(imageId), expectedRevision: expectedFrontier, actualRevision: head,
+    });
+  }
+  if (refusal) throw refusal;
+
+  // Phase 4 — ONE backend transaction, conditional on the frontier and on every stored version.
+  // Before the first put is issued nothing can have been written, and a contract conflict aborts
+  // the transaction (ADR 0032): both are refusals. Any other failure leaves the outcome unknown.
+  requireLocalGuardedCreation(service, 'record publication');
+  let issued = false;
+  let stored;
+  try {
+    stored = await commitRecordChanges(service.backend, imageId, staged, {
+      expectedFrontier,
+      onStage: () => { issued = true; },
+    });
+  } catch (error) {
+    if (!issued || isBackendContractConflict(error)) throw error;
+    for (const id of byId.keys()) service.locator.invalidate?.(objectRef(imageId, id));
+    throw new RecordPublicationOutcomeUnknownError(
+      {imageId, expectedFrontier, changeCount: staged.length},
+      {cause: error},
+    );
+  }
+  for (const id of byId.keys()) service.locator.invalidate?.(objectRef(imageId, id));
+  return Object.freeze({
+    frontier: expectedFrontier + stored.length,
+    records: Object.freeze(stored.map((record) => Object.freeze(record))),
+  });
 }
 
 class ImageService {
@@ -483,30 +762,13 @@ class ImageService {
       const receipts = [];
       for (const id of uniqueIds) {
         const current = await transaction.get(records(imageId), id);
-        if (!current || current.kind === RELOCATED_RECORD_KIND || current.kind === SWEPT_RECORD_KIND) {
+        if (!isLiveRecord(current)) {
           throw new TypeError(`record not found for sweep: ${imageId}/${id}`);
         }
-        const tombstone = {
-          kind: SWEPT_RECORD_KIND,
-          id,
-          imageId,
-          previousKind: current.kind,
-          previousVersion: current._version,
-          reason,
-          sweptAt: at,
-        };
-        const saved = await transaction.put(records(imageId), id, tombstone, {
+        const saved = await transaction.put(records(imageId), id, sweepTombstone(imageId, id, current, {reason, at}), {
           expectedVersion: current._version,
         });
-        await transaction.append(history(imageId), {
-          type: 'record.swept',
-          at,
-          recordId: id,
-          recordKind: current.kind,
-          previousVersion: current._version,
-          sweepVersion: saved._version,
-          reason,
-        });
+        await transaction.append(history(imageId), sweptEventForRecord(id, current, saved, {reason, at}));
         receipts.push(Object.freeze(saved));
       }
       return receipts;
@@ -590,6 +852,29 @@ class ImageService {
   // this observation and separately hold the appropriate authority.
   async createRecordsAtFrontier(imageId, inputs, expectedFrontier) {
     return await createRecordBatch(this, imageId, inputs, assertAppendRevision(expectedFrontier));
+  }
+
+  // ADR 0109: ONE mixed publication, conditional on an expected frontier. `changes` is a non-empty
+  // ordered list, each exactly one of
+  //   {insert: spec}                      no live record is at spec.id (a minted id when absent)
+  //   {update: spec, expectedVersion: N}  the live record at spec.id has version N
+  //   {remove: id,   expectedVersion: N}  the live record at id has version N
+  // with `spec` a createRecords record spec (`{kind, ...}`). Every change and its ordinary history
+  // event (the per-kind put event, or `record.swept`) is committed in one backend transaction, the
+  // i-th event at `expectedFrontier + i`, or nothing is. Answers `{frontier, records}`: the
+  // frontier after the publication and the stored entry of each change, in order.
+  //
+  // Refused with nothing written: an Image with peer topology; a malformed, duplicate or invalid
+  // change (TypeError, the creation batch's own checks and relational validation over the batch);
+  // a stored version other than the expected one (VersionConflictError); a frontier other than
+  // the expected one, before or inside the transaction (StreamRevisionConflictError). A failure
+  // after the first write was issued that is not one of those two conflicts raises
+  // RecordPublicationOutcomeUnknownError: the publication may or may not have been committed.
+  //
+  // A trusted GraphImageService substrate seam: not an authority surface, not a cross-Image
+  // transaction, and no automatic retry at a newer frontier.
+  async publishRecordChangesAtFrontier(imageId, changes, expectedFrontier) {
+    return await publishRecordChanges(this, imageId, changes, assertAppendRevision(expectedFrontier));
   }
 
   async getObject(imageId, objectId) {
@@ -710,4 +995,4 @@ class ImageService {
   }
 }
 
-export {ImageService};
+export {ImageService, RecordPublicationOutcomeUnknownError};
