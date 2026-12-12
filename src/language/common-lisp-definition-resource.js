@@ -1,5 +1,5 @@
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
-import {base64urlEncode, bytesToHex, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlEncode, bytesToHex, utf8EncodeStrict} from '../support/portable-bytes.js';
 
 // Public authority vocabulary for reading the CURRENT in-image Common Lisp definition at one
 // logical namespace position. The position is stable while immutable Block/CodeArtifact revisions
@@ -55,8 +55,9 @@ function assertCommonLispDefinitionKind(kind, label = 'Common Lisp definition ki
   return kind;
 }
 
-function encodePart(value) {
-  return base64urlEncode(utf8Encode(value));
+// Ill-formed text is refused, never replaced by U+FFFD: the name stays injective (ADR 0108).
+function encodePart(value, label) {
+  return base64urlEncode(utf8EncodeStrict(value, label));
 }
 
 function commonLispDefinitionResource(
@@ -70,25 +71,28 @@ function commonLispDefinitionResource(
   const validKind = assertCommonLispDefinitionKind(kind, 'Common Lisp definition resource kind');
   const canonicalName = requiredText(name, 'Common Lisp definition resource name').toUpperCase();
   return [
-    encodePart(localImageId),
-    encodePart(localNamespaceId),
-    encodePart(validKind),
-    encodePart(canonicalName),
+    encodePart(localImageId, 'Common Lisp definition resource imageId'),
+    encodePart(localNamespaceId, 'Common Lisp definition resource namespaceId'),
+    encodePart(validKind, 'Common Lisp definition resource kind'),
+    encodePart(canonicalName, 'Common Lisp definition resource name'),
   ].join(PART_SEPARATOR);
 }
 
 // The identity of a program: the SHA-256 of the UTF-8 bytes of its exact source text. It is the
 // text itself that is named, before reading: two texts that read to the same forms are two
-// programs.
+// programs. The encoding is strict (ADR 0108): ill-formed text is refused, never replaced by
+// U+FFFD, so two different texts never hash the same bytes.
 function commonLispProgramIdentity(source) {
   const text = requiredText(source, 'Common Lisp program source');
-  return `${PROGRAM_IDENTITY_PREFIX}${bytesToHex(getDefaultCryptoProvider().sha256(utf8Encode(text)))}`;
+  const bytes = utf8EncodeStrict(text, 'Common Lisp program source');
+  return `${PROGRAM_IDENTITY_PREFIX}${bytesToHex(getDefaultCryptoProvider().sha256(bytes))}`;
 }
 
 // The canonical `common-lisp-program-resource/v0` name of one program in one namespace of one
-// Image. Pure: naming it reads no graph state. Three parts, each encoded independently with
-// base64url (which excludes `.`), so the parts cannot run into one another: a different Image, a
-// different namespace or a different program identity is a different resource string.
+// Image. Pure: naming it reads no graph state. Three parts, each encoded independently with the
+// strict encoder above and base64url (which excludes `.`), so the parts cannot run into one
+// another: a different Image, a different namespace or a different program identity is a different
+// resource string.
 function commonLispProgramResource(
   imageId,
   source,
@@ -97,9 +101,9 @@ function commonLispProgramResource(
   const localImageId = requiredText(imageId, 'Common Lisp program resource imageId');
   const localNamespaceId = requiredText(namespaceId, 'Common Lisp program resource namespaceId');
   return [
-    encodePart(localImageId),
-    encodePart(localNamespaceId),
-    encodePart(commonLispProgramIdentity(source)),
+    encodePart(localImageId, 'Common Lisp program resource imageId'),
+    encodePart(localNamespaceId, 'Common Lisp program resource namespaceId'),
+    encodePart(commonLispProgramIdentity(source), 'Common Lisp program resource identity'),
   ].join(PART_SEPARATOR);
 }
 

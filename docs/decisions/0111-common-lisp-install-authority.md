@@ -1,7 +1,7 @@
 # ADR 0111: The authorized Common Lisp install and replace seams demand what they write and what they run
 
 Status: implemented
-Proven by: test/common-lisp-install-authority.test.js, test/common-lisp-authorized-browse.test.js
+Proven by: test/common-lisp-install-authority.test.js, test/common-lisp-authorized-browse.test.js, test/authority-resource-injectivity.test.js
 
 ## Finding
 
@@ -111,8 +111,9 @@ resource    commonLispProgramResource(imageId, source, {namespaceId})
   texts that read to the same forms are two programs.
 
 **Why two programs or two namespaces never share a name.** Each part is encoded on its own with
-the encoder `commonLispDefinitionResource` uses, base64url of the UTF-8 bytes, whose alphabet has
-no `.`. A resource string therefore splits back into exactly its three parts, and differs when
+the encoder `commonLispDefinitionResource` uses, base64url of the strict UTF-8 bytes (ADR 0108),
+whose alphabet has no `.`. Ill-formed text is refused, never replaced by U+FFFD, in the Image id,
+the namespace id and the program text alike. A resource string therefore splits back into exactly its three parts, and differs when
 the Image, the namespace or the identity differs. Two different texts have the same identity only
 if SHA-256 collides. Demands are exact `(operation, resource)` pairs, so the name cannot be
 confused with a resource of another operation.
@@ -243,9 +244,7 @@ Not established:
   host code and is not gated.
 - **The same demand can be made twice** in one call, by the seam's read and by the owner. A
   demand is a check and changes nothing.
-- **SHA-256 collision resistance** is assumed for the program identity. The encoder is the one
-  the definition resource uses; it maps an unpaired surrogate to U+FFFD, so two texts that differ
-  only there share an identity until the strict encoder of PR #413 is used here.
+- **SHA-256 collision resistance** is assumed for the program identity.
 - **`DEFVAR` is counted as executing** whenever its init form is not a literal, also when the
   variable is already bound and the form would be skipped.
 - **Execution without a forwarded runtime is not refused, it does not happen.** A non-literal init
@@ -277,7 +276,7 @@ Every row went red on the witness named. The file was copied aside, mutated, run
 the working tree's diff was the same before and after.
 Rows marked `*` were run on 2026-12-11, before decision 5 was reworked to the owner's decisions;
 that rework left those guards as they were. The other rows were run on 2026-12-12 on the final
-tree.
+tree; the strict-encoding row after `origin/main` (`e1bf6ce`) was merged.
 
 ```text
   guard removed                                             witness that went red
@@ -309,6 +308,7 @@ tree.
   the parts joined without encoding                         (c) the execute resource names one program text ...
   a system's components admitted on the system text         (c) each system component is admitted on its own text
   replace admitted on another text                          (c) replacing a variable with an init form that runs code ...
+  the strict encoding of the program text (lossy instead)   commonLispProgramResource (program text) in test/authority-resource-injectivity.test.js
 * no init form is a literal                                 (c) literal init forms run nothing ...
 * slot defaults not counted as executing                    (c) a struct slot default or class initform ...
 * top-level expressions not counted as executing            (c) a system component's top-level expression ...
