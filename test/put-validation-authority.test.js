@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  advanceBranch,
   authorizedMergeBranches,
   createBranch,
   createRuntime,
+  forkImageFromBranch,
   objectRef,
   objectResource,
   textValue,
@@ -233,6 +235,10 @@ test('a caller that also holds object/read on the foreign Shape has it demanded 
 // validation reads exactly those records of another Image and none of the other references a
 // record holds, for every record kind, so the two cannot drift apart unnoticed.
 test('a write reads, in another Image, exactly the records resolvedReferencesOfRecord names', async () => {
+  // A Shape holds no reference, so a Shape write resolves nothing.
+  assert.deepEqual(resolvedReferencesOfRecord({kind: 'shape', id: 's', slots: []}), []);
+  // A malformed dependency entry names nothing; the write's own validation refuses the record.
+  assert.deepEqual(resolvedReferencesOfRecord({kind: 'code-artifact', id: 'a', dependencies: [null]}), []);
   const runtime = await createRuntime({backend: {mode: 'mock'}});
   try {
     const {images} = runtime;
@@ -283,3 +289,152 @@ test('a write reads, in another Image, exactly the records resolvedReferencesOfR
     await runtime.close();
   }
 });
+
+// ── Through the merge, for every record kind, by backend observation ──
+//
+// The tests above drive one object resolution. Here the SOURCE Image holds records of every kind
+// that name a third Image, plus a Shape that names nothing and is written first, and the merge
+// brings them into the target. The backend is observed directly: the Image service reads through
+// its own reference, so only a tap on the backend object sees what a write resolves.
+
+const SOURCE = 'witness-s';
+const FOREIGN_IDS = ['c-code', 'c-env', 'c-shape'];
+
+async function crossImageMerge(decide) {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images, backend} = runtime;
+    await images.createImage({id: HOME});
+    await images.createImage({id: FOREIGN});
+    await images.putShape(FOREIGN, {id: 'c-shape', slots: [{id: 's1', name: 'one'}]});
+    await images.putCodeArtifact(FOREIGN, {id: 'c-code', representation: 'source', content: textValue('x')});
+    await images.putCodeArtifact(FOREIGN, {id: 'c-origin', representation: 'source', content: textValue('y')});
+    await images.putLexicalEnvironment(FOREIGN, {id: 'c-env'});
+    await images.putObject(FOREIGN, {id: 'c-object', shape: objectRef(FOREIGN, 'c-shape'), slots: {s1: textValue('x')}});
+    await images.putShape(HOME, {id: HOME_SHAPE, slots: [{id: 's1', name: 'one'}]});
+    await createBranch({images, imageId: HOME, name: 'target'});
+    await createBranch({images, imageId: HOME, name: 'base'});
+    await forkImageFromBranch({
+      images, imageId: HOME, branchName: 'target', targetImageId: SOURCE, createBranchName: 'source',
+    });
+    const held = objectRef(FOREIGN, 'c-object');
+    await images.putShape(SOURCE, {id: 's-shape', slots: [{id: 's1', name: 'one'}]});
+    await images.putObject(SOURCE, {id: 's-object', shape: objectRef(FOREIGN, 'c-shape'), behavior: held, slots: {s1: held}});
+    await images.putCodeArtifact(SOURCE, {
+      id: 's-code', representation: 'source', content: textValue('z'),
+      dependencies: [{role: 'uses', artifact: objectRef(FOREIGN, 'c-code')}],
+      derivedFrom: [objectRef(FOREIGN, 'c-origin')],
+    });
+    await images.putLexicalEnvironment(SOURCE, {
+      id: 's-env', parent: objectRef(FOREIGN, 'c-env'), bindings: {b: {name: 'b', value: held}},
+    });
+    await images.putBlock(SOURCE, {id: 's-block', code: objectRef(FOREIGN, 'c-code'), environment: objectRef(FOREIGN, 'c-env')});
+    await advanceBranch({images, imageId: SOURCE, name: 'source'});
+
+    // From here on: every backend operation that names the foreign Image, every backend write
+    // anywhere else, and every demand, in one ordered log.
+    const events = [];
+    const foreign = (collection, key) => (typeof collection === 'string' && collection.startsWith(`image:${FOREIGN}:`))
+      || (collection === 'images' && key === FOREIGN);
+    const note = (name, [collection, key]) => {
+      if (foreign(collection, key)) {
+        events.push({kind: 'foreign', name, collection, key: typeof key === 'string' ? key : null});
+      } else if (/^(put|append|delete)/.test(name)) {
+        events.push({kind: 'write', name});
+      }
+    };
+    const NAMES = ['get', 'put', 'scan', 'append', 'appendAtRevision', 'readStream', 'streamHead', 'delete'];
+    const restore = [];
+    for (const name of NAMES) {
+      const original = backend[name];
+      if (typeof original !== 'function') continue;
+      backend[name] = function tapped(...args) { note(name, args); return original.apply(this, args); };
+      restore.push(() => { backend[name] = original; });
+    }
+    const originalTransaction = backend.transaction;
+    backend.transaction = function tappedTransaction(work) {
+      // The transaction handle is frozen, so it is wrapped, not patched.
+      return originalTransaction.call(this, (tx) => work(Object.fromEntries(Object.keys(tx).map((property) => {
+        const value = tx[property];
+        if (typeof value !== 'function') return [property, value];
+        return [property, (...args) => { if (NAMES.includes(property)) note(property, args); return value.apply(tx, args); }];
+      }))));
+    };
+    restore.push(() => { backend.transaction = originalTransaction; });
+
+    const before = await images.frontier(HOME);
+    let outcome;
+    try {
+      const result = await authorizedMergeBranches({
+        images,
+        imageId: HOME,
+        baseBranch: 'base',
+        sourceBranch: 'source',
+        sourceImageId: SOURCE,
+        targetBranch: 'target',
+        require: (demand) => {
+          events.push({kind: 'demand', operation: demand.operation, resource: demand.resource});
+          decide(runtime, demand);
+        },
+      });
+      outcome = {applied: result.applied};
+    } catch (error) {
+      outcome = {name: error.name};
+    } finally {
+      for (const undo of restore) undo();
+    }
+    return {outcome, events, moved: JSON.stringify(await images.frontier(HOME)) !== JSON.stringify(before)};
+  } finally {
+    await runtime.close();
+  }
+}
+
+const foreignResources = FOREIGN_IDS.map((id) => objectResource(FOREIGN, id));
+const isForeignDemand = (event) => event.kind === 'demand' && event.operation === 'object/read'
+  && event.resource.startsWith(`${objectResource(FOREIGN, 'x').split('.')[0]}.`);
+
+test('a merge of source records of every kind demands exactly the third-Image records its writes resolve, before the first write', async () => {
+  const {outcome, events, moved} = await crossImageMerge(() => {});
+  assert.deepEqual(outcome, {applied: true});
+  assert.equal(moved, true);
+
+  // Exactly the resolved references, once each, in canonical order: never the behavior, a slot
+  // value, a binding value or the provenance.
+  assert.deepEqual(events.filter(isForeignDemand).map(({resource}) => resource), foreignResources);
+
+  const firstWrite = events.findIndex(({kind}) => kind === 'write');
+  assert.ok(firstWrite >= 0, 'non-vacuity: the tap sees the merge write');
+  assert.ok(events.findLastIndex(isForeignDemand) < firstWrite, 'every third-Image demand precedes the first write');
+
+  const foreignReads = events.filter(({kind}) => kind === 'foreign');
+  assert.ok(foreignReads.some(({collection}) => collection === `image:${FOREIGN}:objects`), 'non-vacuity: the tap sees the validation read');
+  assert.deepEqual(
+    [...new Set(foreignReads.filter(({collection}) => collection === `image:${FOREIGN}:objects`).map(({key}) => key))].sort(),
+    FOREIGN_IDS,
+  );
+  events.forEach((event, index) => {
+    if (event.kind !== 'foreign') return;
+    const demandedBefore = events.slice(0, index).some((earlier) => isForeignDemand(earlier)
+      && (event.collection === 'images' || earlier.resource === objectResource(FOREIGN, event.key)));
+    assert.ok(demandedBefore, `read without a demand: ${JSON.stringify(event)}`);
+  });
+});
+
+for (const withheld of FOREIGN_IDS) {
+  test(`without object/read on ${withheld} that merge is refused with nothing read from the third Image and nothing written`, async () => {
+    const granted = (await crossImageMerge(() => {})).events
+      .filter(({kind}) => kind === 'demand')
+      .map(({operation, resource}) => ({operation, resource}))
+      .filter(({resource}) => resource !== objectResource(FOREIGN, withheld));
+    let context = null;
+    const {outcome, events, moved} = await crossImageMerge((runtime, demand) => {
+      context ??= runtime.authority.issue({principal: 'caller', grants: granted});
+      runtime.authority.require(context, demand);
+    });
+    assert.deepEqual(outcome, {name: 'AuthorityError'});
+    assert.deepEqual(events.at(-1), {kind: 'demand', operation: 'object/read', resource: objectResource(FOREIGN, withheld)});
+    assert.deepEqual(events.filter(({kind}) => kind === 'foreign'), []);
+    assert.deepEqual(events.filter(({kind}) => kind === 'write'), []);
+    assert.equal(moved, false);
+  });
+}
