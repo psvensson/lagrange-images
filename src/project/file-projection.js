@@ -18,7 +18,7 @@ import {
   textValue,
 } from '../value/index.js';
 import {normalizeProjectDescriptor} from './model.js';
-import {allocateRecordId, requireObjectsInCanonicalOrder} from './object-demands.js';
+import {allocateRecordId, observeRecordsInDemandRounds, requireObjectsInCanonicalOrder} from './object-demands.js';
 import {
   PROJECT_MEMBER_SHAPE_ID,
   PROJECT_SHAPE_ID,
@@ -1626,15 +1626,11 @@ async function authorizedExportProjectFileProjection({
 // observed records and refuses any other read, so the export cannot traverse a graph that
 // differs from the one that was authorized.
 async function observeExportRecords(images, targets, demandRead) {
-  const observer = createRoundObserver((imageId, objectId) => images.getRecord(imageId, objectId), demandRead);
-  await observer.observeClosure(targets);
-  return Object.freeze({
-    async getRecord(imageId, objectId) {
-      if (!observer.has(imageId, objectId)) {
-        fail('authorized Project file projection export read a record it had not demanded');
-      }
-      return observer.get(imageId, objectId);
-    },
+  return await observeRecordsInDemandRounds({
+    images,
+    targets,
+    demandRead,
+    refuse: () => fail('authorized Project file projection export read a record it had not demanded'),
   });
 }
 
