@@ -299,8 +299,8 @@ export async function proveLostAnswerIsUnknown(backend, {imageId = 'lost-publica
 //   - the two transactions were open at the same time (`overlapped`), for both pairs;
 //   - a completed transaction really was held while the Image was read from outside, and the
 //     reader saw the Image as it was (not "nothing was held", not "the read was blocked");
-//   - for the colliding pair, both transactions had finished their operations before either
-//     commit was released;
+//   - both transactions had finished their operations before either commit was released, for
+//     both pairs: otherwise the loser may simply have run after the winner committed;
 //   - the loser was told that nothing was committed (a contract conflict or a confirmed
 //     non-commit), never left with an unknown outcome;
 //   - the lost answer of a committed publication was reported unknown.
@@ -314,9 +314,7 @@ export function assertPublicationProofs(report) {
     assert.equal(proof?.disjoint, disjoint, `the overlap proof did not run for the ${shown}`);
     assert.equal(proof.overlapped, true, `the two publications did not overlap, ${shown}`);
     assert.equal(proof.outsideRead, 'the Image as it was', `the outside reader's claim is vacuous or false, ${shown}`);
-    if (!disjoint) {
-      assert.equal(proof.bodiesSettledBeforeRelease, true, `a commit was released before both transactions had run, ${shown}`);
-    }
+    assert.equal(proof.bodiesSettledBeforeRelease, true, `a commit was released before both transactions had run, ${shown}`);
     assert.ok(['a', 'b'].includes(proof.winner) && ['a', 'b'].includes(proof.loser) && proof.winner !== proof.loser, shown);
     assert.equal(proof.outcomes?.[proof.winner], 'committed', `the stored publication was not reported committed, ${shown}`);
     const loser = String(proof.outcomes?.[proof.loser]);

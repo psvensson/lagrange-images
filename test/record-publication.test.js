@@ -8,7 +8,7 @@ import {integerValue, objectRef} from '../src/value/index.js';
 import {blockingBackend, optimisticBackend} from './support/overlapping-test-backends.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 import {
-  FAILURE_MODES, coreTransactionFailure, failingAt, withMutatingCalls, withRejectionEnvelope, withTransaction,
+  FAILURE_MODES, coreTransactionFailure, failingAt, instrumented, withMutatingCalls, withRejectionEnvelope, withTransaction,
 } from './support/backend-transaction-probe.js';
 import {
   assertPublicationProofs, proveLostAnswerIsUnknown, proveOverlappingPublications,
@@ -558,6 +558,66 @@ test('a failure the backend confirms as not committed is reported as that, and a
   });
 });
 
+// The conflict is decided BEFORE the backend is asked whether it confirms a non-commit. The
+// adapters never confirm a contract conflict's error, so that order needs a backend that does:
+// here every backend is made to confirm every failure.
+for (const [backendName, create] of BACKENDS) {
+  test(`${backendName}: a contract conflict stays a conflict on a backend that would confirm its error as not committed`, async () => {
+    const confirmingAll = () => {
+      const backend = create();
+      const asked = [];
+      backend.confirmsNoCommit = (error) => { asked.push(error?.name); return true; };
+      return Object.assign(backend, {asked});
+    };
+    const publish = ({images, changes, frontier}) => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier)
+      .then(() => null, (thrown) => thrown);
+
+    // Control: this backend IS asked, and its answer is taken, for a failure that is no conflict.
+    await withImage(confirmingAll, async (fixture) => {
+      const error = await withMutatingCalls(fixture.backend, failingAt(3, 'before the call'), () => publish(fixture));
+      named('RecordPublicationNotCommittedError')(error);
+      assert.deepEqual(fixture.backend.asked, ['Error']);
+      assert.deepEqual(await storedState(fixture.backend), fixture.before);
+    });
+
+    // Another writer between the frontier comparison and the transaction: the first put is
+    // issued, then the conditional append meets the moved frontier.
+    await withImage(confirmingAll, async (fixture) => {
+      let intervened = false;
+      const mutating = [];
+      const error = await withTransaction(fixture.backend, async (transact, work) => {
+        if (!intervened) {
+          intervened = true;
+          await fixture.images.putObject(IMAGE, numbered('intruder', 1));
+          return await transact((transaction) => work(instrumented(transaction, (name, call) => {
+            mutating.push(name);
+            return call();
+          })));
+        }
+        return await transact(work);
+      }, () => publish(fixture));
+      named('StreamRevisionConflictError')(error);
+      assert.deepEqual(mutating, ['put', 'appendAtRevision'], 'the conflict came after the first put was issued');
+      assert.deepEqual(fixture.backend.asked, [], 'a conflict is never offered for confirmation');
+      assert.equal(await fixture.images.frontier(IMAGE), fixture.frontier + 1, 'the other writer\'s event alone');
+      assert.ok(!(await fixture.images.getRecord(IMAGE, 'fresh-shape')), 'the issued put was rolled back');
+    });
+
+    // A version conflict raised by the backend after the first put, matched by name.
+    await withImage(confirmingAll, async (fixture) => {
+      let calls = 0;
+      const error = await withMutatingCalls(fixture.backend, (name, call) => {
+        calls += 1;
+        if (calls !== 3) return call();
+        throw Object.assign(new Error('a newer version is stored'), {name: 'VersionConflictError'});
+      }, () => publish(fixture));
+      named('VersionConflictError')(error);
+      assert.deepEqual(fixture.backend.asked, []);
+      assert.deepEqual(await storedState(fixture.backend), fixture.before);
+    });
+  });
+}
+
 // Controls for the scenario's overlapping paths, on test backends whose transactions really are
 // open at the same time (test/support/overlapping-test-backends.js). They show that the scenario
 // overlaps two transactions when the backend lets it, holds a completed one before its commit,
@@ -662,7 +722,10 @@ test('the report gate of the real lane passes complete proofs and refuses every 
     'disjoint not overlapped': [changed('publicationOverlapDisjoint', {overlapped: false}), /did not overlap/],
     'nothing was held for the reader': [changed('publicationOverlap', {outsideRead: 'no completed transaction was held'}), /vacuous or false/],
     'the reader was blocked': [changed('publicationOverlapDisjoint', {outsideRead: 'blocked or failed until a commit'}), /vacuous or false/],
-    'a commit released early': [changed('publicationOverlap', {bodiesSettledBeforeRelease: false}), /released before both/],
+    'a commit released early': [changed('publicationOverlap', {bodiesSettledBeforeRelease: false}), /released before both.*colliding pair/],
+    'a disjoint commit released early': [
+      changed('publicationOverlapDisjoint', {bodiesSettledBeforeRelease: false}), /released before both.*disjoint pair/,
+    ],
     'an unknown loser': [
       changed('publicationOverlap', loserOf('publicationOverlap', 'unknown, resolved by reading: not committed')),
       /was not told that nothing was committed/,
@@ -680,11 +743,23 @@ test('the report gate of the real lane passes complete proofs and refuses every 
   for (const [label, [report, expected]] of Object.entries(refusedReports)) {
     assert.throws(() => assertPublicationProofs(report), expected, label);
   }
-  // A blocking backend's loser is a contract conflict, which also counts as told; but its
-  // colliding pair never has both transactions run before a commit, which the gate refuses.
+  // A blocking backend's loser is a contract conflict, which also counts as told; but neither of
+  // its pairs has both transactions run before a commit, which the gate refuses for each.
   const blocking = await reportOn(() => blockingBackend());
-  assert.throws(() => assertPublicationProofs(blocking), /released before both/);
-  assertPublicationProofs({...blocking, publicationOverlap: good.publicationOverlap});
+  assert.match(blocking.publicationOverlapDisjoint.outcomes[blocking.publicationOverlapDisjoint.loser], /^refused: /);
+  assert.throws(() => assertPublicationProofs(blocking), /released before both.*colliding pair/);
+  assert.throws(
+    () => assertPublicationProofs({...blocking, publicationOverlap: good.publicationOverlap}),
+    /released before both.*disjoint pair/,
+  );
+  // With that one field as the only difference, the same blocking report passes: the contract
+  // conflict of its losers is accepted.
+  const run = (proof) => ({...proof, bodiesSettledBeforeRelease: true});
+  assertPublicationProofs({
+    ...blocking,
+    publicationOverlap: run(blocking.publicationOverlap),
+    publicationOverlapDisjoint: run(blocking.publicationOverlapDisjoint),
+  });
   // A backend that does not confirm leaves the loser unknown: refused.
   await assert.rejects(reportOn(() => optimisticBackend()).then(assertPublicationProofs), /was not told that nothing was committed/);
 });
