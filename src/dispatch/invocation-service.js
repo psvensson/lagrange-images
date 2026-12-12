@@ -13,6 +13,24 @@ function normalizeObjectRef(value, label) {
   return normalized;
 }
 
+// Provenance of prepared activations (ADR 0112 decision 7).
+//
+// This service is the only producer of an activation request. Every one it returns is recorded
+// here, by the identity of the exact object returned. That object is immutable data all the way
+// down, built here from canonical frozen parts: the Block ref, the Block record's code and
+// environment refs, the receiver, the arguments and the dispatch record.
+//
+// So another owner that must bind a decision to an activation does not inspect a host object's
+// properties. It asks `preparedActivationOf`, and uses what that answers: the service's own
+// request, or null. An object built elsewhere, a copy, an object with accessors and a Proxy over
+// a prepared activation are all different objects, and are not recorded.
+const PREPARED_ACTIVATIONS = new WeakSet();
+
+function preparedActivationOf(candidate) {
+  if (candidate === null || typeof candidate !== 'object') return null;
+  return PREPARED_ACTIVATIONS.has(candidate) ? candidate : null;
+}
+
 function normalizeArguments(values) {
   if (!Array.isArray(values)) throw new TypeError('arguments must be an array');
   return Object.freeze(values.map((value) => canonicalizeValue(value)));
@@ -301,15 +319,21 @@ class InvocationService {
       }
     }
 
-    return Object.freeze({
+    // Canonical frozen refs, like every other field: a prepared activation is immutable data all
+    // the way down, and it is recorded as this service's own (ADR 0112 decision 7).
+    const activation = Object.freeze({
       kind: 'activation-request',
       block: blockRef,
-      code: blockRecord.code,
-      environment: blockRecord.environment,
+      code: normalizeObjectRef(blockRecord.code, 'activation code'),
+      environment: blockRecord.environment
+        ? normalizeObjectRef(blockRecord.environment, 'activation lexical environment')
+        : blockRecord.environment,
       receiver: normalizedReceiver,
       arguments: normalizedArguments,
       dispatch: normalizedDispatch,
     });
+    PREPARED_ACTIVATIONS.add(activation);
+    return activation;
   }
 }
 
@@ -317,6 +341,7 @@ export {
   InvocationService,
   createMessageSendRequest,
   normalizeDispatchResolution,
+  preparedActivationOf,
 };
 export {
   DispatchNotFoundError,

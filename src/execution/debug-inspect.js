@@ -1,10 +1,30 @@
+import {AuthorityContext, AuthorityError} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
-import {canonicalizeValue, isObjectRef} from '../value/index.js';
-import {assertActivationRequest} from './activation-executor.js';
+import {preparedActivationOf} from '../dispatch/invocation-service.js';
+import {requireObjectsInCanonicalOrder} from '../project/object-demands.js';
+import {TupleMap, TupleSet} from '../support/tuple-map.js';
+import {canonicalizeValue, isObjectRef, isReference} from '../value/index.js';
 import {ActivationCancelledError, ConditionRuntime, UnhandledConditionError} from './conditions.js';
 
 const ACTIVATION_STACK_REPORT_V1 = 'lagrange-activation-stack-report/v1';
 const CONDITION_INSPECTION_REPORT_V1 = 'lagrange-condition-inspection-report/v1';
+// What `authorizedInspectExecutionCondition` returns (ADR 0112 decision 5). Not the trusted
+// reports above with fields removed: its own shapes, built field by field from an allowlist.
+const AUTHORIZED_ACTIVATION_STACK_REPORT_V1 = 'lagrange-authorized-activation-stack-report/v1';
+const AUTHORIZED_CONDITION_INSPECTION_REPORT_V1 = 'lagrange-authorized-condition-inspection-report/v1';
+
+// ADR 0112: the authority to START one Block through `authorizedInspectExecutionCondition`.
+//
+// It is not `object/read`: reading a Block is not running it. The resource is the entry Block's
+// `objectResource(imageId, objectId)`, so a grant names exactly one Block. It is not a general
+// "send" or "execute" capability and it is not in `src/authority/`: image-native code never checks
+// it. Once the Block runs, its sends, slot writes and allocations need no grant (ADR 0046 decision
+// 10, ADR 0048 decision 10), so this grant is the effect boundary, as `project-test/execute` is
+// for a Project test entry (ADR 0104).
+const BLOCK_EXECUTE_OPERATION = 'block/execute';
+
+// The trusted helpers below read with no demand. The authorized seam passes its own `demandRead`.
+const NO_DEMAND = () => {};
 
 function resolveConditionRuntime(source) {
   if (!source) return null;
@@ -91,7 +111,11 @@ async function resolveRestartNameFromValue(images, value) {
   return String(value.value ?? '');
 }
 
-async function extractRestartsFromImagePairChain(images, headValue) {
+// Walks a restart alist: cell.indexed = [pair, next cell], pair.indexed = [name, handler target].
+// Every record is read only after `demandRead` was called with it (ADR 0112). A round is the set of
+// records the walk reads next; the whole round is demanded before any record of it is read. A
+// cell and a pair are rounds of one. A pair's name object and handler target are one round.
+async function extractRestartsFromImagePairChain(images, headValue, demandRead = NO_DEMAND) {
   if (!images || typeof images.getObject !== 'function' || !isObjectRef(headValue)) {
     return [];
   }
@@ -104,6 +128,7 @@ async function extractRestartsFromImagePairChain(images, headValue) {
     if (visited.has(key)) break;
     visited.add(key);
 
+    demandRead([cursor]);
     const cell = await images.getObject(cursor.imageId, cursor.objectId);
     if (!cell || !Array.isArray(cell.indexed) || cell.indexed.length < 2) {
       break;
@@ -111,13 +136,19 @@ async function extractRestartsFromImagePairChain(images, headValue) {
     const pairRef = cell.indexed[0];
     const nextRef = cell.indexed[1];
     if (isObjectRef(pairRef)) {
+      demandRead([pairRef]);
       const pairObj = await images.getObject(pairRef.imageId, pairRef.objectId);
       if (pairObj && Array.isArray(pairObj.indexed) && pairObj.indexed.length >= 2) {
         const rawName = pairObj.indexed[0];
         const handlerTarget = pairObj.indexed[1];
+        const readsTarget = isObjectRef(handlerTarget) && typeof images.getBlock === 'function';
+        demandRead([
+          ...(isObjectRef(rawName) ? [rawName] : []),
+          ...(readsTarget ? [handlerTarget] : []),
+        ]);
         const name = await resolveRestartNameFromValue(images, rawName);
         let blockRef = isObjectRef(handlerTarget) ? handlerTarget : null;
-        if (blockRef && typeof images.getBlock === 'function') {
+        if (readsTarget) {
           const maybeBlock = await images.getBlock(blockRef.imageId, blockRef.objectId);
           if (!maybeBlock) {
             const wrapperObj = await images.getObject(blockRef.imageId, blockRef.objectId);
@@ -147,6 +178,7 @@ async function listAvailableRestarts({
   conditionRuntime = null,
   restartList = null,
   restartBindingRef = null,
+  demandRead = NO_DEMAND,
 } = {}) {
   const results = [];
   const runtime = resolveConditionRuntime(conditionRuntime);
@@ -183,18 +215,19 @@ async function listAvailableRestarts({
       }
     }
   } else if (isObjectRef(restartList)) {
-    const chainEntries = await extractRestartsFromImagePairChain(images, restartList);
+    const chainEntries = await extractRestartsFromImagePairChain(images, restartList, demandRead);
     results.push(...chainEntries);
   }
 
   if (isObjectRef(restartBindingRef) && images && typeof images.getObject === 'function') {
+    demandRead([restartBindingRef]);
     const bindingObj = await images.getObject(restartBindingRef.imageId, restartBindingRef.objectId);
     const bindingValue = bindingObj?.slots?.['global-binding-value']
       ?? bindingObj?.slots?.['slot-value']
       ?? bindingObj?.slots?.value
       ?? null;
     if (isObjectRef(bindingValue)) {
-      const chainEntries = await extractRestartsFromImagePairChain(images, bindingValue);
+      const chainEntries = await extractRestartsFromImagePairChain(images, bindingValue, demandRead);
       results.push(...chainEntries);
     }
   }
@@ -209,6 +242,7 @@ async function captureConditionAndStackReport({
   images = null,
   restartList = null,
   restartBindingRef = null,
+  demandRead = NO_DEMAND,
 } = {}) {
   const runtime = resolveConditionRuntime(conditionRuntime);
   const snapshot = error?.conditionSnapshot ?? runtime?.lastSignalSnapshot?.() ?? null;
@@ -235,6 +269,7 @@ async function captureConditionAndStackReport({
     conditionRuntime: runtime,
     restartList,
     restartBindingRef,
+    demandRead,
   });
 
   return Object.freeze({
@@ -300,17 +335,275 @@ async function invokeCapturedRestart({
   });
 }
 
-function compareCanonicalResources(left, right) {
-  if (left.imageId !== right.imageId) return left.imageId.localeCompare(right.imageId);
-  return left.objectId.localeCompare(right.objectId);
+// ADR 0112 decision 8: the three ways the seam can fail, and what each tells the caller.
+//
+//   1. before execution     Nothing ran. The error leaves as it is: a TypeError for malformed input,
+//                           a plain AuthorityError for a refused admission demand.
+//   2. execution entered    The executor was entered and ended with an error that is neither a
+//                           condition nor a cancellation. Whether the activation ran, how far, and
+//                           what it wrote are not known.
+//                             ExecutedInspectionFailedError, phase 'execution-entered',
+//                             reason 'run-failed'
+//   3. execution completed  The run returned: a value, a condition or a cancellation was captured,
+//                           and its effects stand. Then the report was refused or could not be built.
+//                             ExecutedInspectionRefusedError, phase 'execution-completed',
+//                             reason 'authority-refused': the caller's `require` refused an
+//                             `object/read` the report needs
+//                             ExecutedInspectionFailedError, phase 'execution-completed',
+//                             reason 'report-failed': a read, a name, a demand or the projection
+//                             of the report failed
+//
+// In 2 and 3 the error carries `executed: true`, which says only that the executor was entered,
+// the closed `phase` and `reason`, and fixed text. It never carries the underlying error, its
+// class, message, fields or cause, or anything else derived from the Image. In neither case is
+// calling again safe: it executes the activation again.
+const INSPECTION_PHASE_ENTERED = 'execution-entered';
+const INSPECTION_PHASE_COMPLETED = 'execution-completed';
+const EXECUTED_REASON_AUTHORITY_REFUSED = 'authority-refused';
+const EXECUTED_REASON_RUN_FAILED = 'run-failed';
+const EXECUTED_REASON_REPORT_FAILED = 'report-failed';
+const EXECUTED_FAILURES = Object.freeze({
+  [EXECUTED_REASON_RUN_FAILED]: Object.freeze({
+    phase: INSPECTION_PHASE_ENTERED,
+    text: 'the executor was entered and the activation ended with an error that is not reported. '
+      + 'Whether it ran, how far, and what it wrote are not known. Calling again executes the activation again',
+  }),
+  [EXECUTED_REASON_REPORT_FAILED]: Object.freeze({
+    phase: INSPECTION_PHASE_COMPLETED,
+    text: 'the activation was executed and its effects stand, but its inspection report could not be built. '
+      + 'Calling again executes the activation again',
+  }),
+});
+
+// Outcome 3, a refused demand of the seam's own. It is an AuthorityError, so a caller that treats
+// every AuthorityError as "denied" still does. `operation` and `resource` are those of the demand
+// the seam was making, never fields of the error the caller's `require` threw.
+class ExecutedInspectionRefusedError extends AuthorityError {
+  constructor(demand = null) {
+    super(
+      'the activation was executed and its effects stand, but its inspection report was refused: '
+        + 'a record the report reads is not authorized. Calling again executes the activation again',
+      {
+        operation: typeof demand?.operation === 'string' ? demand.operation : null,
+        resource: typeof demand?.resource === 'string' ? demand.resource : null,
+      },
+    );
+    this.name = 'ExecutedInspectionRefusedError';
+    this.executed = true;
+    this.phase = INSPECTION_PHASE_COMPLETED;
+    this.reason = EXECUTED_REASON_AUTHORITY_REFUSED;
+  }
 }
 
+// Outcome 2 ('run-failed') and the rest of outcome 3 ('report-failed'). Deliberately not an
+// AuthorityError: an AuthorityError raised inside the run names the run's demand, not the seam's,
+// and is not reported.
+class ExecutedInspectionFailedError extends Error {
+  constructor(reason) {
+    if (!Object.hasOwn(EXECUTED_FAILURES, reason)) throw new TypeError('unknown executed-inspection failure reason');
+    super(EXECUTED_FAILURES[reason].text);
+    this.name = 'ExecutedInspectionFailedError';
+    this.executed = true;
+    this.phase = EXECUTED_FAILURES[reason].phase;
+    this.reason = reason;
+  }
+}
+
+// ADR 0112 decision 7: admission is bound to the exact execution material consumed.
+//
+// The seam does not inspect the caller's object. It asks the invocation service, the only
+// producer of an activation request, whether it prepared this exact object, and from then on
+// uses what the service answers: its own immutable request. The demands are made from that
+// request and the executor is handed that request, so what was admitted is what runs. An object
+// the service did not prepare is malformed caller input, refused before any demand: a host-built
+// object, a copy, an object with accessors, a Proxy over a prepared activation.
+function admittedActivation(activation) {
+  const prepared = preparedActivationOf(activation);
+  if (prepared === null) {
+    throw new TypeError(
+      'authorizedInspectExecutionCondition requires an activation the invocation service prepared',
+    );
+  }
+  return prepared;
+}
+
+// --- ADR 0112 decision 5: what the authorized report returns -----------------------------------
+//
+// THE ALLOWLIST. The authorized report is built from the trusted report field by field. A field
+// that is not copied below is not returned. Three kinds of field are copied:
+//
+//   structure   positions, flags and counts the condition runtime produced for this one run:
+//               frameId, depth, ownsFrame, argumentCount, suspensionCount, resumedCount, scopeId,
+//               occurrenceId, restartId, handlerScopeId, active, handled, and the report totals.
+//               The ids are counters of the seam's own ConditionRuntime, so they start again in
+//               every call. They are not derived from any persistent id.
+//   vocabulary  a value from a closed list below, or null when the run produced anything else.
+//   identity    a ref the caller was asked `object/read` for in this call is returned as itself.
+//               Any other ref becomes an opaque token `{opaqueId: n}`: the same object gets the
+//               same token everywhere in one result, and n counts from 1 in order of first
+//               appearance. A pinned ref is a ref. In the report, a value that is not a ref (an
+//               immediate receiver, say) becomes null. The value the run answered follows
+//               decision 10: an immediate is returned, a ref goes through this same rule.
+//
+// Withheld, because each is content of a record, or text code chose, that no demand preceded:
+// selector, languageId, representation, frame metadata, lastSuspension and suspension detail, the
+// languages list, the condition's description and class, the error's own name and message, and
+// the name and description of a restart the condition runtime registered.
+const EXECUTION_LANES = Object.freeze(['neutral', 'wasm']);
+const WASM_STATES = Object.freeze(['running', 'suspended', 'completed', 'retired']);
+const WASM_EVENTS = Object.freeze(['suspend', 'resume', 'retire']);
+// A scope is a condition handler or an unwind protection. Which protection is language-owned text.
+const SCOPE_KIND_HANDLER = 'handler';
+const SCOPE_KIND_PROTECTION = 'protection';
+// The closed outcome vocabulary of the authorized result.
+const INSPECTION_OUTCOMES = Object.freeze({
+  completed: Object.freeze({status: 'completed', errorName: null, description: null}),
+  cancelled: Object.freeze({
+    status: 'cancelled',
+    errorName: 'ActivationCancelledError',
+    description: 'activation cancelled',
+  }),
+  unhandled: Object.freeze({
+    status: 'unhandled-condition',
+    errorName: 'UnhandledConditionError',
+    description: 'unhandled condition',
+  }),
+});
+
+const closedValue = (value, vocabulary) => (vocabulary.includes(value) ? value : null);
+const integerOrNull = (value) => (Number.isInteger(value) ? value : null);
+
+// One table per call, so a token means the same object in every report of one result.
+function createReportIdentities(demanded) {
+  const tokens = new TupleMap(2);
+  return (value) => {
+    // A pinned ref is a ref: it names the same object, and gets that object's token.
+    if (!isReference(value)) return null;
+    const identity = [value.imageId, value.objectId];
+    if (demanded.has(identity)) return canonicalizeValue(value);
+    if (!tokens.has(identity)) tokens.set(identity, Object.freeze({opaqueId: tokens.size + 1}));
+    return tokens.get(identity);
+  };
+}
+
+// ADR 0112 decision 10: what the run answered. One Value of the Value grammar, which has no
+// composite: an immediate is returned as it is, and a ref or pinned ref goes through the same
+// identity rule, and the same token table, as every ref in the report. Anything that is not a
+// Value is not returned: canonicalizing it throws, and the report fails.
+function authorizedValue(value, identify) {
+  const canonical = canonicalizeValue(value);
+  return isReference(canonical) ? identify(canonical) : canonical;
+}
+
+function authorizedFrame(frame, identify) {
+  return Object.freeze({
+    frameId: integerOrNull(frame.frameId),
+    depth: integerOrNull(frame.depth),
+    block: identify(frame.block),
+    code: identify(frame.code),
+    receiver: identify(frame.receiver),
+    definingBehavior: identify(frame.definingBehavior),
+    executionLane: closedValue(frame.executionLane, EXECUTION_LANES),
+    ownsFrame: frame.ownsFrame === true,
+    argumentCount: integerOrNull(frame.argumentCount),
+    wasmState: closedValue(frame.wasmState, WASM_STATES),
+    suspensionCount: integerOrNull(frame.suspensionCount),
+    resumedCount: integerOrNull(frame.resumedCount),
+  });
+}
+
+function authorizedStackReport(report, identify) {
+  return Object.freeze({
+    schema: AUTHORIZED_ACTIVATION_STACK_REPORT_V1,
+    depth: report.frames.length,
+    frames: Object.freeze(report.frames.map((frame) => authorizedFrame(frame, identify))),
+    suspendedFrameCount: integerOrNull(report.suspendedFrameCount),
+    totalSuspensions: integerOrNull(report.totalSuspensions),
+    wasmResumptions: Object.freeze(report.wasmResumptions.map((entry) => Object.freeze({
+      frameId: integerOrNull(entry.frameId),
+      depth: integerOrNull(entry.depth),
+      block: identify(entry.block),
+      code: identify(entry.code),
+      event: closedValue(entry.event, WASM_EVENTS),
+      wasmState: closedValue(entry.wasmState, WASM_STATES),
+      suspensionCount: integerOrNull(entry.suspensionCount),
+      resumedCount: integerOrNull(entry.resumedCount),
+    }))),
+  });
+}
+
+// A restart read from the Image comes from records the caller was asked `object/read` for: its
+// name and Block ref are content of those records and are returned. A restart the condition
+// runtime registered comes from the run: its name is text code chose, and is withheld.
+function authorizedRestart(entry, identify) {
+  const fromDemandedRecords = entry.source === 'image-alist';
+  return Object.freeze({
+    restartId: integerOrNull(entry.restartId),
+    name: fromDemandedRecords ? entry.name : null,
+    block: fromDemandedRecords ? entry.block : identify(entry.block),
+    source: fromDemandedRecords ? 'image-alist' : 'condition-runtime',
+    active: entry.active === true,
+  });
+}
+
+// For the condition: whether it was handled, the scope that handled it, and its identity under
+// the identity rule. Not its class, not its description, not any of its state.
+function authorizedConditionReport(report, identify) {
+  return Object.freeze({
+    schema: AUTHORIZED_CONDITION_INSPECTION_REPORT_V1,
+    handled: report.handled === true,
+    condition: identify(report.condition),
+    handlerScopeId: integerOrNull(report.handlerScopeId),
+    stackReport: authorizedStackReport(report.stackReport, identify),
+    scopes: Object.freeze(report.scopes.map((scope) => Object.freeze({
+      scopeId: integerOrNull(scope.scopeId),
+      kind: scope.kind === SCOPE_KIND_HANDLER ? SCOPE_KIND_HANDLER : SCOPE_KIND_PROTECTION,
+      conditionClass: identify(scope.conditionClass),
+      block: identify(scope.block),
+      active: scope.active === true,
+    }))),
+    occurrences: Object.freeze(report.occurrences.map((entry) => Object.freeze({
+      occurrenceId: integerOrNull(entry.occurrenceId),
+      condition: identify(entry.condition),
+      handlerScopeId: integerOrNull(entry.handlerScopeId),
+      active: entry.active === true,
+    }))),
+    restarts: Object.freeze(report.restarts.map((entry) => authorizedRestart(entry, identify))),
+  });
+}
+
+// Run one prepared activation and report on it (ADR 0112).
+//
+//   admit    Only an activation the invocation service itself prepared, taken from the service's
+//            own record. Then object/read on the entry Block and on `restartBindingRef`, in
+//            canonical order, then block/execute on the entry Block. All of it before the
+//            executor is entered: a caller without the execute grant runs nothing, and the
+//            refusal is a plain AuthorityError.
+//   run      once, under `authority`, the execution authority. It is REQUIRED: an
+//            AuthorityContext (it may hold no grants). Absent, null or not an AuthorityContext,
+//            the seam refuses with an AuthorityError before any demand, as ADR 0104 decision 4
+//            does. Whether the context was issued and is not revoked is checked by the authority
+//            owner at each use. The seam never substitutes the caller's authority, a read or
+//            write grant, or a trusted default.
+//   report   built from the allowlist above. Restarts are listed only after a condition. Every
+//            record read to list them is demanded with object/read before it is read. The chain
+//            is read after the run, because the run decides what the binding holds. A denial
+//            there is an ExecutedInspectionRefusedError for the whole call: no value and no
+//            report is returned, and the error says the run happened.
+//            The value the run answered goes through the same identity rule as the report.
+//   failure  once the executor has been entered, an error of the run that is neither a condition
+//            nor a cancellation, and any failure to build the report, leaves as an
+//            ExecutedInspectionFailedError: fixed text, `executed: true`, a closed `phase` and
+//            `reason`, and nothing of the underlying error (decision 8).
+//
+// This is execute-and-capture. It lists restarts and invokes none: nothing here resumes, restarts
+// or re-enters the run. Neither `object/read` nor a listed restart is authority to run anything.
 async function authorizedInspectExecutionCondition({
   images = null,
   executor,
   invocations = null,
   activation,
-  authority = null,
+  authority,
   restartBindingRef = null,
   signal = null,
   require,
@@ -321,89 +614,127 @@ async function authorizedInspectExecutionCondition({
   if (!executor || typeof executor.execute !== 'function') {
     throw new TypeError('authorizedInspectExecutionCondition requires an ActivationExecutor');
   }
-  assertActivationRequest(activation);
+  const prepared = admittedActivation(activation);
+  const entryBlock = prepared.block;
+  if (restartBindingRef !== null && !isObjectRef(restartBindingRef)) {
+    throw new TypeError('restartBindingRef must be an unpinned ObjectRef or null');
+  }
+  // Required, with no default (ADR 0104 decision 4). Refused as the authority owner refuses a
+  // missing context: an AuthorityError, before any demand, read or execution. Only the class is
+  // checked here; the authority owner checks issue and revocation at each use.
+  if (!(authority instanceof AuthorityContext)) {
+    throw new AuthorityError(
+      'authorizedInspectExecutionCondition requires an explicit execution authority: an AuthorityContext (it may hold no grants)',
+    );
+  }
 
-  const demandedTargets = [
-    {imageId: activation.block.imageId, objectId: activation.block.objectId},
-  ];
-  if (restartBindingRef !== null) {
-    if (!isObjectRef(restartBindingRef)) {
-      throw new TypeError('restartBindingRef must be an unpinned ObjectRef or null');
+  // Every identity the caller was asked `object/read` for, and allowed, in this call.
+  const demanded = new TupleSet(2);
+  let executed = false;
+  // The error this seam itself raised after the run, so the report phase can tell it from a
+  // failure of anything it called.
+  let raisedAfterRun = null;
+  const demandRead = (identities) => {
+    // The demand being made when `require` throws: the seam's own, not a field of what was thrown.
+    let current = null;
+    const requireOwn = (demand) => {
+      current = demand;
+      return require(demand);
+    };
+    try {
+      requireObjectsInCanonicalOrder(requireOwn, OBJECT_READ_OPERATION, identities);
+    } catch (failure) {
+      if (!executed) throw failure;
+      raisedAfterRun = failure instanceof AuthorityError && current !== null
+        ? new ExecutedInspectionRefusedError(current)
+        : new ExecutedInspectionFailedError(EXECUTED_REASON_REPORT_FAILED);
+      throw raisedAfterRun;
     }
-    demandedTargets.push({imageId: restartBindingRef.imageId, objectId: restartBindingRef.objectId});
-  }
-  demandedTargets.sort(compareCanonicalResources);
-  const seenResources = new Set();
-  for (const target of demandedTargets) {
-    const resource = objectResource(target.imageId, target.objectId);
-    if (seenResources.has(resource)) continue;
-    seenResources.add(resource);
-    require({
-      operation: OBJECT_READ_OPERATION,
-      resource,
-    });
-  }
+    for (const {imageId, objectId} of identities) demanded.add([imageId, objectId]);
+  };
+  demandRead([entryBlock, ...(restartBindingRef === null ? [] : [restartBindingRef])]);
+  require({
+    operation: BLOCK_EXECUTE_OPERATION,
+    resource: objectResource(entryBlock.imageId, entryBlock.objectId),
+  });
 
+  // Run: exactly one entry into the executor. From here on nothing leaves this function except
+  // the result or an executed-inspection error (decision 8), whatever throws and wherever.
   const conditionRuntime = new ConditionRuntime();
+  let phase = INSPECTION_PHASE_ENTERED;
+  executed = true;
   try {
-    const value = await executor.execute(activation, {
-      authority,
-      conditionRuntime,
-      signal,
-    });
-    const lastSnapshot = conditionRuntime.lastSignalSnapshot();
-    const conditionReport = lastSnapshot
-      ? await captureConditionAndStackReport({
+    let outcome = INSPECTION_OUTCOMES.completed;
+    let value = null;
+    let failure = null;
+    try {
+      value = await executor.execute(prepared, {
+        authority,
         conditionRuntime,
-        images: images ?? executor.images,
-        restartBindingRef,
-      })
-      : null;
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof ActivationCancelledError) {
+        outcome = INSPECTION_OUTCOMES.cancelled;
+      } else if (error instanceof UnhandledConditionError || error?.conditionSnapshot) {
+        outcome = INSPECTION_OUTCOMES.unhandled;
+      } else {
+        throw error;
+      }
+      failure = error;
+    }
+    // The run returned: a value, a condition or a cancellation was captured.
+    phase = INSPECTION_PHASE_COMPLETED;
+
+    // Report: the trusted report first, through the one shared implementation, then the allowlist.
+    const restartReads = {images: images ?? executor.images, restartBindingRef, demandRead};
+    let trustedStack;
+    let trustedCondition = null;
+    if (outcome === INSPECTION_OUTCOMES.cancelled) {
+      trustedStack = captureActivationStackReport(failure.frames?.length ? failure.frames : conditionRuntime);
+    } else if (outcome === INSPECTION_OUTCOMES.unhandled) {
+      trustedCondition = await captureConditionAndStackReport({conditionRuntime, error: failure, ...restartReads});
+      trustedStack = trustedCondition.stackReport;
+    } else {
+      if (conditionRuntime.lastSignalSnapshot()) {
+        trustedCondition = await captureConditionAndStackReport({conditionRuntime, ...restartReads});
+      }
+      trustedStack = captureActivationStackReport(conditionRuntime);
+    }
+
+    // One token table for the reports and the value, so an object has one token in the result.
+    const identify = createReportIdentities(demanded);
+    const stackReport = authorizedStackReport(trustedStack, identify);
+    const conditionReport = trustedCondition === null ? null : authorizedConditionReport(trustedCondition, identify);
     return Object.freeze({
-      status: 'completed',
-      value,
-      errorName: null,
-      description: null,
-      stackReport: captureActivationStackReport(conditionRuntime),
+      status: outcome.status,
+      value: outcome === INSPECTION_OUTCOMES.completed ? authorizedValue(value, identify) : null,
+      errorName: outcome.errorName,
+      description: outcome.description,
+      stackReport,
       conditionReport,
+      // The caller's own argument, the identical object. It is not produced by the run.
       invocations,
     });
   } catch (error) {
-    if (error instanceof ActivationCancelledError) {
-      return Object.freeze({
-        status: 'cancelled',
-        value: null,
-        errorName: 'ActivationCancelledError',
-        description: error.message,
-        stackReport: captureActivationStackReport(error.frames?.length ? error.frames : conditionRuntime),
-        conditionReport: null,
-        invocations,
-      });
-    }
-    if (error instanceof UnhandledConditionError || error?.conditionSnapshot) {
-      const conditionReport = await captureConditionAndStackReport({
-        conditionRuntime,
-        error,
-        images: images ?? executor.images,
-        restartBindingRef,
-      });
-      return Object.freeze({
-        status: 'unhandled-condition',
-        value: null,
-        errorName: error.name ?? 'UnhandledConditionError',
-        description: conditionReport.description,
-        stackReport: conditionReport.stackReport,
-        conditionReport,
-        invocations,
-      });
-    }
-    throw error;
+    // The seam's own refusal or failure, raised by `demandRead`, leaves as it is. Everything else
+    // is replaced: not attached as a cause, because its class, message and fields are the run's
+    // or a record's, and are not reported.
+    if (raisedAfterRun !== null && error === raisedAfterRun) throw error;
+    throw new ExecutedInspectionFailedError(
+      phase === INSPECTION_PHASE_ENTERED ? EXECUTED_REASON_RUN_FAILED : EXECUTED_REASON_REPORT_FAILED,
+    );
   }
 }
 
 export {
   ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_CONDITION_INSPECTION_REPORT_V1,
+  BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
+  ExecutedInspectionFailedError,
+  ExecutedInspectionRefusedError,
   authorizedInspectExecutionCondition,
   captureActivationStackReport,
   captureConditionAndStackReport,
