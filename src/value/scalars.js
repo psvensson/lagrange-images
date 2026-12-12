@@ -1,4 +1,4 @@
-import {base64Decode, base64Encode} from '../support/portable-bytes.js';
+import {base64Decode, base64Encode, isWellFormedText} from '../support/portable-bytes.js';
 import {VALUE_KIND} from './kinds.js';
 
 const freeze = (record) => Object.freeze(record);
@@ -65,8 +65,17 @@ function requiredText(value, label) {
   return value;
 }
 
+// A reference names an Image and an object, so both parts obey the identifier text rule
+// (ADR 0108): ill-formed Unicode is refused, never replaced. A ref that could be stored but not
+// named as an authority resource would make every later traversal of it fail.
+function identifierText(value, label) {
+  const text = requiredText(value, label);
+  if (!isWellFormedText(text)) throw invalid(`${label} must be well-formed Unicode text (it holds a lone surrogate)`);
+  return text;
+}
+
 function objectRef(imageId, objectId) {
-  return freeze({kind: VALUE_KIND.REF, imageId: requiredText(imageId, 'imageId'), objectId: requiredText(objectId, 'objectId')});
+  return freeze({kind: VALUE_KIND.REF, imageId: identifierText(imageId, 'imageId'), objectId: identifierText(objectId, 'objectId')});
 }
 
 function pinnedRef(imageId, objectId, revision) {
@@ -74,7 +83,7 @@ function pinnedRef(imageId, objectId, revision) {
   if (typeof revision === 'number' && !Number.isSafeInteger(revision)) throw invalid('numeric revision must be a safe integer');
   const text = String(revision);
   if (text.length === 0) throw invalid('revision must not be empty');
-  return freeze({kind: VALUE_KIND.PINNED_REF, imageId: requiredText(imageId, 'imageId'), objectId: requiredText(objectId, 'objectId'), revision: text});
+  return freeze({kind: VALUE_KIND.PINNED_REF, imageId: identifierText(imageId, 'imageId'), objectId: identifierText(objectId, 'objectId'), revision: text});
 }
 
 function sameKeys(value, names) {
@@ -116,6 +125,23 @@ function isValue(value) { try { canonicalizeValue(value); return true; } catch {
 function isObjectRef(value) { return isValue(value) && value.kind === VALUE_KIND.REF; }
 function isPinnedRef(value) { return isValue(value) && value.kind === VALUE_KIND.PINNED_REF; }
 const isReference = (value) => isObjectRef(value) || isPinnedRef(value);
+// For guards that keep graph edges OUT of a place (record metadata, a send-site message): true
+// for a reference, and also for what would be one if its ids were well-formed text. An ill-formed
+// id makes the object not a Value at all (ADR 0108), and such a guard must not start admitting
+// it for that reason.
+function isReferenceLike(value) {
+  if (isReference(value)) return true;
+  if (!value || typeof value !== 'object') return false;
+  if (value.kind !== VALUE_KIND.REF && value.kind !== VALUE_KIND.PINNED_REF) return false;
+  const {imageId, objectId} = value;
+  if (typeof imageId !== 'string' || typeof objectId !== 'string') return false;
+  if (isWellFormedText(imageId) && isWellFormedText(objectId)) return false;
+  return isReference({
+    ...value,
+    imageId: isWellFormedText(imageId) ? imageId : 'ill-formed',
+    objectId: isWellFormedText(objectId) ? objectId : 'ill-formed',
+  });
+}
 function referencesOfValue(value) {
   const normalized = canonicalizeValue(value);
   return isReference(normalized) ? [normalized] : [];
@@ -133,6 +159,7 @@ export {
   isObjectRef,
   isPinnedRef,
   isReference,
+  isReferenceLike,
   isValue,
   objectRef,
   pinnedRef,
