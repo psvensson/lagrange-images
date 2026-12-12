@@ -7,6 +7,7 @@ import {VALUE_KIND, isObjectRef, objectRef} from '../value/index.js';
 import {
   COMMON_LISP_NAMESPACE_ID,
   COMMON_LISP_SYSTEM_V0,
+  commonLispEvaluationGate,
   installCommonLispProgram,
   installCommonLispSystem,
   installCommonLispSystemFromArtifact,
@@ -25,8 +26,10 @@ import {
   COMMON_LISP_DEFINITION_KIND,
   COMMON_LISP_DEFINITION_READ_OPERATION,
   COMMON_LISP_DEFINITION_WRITE_OPERATION,
+  COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
   assertCommonLispDefinitionKind,
   commonLispDefinitionResource,
+  commonLispProgramResource,
 } from './common-lisp-definition-resource.js';
 
 // The AUTHORIZED in-image Common Lisp browsing seam (ADR 0087, ADR 0099, bead lagrange-images-gn41).
@@ -104,10 +107,25 @@ function compareText(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// The demands an install plan needs beyond the namespace write. The owner calls this with its plan
-// after it has expanded the whole program and before it writes anything, so a refusal here leaves
-// the image as it was. Every definition the install would overwrite needs the same
-// `common-lisp-definition/write` the replace seam demands, in canonical (kind, name) order.
+// The execute demand of one seam call. The owner asks it, synchronously, before the first evaluation
+// of a program's code: while the source is read, while it is expanded, or before an init form or a
+// top-level expression runs. What is demanded is `common-lisp-program/execute` on the exact text
+// about to be evaluated, so a grant for one program admits no other. Nothing else supplies this
+// authority: not the namespace write, not a definition write, not a read. Forms that reached the
+// seam already read have no text to name: `commonLispProgramResource` refuses them, so they cannot
+// be admitted for evaluation.
+function programExecution(require, imageId, namespaceId) {
+  return (source) => require({
+    operation: COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
+    resource: commonLispProgramResource(imageId, source, {namespaceId}),
+  });
+}
+
+// The write demands an install plan needs beyond the namespace write. The owner calls this with
+// its plan after it has expanded the whole program and before it writes anything, so a refusal here
+// leaves the image as it was. Every definition the install would overwrite needs the same
+// `common-lisp-definition/write` the replace seam demands, in canonical (kind, name) order. The
+// execute grant is no part of this: holding it admits no write.
 function requireInstallPlan(require, imageId, namespaceId, plan) {
   const redefined = [...plan.redefines].sort(
     (a, b) => compareText(String(a.kind), String(b.kind)) || compareText(a.name, b.name),
@@ -415,8 +433,13 @@ async function authorizedInstallCommonLispProgram({
   requiredText(namespaceId, 'namespaceId');
   assertInstallNamespace(namespaceId, 'authorizedInstallCommonLispProgram');
   assertRequire(require, 'authorizedInstallCommonLispProgram');
+  const execution = programExecution(require, imageId, namespaceId);
+  const admitExecution = () => execution(source);
   const parsedForms = typeof source === 'string'
-    ? readCommonLispSource(requiredText(source, 'authorizedInstallCommonLispProgram source'))
+    ? readCommonLispSource(
+      requiredText(source, 'authorizedInstallCommonLispProgram source'),
+      {evaluation: commonLispEvaluationGate(admitExecution)},
+    )
     : Array.isArray(source) && source.length > 0
       ? source
       : null;
@@ -433,7 +456,10 @@ async function authorizedInstallCommonLispProgram({
     imageId,
     source: parsedForms,
     lane,
-    admit: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+    admit: {
+      execution: admitExecution,
+      plan: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+    },
   });
 
   return Object.freeze({
@@ -486,7 +512,11 @@ async function authorizedInstallCommonLispSystem({
     systems,
     systemName: sysDef.name,
     lane,
-    admit: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+    // Each component is one program: its own text is what is admitted for evaluation.
+    admit: {
+      execution: programExecution(require, imageId, namespaceId),
+      plan: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+    },
   });
 
   return Object.freeze({
@@ -623,6 +653,9 @@ async function authorizedReplaceCommonLispDefinition({
   const sourceText = requiredText(source, 'authorizedReplaceCommonLispDefinition source');
   assertRequire(require, 'authorizedReplaceCommonLispDefinition');
 
+  const execution = programExecution(require, imageId, namespaceId);
+  const admitExecution = () => execution(sourceText);
+  // One form read with the standard readtable: reading it evaluates nothing.
   const forms = readCommonLispSource(sourceText);
   validateReplacementForm(forms, validKind, canonicalName);
 
@@ -653,7 +686,7 @@ async function authorizedReplaceCommonLispDefinition({
     imageId,
     source: forms,
     lane,
-    admit: (plan) => {
+    admit: {execution: admitExecution, plan: (plan) => {
       // The form must define the demanded definition and nothing else. The owner names what the
       // source defines after package resolution, so `(defun vault::fee ...)` is VAULT::FEE, not FEE.
       const [defined, ...others] = plan.definitions;
@@ -670,7 +703,7 @@ async function authorizedReplaceCommonLispDefinition({
         ...plan,
         redefines: plan.redefines.filter((d) => d.kind !== validKind || d.name !== canonicalName),
       });
-    },
+    }},
   });
 
   return Object.freeze({

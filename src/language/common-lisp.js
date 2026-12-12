@@ -1425,6 +1425,48 @@ function parseTopLevelReaderMacroForm(form, macroContext = null) {
   return null;
 }
 
+// Program code evaluated on the host while a program is read and expanded (ADR 0111): a reader-macro
+// handler, a DEFMACRO body, a long-form DEFSETF body, and whatever those call. A macro context
+// built for an admitted install carries a gate. The first evaluation asks it, synchronously, and it
+// throws to refuse; nothing of the program has been evaluated at that point. A context without a
+// gate asks nothing: its caller is trusted.
+function commonLispEvaluationGate(admit) {
+  if (typeof admit !== 'function') {
+    throw new TypeError('Common Lisp evaluation gate requires an admit function');
+  }
+  return {admitted: false, admit};
+}
+
+function requireEvaluationAdmitted(gate) {
+  if (!gate || gate.admitted === true) return;
+  gate.admit();
+  gate.admitted = true;
+}
+
+// Whether expanding these forms can evaluate program code: some list in them is headed by the name
+// of a DEFMACRO macro or of a long-form DEFSETF place. The installer expands function and method
+// bodies while it writes, so it asks this first and has the evaluation admitted before the first
+// write. Deliberately syntactic and conservative: a quoted or locally shadowed occurrence counts.
+// The gate, not this check, is what keeps unadmitted code from being evaluated.
+function expansionEvaluatesProgramCode(forms, compileContext) {
+  const macroContext = createMacroContext(compileContext);
+  const evaluates = (form) => {
+    if (form?.kind !== 'list' || form.elements.length === 0) return false;
+    const [head] = form.elements;
+    if (
+      head?.kind === 'symbol'
+      && (
+        macroContext.userMacros.get(head.name)?.kind === 'defmacro'
+        || macroContext.setfExpanders.get(head.name)?.kind === 'defsetf-long'
+      )
+    ) {
+      return true;
+    }
+    return form.elements.some(evaluates);
+  };
+  return forms.some(evaluates);
+}
+
 function invokeReaderMacroHandler(descriptor, argNodes, macroContext) {
   if (descriptor.kind === 'closing-delimiter') {
     throw new SyntaxError(`unexpected ${descriptor.char} in Common Lisp source`);
@@ -1432,6 +1474,7 @@ function invokeReaderMacroHandler(descriptor, argNodes, macroContext) {
   if (typeof descriptor.handler === 'function') {
     return descriptor.handler(...argNodes);
   }
+  requireEvaluationAdmitted(macroContext?.evaluation);
   if (descriptor.helperFunctions && macroContext?.userFunctions instanceof Map) {
     for (const [fnName, fnDef] of Object.entries(descriptor.helperFunctions)) {
       if (!macroContext.userFunctions.has(fnName)) {
@@ -2165,6 +2208,7 @@ function createMacroContext({
   localSetfFunctions = new Set(),
   readtable = null,
   activeReaderStream = null,
+  evaluation = null,
 } = {}) {
   const userMacros = new Map();
   for (const [k, v] of Object.entries(macros)) {
@@ -2208,6 +2252,7 @@ function createMacroContext({
     localSetfFunctions: localSetfFunctions instanceof Set ? new Set(localSetfFunctions) : new Set(),
     readtable: effectiveReadtable,
     activeReaderStream,
+    evaluation,
     freshGensym(prefix = 'G') {
       gensymCounter += 1;
       const clean = String(prefix).toUpperCase().replace(/[^A-Z0-9_]/g, '_');
@@ -3297,6 +3342,7 @@ function expandSetfSingle(placeForm, valueForm, ctx) {
           });
           const storeTemp = ctx.freshGensym('SETF_STORE');
           bindings.push(makeListNode([storeTemp, valueForm]));
+          requireEvaluationAdmitted(ctx.evaluation);
           const env = new Map();
           bindMacroLambdaList(setfExp.lambdaList, canonArgs, env, ctx);
           for (let sIdx = 0; sIdx < setfExp.storeVars.length; sIdx += 1) {
@@ -4752,6 +4798,7 @@ function macroexpand1CommonLispForm(inputForm, optionsOrCtx = {}, shadowedFuncti
       return {form: entry(args, ctx), expanded: true};
     }
     if (entry?.kind === 'defmacro') {
+      requireEvaluationAdmitted(ctx.evaluation);
       const env = new Map();
       bindMacroLambdaList(entry.lambdaList, args, env, ctx);
       return {form: evalMacroSequence(entry.bodyForms, env, ctx), expanded: true};
@@ -9662,6 +9709,25 @@ function parseTopLevelDefvar(form) {
   };
 }
 
+// Whether an init form runs code when it is installed. A literal is bound as the Value it denotes
+// and runs nothing; every other form is compiled to a Block and executed at install time. This is
+// the one decision the install plan and the installer share: an install executes exactly the forms
+// this answers true for (ADR 0111). Keyword and quoted-symbol literals are recognized only for
+// DEFSTRUCT and DEFCLASS slot defaults, which have always bound them directly.
+function commonLispInitFormExecutes(form, {symbolLiterals = false} = {}) {
+  if (isNilSymbol(form) || isTSymbol(form)) return false;
+  if (form.kind === 'integer' || form.kind === 'string') return false;
+  if (!symbolLiterals) return true;
+  if (form.kind === 'symbol' && form.keyword) return false;
+  return !(
+    form.kind === 'list'
+    && form.elements.length === 2
+    && form.elements[0]?.kind === 'symbol'
+    && form.elements[0].name === 'QUOTE'
+    && form.elements[1]?.kind === 'symbol'
+  );
+}
+
 // The function position a top-level DEFUN form writes: its namespace name, and the reader when the
 // name is (SETF reader). One decision, shared by the install plan and the binding pre-seed.
 function topLevelDefunName(form) {
@@ -9729,6 +9795,11 @@ const GENERATED_BY_THE_INSTALLER = Object.freeze({kind: null, name: null});
 //   redefines    the definitions already in the namespace that the install would overwrite:
 //                {kind, name}, each once, named by what the namespace entry holds today. `kind` is
 //                null when the entry holds a binding the definition vocabulary cannot name.
+//   executes     whether the install would run program code: a DEFPARAMETER, DEFVAR, DEFSTRUCT or
+//                DEFCLASS init form that is not a literal, or, for a system component, a top-level
+//                expression. Nothing executes without a runtime that can execute, and then this is
+//                false. A DEFVAR init form counts even when the variable is already bound and the
+//                form would be skipped.
 //
 // A generated function is not a redefinition when the same definition, as installed today, already
 // generates it. A generated function that collides with any other existing definition is.
@@ -9738,7 +9809,11 @@ function describeCommonLispProgramInstall({
   generatedFormOwner,
   definedBefore,
   namespaceEntries,
+  canExecute,
+  slotInitFormsExecute,
+  executesExpressions,
 }) {
+  let executes = canExecute && slotInitFormsExecute;
   const definitions = [];
   const defined = new TupleSet(2);
   const define = (kind, name) => {
@@ -9783,7 +9858,11 @@ function describeCommonLispProgramInstall({
       continue;
     }
     const defvar = parseTopLevelDefvar(form);
-    if (!defvar) continue;
+    if (!defvar) {
+      if (canExecute && executesExpressions) executes = true;
+      continue;
+    }
+    if (canExecute && commonLispInitFormExecutes(defvar.valueForm)) executes = true;
     define(COMMON_LISP_DEFINITION_KIND.VARIABLE, defvar.name);
     // DEFVAR keeps the value of a bound variable. Under a package-qualified name it still
     // republishes that value through the package entry, which rebinds whatever else holds it.
@@ -9797,6 +9876,7 @@ function describeCommonLispProgramInstall({
   return Object.freeze({
     definitions: Object.freeze(definitions),
     redefines: Object.freeze(redefines),
+    executes,
   });
 }
 
@@ -9808,15 +9888,19 @@ async function installCommonLispProgram({
   source,
   lane = 'neutral',
   skipRuntimeEnsure = false,
+  executesExpressions = false,
   admit = null,
 } = {}) {
   const effectiveImages = images ?? runtime?.images;
   const effectiveCompilation = resolveCompilation(effectiveImages, compilation ?? runtime?.compilation ?? null);
   requiredText(imageId, 'image id');
   assertMethodLane(lane);
-  if (admit !== null && typeof admit !== 'function') {
-    throw new TypeError('installCommonLispProgram admit must be a function of the install plan');
+  if (admit !== null && (typeof admit?.execution !== 'function' || typeof admit?.plan !== 'function')) {
+    throw new TypeError('installCommonLispProgram admit must supply execution(source) and plan(plan)');
   }
+  // An admitted install asks `admit.execution` before the first evaluation of this program's code,
+  // wherever that is: reading, expansion, an init form or a top-level expression (ADR 0111).
+  const evaluation = admit ? commonLispEvaluationGate(() => admit.execution(source)) : null;
 
   if (!skipRuntimeEnsure) {
     await installCommonLispRuntime({
@@ -9829,6 +9913,7 @@ async function installCommonLispProgram({
 
   const kernel = await findSmalltalkKernel({images: effectiveImages, imageId});
   const compileContext = await collectCommonLispCompileContext({images: effectiveImages, imageId});
+  compileContext.evaluation = evaluation;
   const rawForms = typeof source === 'string' ? readCommonLispSource(source, compileContext) : source;
 
   // Expand any top-level DEFPACKAGE, IN-PACKAGE, DEFMACRO, DEFSETF, DEFSTRUCT, DEFCLASS, DEFGENERIC, and DEFMETHOD
@@ -9841,6 +9926,24 @@ async function installCommonLispProgram({
   const effects = [];
   const written = [];
   const generatedFormOwner = new Map();
+  // The one place an install runs program code: a non-literal init form, compiled and executed.
+  const canExecute = Boolean(runtime?.invocations && runtime?.executor);
+  let slotInitFormsExecute = false;
+  const executeInitForm = async (form) => {
+    const initBlock = await installCommonLispBlock({
+      images: effectiveImages,
+      compilation: effectiveCompilation,
+      imageId,
+      source: [form],
+      lane,
+      compileContext,
+    });
+    const activation = await runtime.invocations.invokeBlock(
+      objectRef(imageId, initBlock.block.id),
+      [],
+    );
+    return await runtime.executor.execute(activation);
+  };
   const definedBefore = Object.freeze({
     [COMMON_LISP_DEFINITION_KIND.STRUCT]: {...compileContext.structs},
     [COMMON_LISP_DEFINITION_KIND.CLASS]: {...compileContext.classes},
@@ -10053,6 +10156,11 @@ async function installCommonLispProgram({
           struct: defstruct,
         };
       }
+      if (defstruct.localSlots.some(
+        (s) => commonLispInitFormExecutes(s.defaultForm ?? NIL_NODE, {symbolLiterals: true}),
+      )) {
+        slotInitFormsExecute = true;
+      }
       const structOwner = Object.freeze({kind: COMMON_LISP_DEFINITION_KIND.STRUCT, name: defstruct.name});
       written.push({...structOwner, entry: `%STRUCT:${defstruct.name}`});
       const structForms = buildDefstructProgramForms(defstruct);
@@ -10065,7 +10173,9 @@ async function installCommonLispProgram({
         const structSlotDefaults = {};
         for (const s of defstruct.localSlots) {
           const df = s.defaultForm ?? NIL_NODE;
-          if (isNilSymbol(df)) {
+          if (commonLispInitFormExecutes(df, {symbolLiterals: true})) {
+            structSlotDefaults[s.varName] = canExecute ? await executeInitForm(df) : kernel.nil;
+          } else if (isNilSymbol(df)) {
             structSlotDefaults[s.varName] = kernel.nil;
           } else if (isTSymbol(df)) {
             structSlotDefaults[s.varName] = await ensureInternedSymbol(effectiveImages, imageId, 'T');
@@ -10091,20 +10201,6 @@ async function installCommonLispProgram({
               imageId,
               df.elements[1].spelling || df.elements[1].name,
             );
-          } else if (runtime?.invocations && runtime?.executor) {
-            const initBlock = await installCommonLispBlock({
-              images: effectiveImages,
-              compilation: effectiveCompilation,
-              imageId,
-              source: [df],
-              lane,
-              compileContext,
-            });
-            const activation = await runtime.invocations.invokeBlock(
-              objectRef(imageId, initBlock.block.id),
-              [],
-            );
-            structSlotDefaults[s.varName] = await runtime.executor.execute(activation);
           } else {
             structSlotDefaults[s.varName] = kernel.nil;
           }
@@ -10206,6 +10302,11 @@ async function installCommonLispProgram({
       compileContext.classes[defclass.name] = defclass;
       compileContext.globals[defclass.className] = `smalltalk/global-binding/${defclass.className}`;
       classesModified = true;
+      if (defclass.backingLocalSlots.some(
+        (s) => commonLispInitFormExecutes(s.initform ?? NIL_NODE, {symbolLiterals: true}),
+      )) {
+        slotInitFormsExecute = true;
+      }
       const classOwner = Object.freeze({kind: COMMON_LISP_DEFINITION_KIND.CLASS, name: defclass.name});
       written.push({...classOwner, entry: `%CLASS:${defclass.name}`});
       const classForms = buildDefclassProgramForms(defclass);
@@ -10218,7 +10319,9 @@ async function installCommonLispProgram({
         const classSlotDefaults = {};
         for (const s of defclass.backingLocalSlots) {
           const df = s.initform ?? NIL_NODE;
-          if (isNilSymbol(df)) {
+          if (commonLispInitFormExecutes(df, {symbolLiterals: true})) {
+            classSlotDefaults[s.varName] = canExecute ? await executeInitForm(df) : kernel.nil;
+          } else if (isNilSymbol(df)) {
             classSlotDefaults[s.varName] = kernel.nil;
           } else if (isTSymbol(df)) {
             classSlotDefaults[s.varName] = await ensureInternedSymbol(effectiveImages, imageId, 'T');
@@ -10244,20 +10347,6 @@ async function installCommonLispProgram({
               imageId,
               df.elements[1].spelling || df.elements[1].name,
             );
-          } else if (runtime?.invocations && runtime?.executor) {
-            const initBlock = await installCommonLispBlock({
-              images: effectiveImages,
-              compilation: effectiveCompilation,
-              imageId,
-              source: [df],
-              lane,
-              compileContext,
-            });
-            const activation = await runtime.invocations.invokeBlock(
-              objectRef(imageId, initBlock.block.id),
-              [],
-            );
-            classSlotDefaults[s.varName] = await runtime.executor.execute(activation);
           } else {
             classSlotDefaults[s.varName] = kernel.nil;
           }
@@ -10439,21 +10528,30 @@ async function installCommonLispProgram({
     });
   }
 
-  // The program is fully expanded and nothing has been written. An authorized caller admits the
-  // plan here; a refusal leaves the image as it was.
+  // Every top-level form is expanded and nothing has been written. An authorized caller admits the
+  // plan here; a refusal leaves the image as it was. Evaluation is admitted first, when the install
+  // will run an init form or a top-level expression or will expand a body with program code, then
+  // every write.
   if (admit) {
     const namespace = await findNamespace({
       images: effectiveImages,
       imageId,
       namespaceId: COMMON_LISP_NAMESPACE_ID,
     });
-    await admit(describeCommonLispProgramInstall({
+    const plan = describeCommonLispProgramInstall({
       forms: expandedTopForms,
       written,
       generatedFormOwner,
       definedBefore,
       namespaceEntries: namespace?.entries ?? new Map(),
-    }));
+      canExecute,
+      slotInitFormsExecute,
+      executesExpressions,
+    });
+    if (plan.executes || expansionEvaluatesProgramCode(expandedTopForms, compileContext)) {
+      requireEvaluationAdmitted(evaluation);
+    }
+    await admit.plan(plan);
   }
   for (const effect of effects) {
     await effect();
@@ -10685,24 +10783,14 @@ async function installCommonLispProgram({
       }
 
       let initValue = kernel.nil;
-      if (runtime?.invocations && runtime?.executor) {
-        const initBlock = await installCommonLispBlock({
-          images: effectiveImages,
-          compilation: effectiveCompilation,
-          imageId,
-          source: [defvar.valueForm],
-          lane,
-          compileContext,
-        });
-        const activation = await runtime.invocations.invokeBlock(
-          objectRef(imageId, initBlock.block.id),
-          [],
-        );
-        initValue = await runtime.executor.execute(activation);
+      if (commonLispInitFormExecutes(defvar.valueForm)) {
+        if (canExecute) initValue = await executeInitForm(defvar.valueForm);
       } else if (defvar.valueForm.kind === 'integer') {
         initValue = integerValue(BigInt(defvar.valueForm.value));
       } else if (defvar.valueForm.kind === 'string') {
         initValue = textValue(defvar.valueForm.value);
+      } else if (isTSymbol(defvar.valueForm)) {
+        initValue = await ensureInternedSymbol(effectiveImages, imageId, 'T');
       }
       const bindingRef = await ensureGlobalBindingInNamespace({
         images: effectiveImages,
@@ -11646,6 +11734,8 @@ async function installCommonLispSystem({
       source: fileSource,
       lane,
       skipRuntimeEnsure: true,
+      // This installer runs the component's top-level expressions below.
+      executesExpressions: true,
       admit,
     });
     if (progResult.expressions.length > 0 && runtime?.invocations && runtime?.executor) {
@@ -11892,6 +11982,7 @@ export {
   attachCommonLispMethod,
   commonLispClassArtifactId,
   commonLispClassBindingId,
+  commonLispEvaluationGate,
   commonLispFunctionBindingId,
   commonLispFunctionBlockId,
   commonLispGenericArtifactId,

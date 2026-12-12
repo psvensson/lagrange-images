@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {
   COMMON_LISP_DEFINITION_KIND,
   COMMON_LISP_DEFINITION_WRITE_OPERATION,
   COMMON_LISP_NAMESPACE_ID,
+  COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
   authorizedDescribeCommonLispDefinition,
@@ -12,10 +14,12 @@ import {
   authorizedInstallCommonLispSystem,
   authorizedReplaceCommonLispDefinition,
   commonLispDefinitionResource,
+  commonLispProgramResource,
   createRuntime,
   evaluateCommonLispSource,
   installCommonLispProgram,
   objectResource,
+  readCommonLispSource,
 } from '../src/runtime.js';
 
 // Red witnesses for bead lagrange-images-s0jj: the authorized Common Lisp install/replace seams.
@@ -43,6 +47,11 @@ const definitionWrite = (kind, name) => ({
   resource: commonLispDefinitionResource(IMAGE, kind, name),
 });
 const functionWrite = (name) => definitionWrite(COMMON_LISP_DEFINITION_KIND.FUNCTION, name);
+// The execute grant names the exact program text, in the Common Lisp namespace of this Image.
+const programExecute = (source) => ({
+  operation: COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
+  resource: commonLispProgramResource(IMAGE, source),
+});
 
 async function withImage(body) {
   const runtime = await createRuntime({backend: {mode: 'mock'}});
@@ -665,6 +674,618 @@ test('(d) holding both grants does not let a replace of one definition redefine 
         vaultNamed: {outcome: 'SyntaxError', demands: [namespaceWrite(), functionWrite('vault::fee')], writes: 0},
         rootFee: 2,
         vaultFee: 8,
+      },
+    );
+  });
+});
+
+test('(c) the execute grant admits the init form, which then runs once; it is demanded before anything is written', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const source = '(defparameter *probe* (progn (setf *ledger* (fee 665)) 42))';
+    const install = (require) => authorizedInstallCommonLispProgram({runtime: spy.runtime, imageId: IMAGE, source, require});
+
+    const refused = await attempt(runtime, [namespaceWrite()], install);
+    const afterRefusal = {executions: spy.executions, ledger: await integerOf(runtime, '*ledger*')};
+    const granted = await attempt(runtime, [namespaceWrite(), programExecute(source)], install);
+    assert.deepEqual(
+      {
+        refused,
+        afterRefusal,
+        granted: {outcome: granted.outcome, demands: granted.demands},
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+        probe: await integerOf(runtime, '*probe*'),
+      },
+      {
+        refused: {outcome: 'AuthorityError', demands: [namespaceWrite(), programExecute(source)], writes: 0},
+        afterRefusal: {executions: 0, ledger: 10},
+        granted: {outcome: 'completed', demands: [namespaceWrite(), programExecute(source)]},
+        executions: 1,
+        ledger: 666,
+        probe: 42,
+      },
+    );
+  });
+});
+
+test('(c) literal init forms run nothing and need no execute grant', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const result = await attempt(runtime, [namespaceWrite()], (require) => authorizedInstallCommonLispProgram({
+      runtime: spy.runtime,
+      imageId: IMAGE,
+      source: `
+        (defparameter *count* 42)
+        (defparameter *label* "label")
+        (defparameter *flag* t)
+        (defvar *empty* nil)
+        (defstruct literal-struct (a 0) (b "b") (c :kw) (d 'sym) (e nil) (f t))
+        (defclass literal-class () ((a :initform 0) (b :initform :kw)))
+      `,
+      require,
+    }));
+    assert.deepEqual(
+      {
+        outcome: result.outcome,
+        demands: result.demands,
+        executions: spy.executions,
+        count: await integerOf(runtime, '*count*'),
+        structDefault: await integerOf(runtime, '(literal-struct-a (make-literal-struct))'),
+      },
+      {outcome: 'completed', demands: [namespaceWrite()], executions: 0, count: 42, structDefault: 0},
+    );
+  });
+});
+
+test('(c) a struct slot default or class initform that runs code needs the execute grant', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const cases = [
+      ['defstruct slot default', '(defstruct probe-struct (slot (setf *ledger* 666)))'],
+      ['defclass initform', '(defclass probe-class () ((slot :initform (setf *ledger* 666))))'],
+    ];
+    const observed = [];
+    for (const [label, source] of cases) {
+      observed.push([label, await attempt(runtime, [namespaceWrite()], (require) => authorizedInstallCommonLispProgram({
+        runtime: spy.runtime,
+        imageId: IMAGE,
+        source,
+        require,
+      }))]);
+    }
+    assert.deepEqual(
+      {
+        observed,
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+        structs: (await rootNamespace(runtime)).structs,
+      },
+      {
+        observed: cases.map(([label, source]) => [
+          label,
+          {outcome: 'AuthorityError', demands: [namespaceWrite(), programExecute(source)], writes: 0},
+        ]),
+        executions: 0,
+        ledger: 10,
+        structs: [],
+      },
+    );
+  });
+});
+
+test('(c) a system component\'s top-level expression needs the execute grant, demanded before the component is installed', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const systemWrite = definitionWrite(COMMON_LISP_DEFINITION_KIND.SYSTEM, 'probe-system');
+    // The program admitted is the component: its own text, not the system definition.
+    const component = '(defun planted (x) x) (setf *ledger* (fee 665))';
+    const install = (require) => authorizedInstallCommonLispSystem({
+      runtime: spy.runtime,
+      imageId: IMAGE,
+      asdSource: '(defsystem :probe-system :components ((:file "a")))',
+      files: {'a.lisp': component},
+      require,
+    });
+
+    const refused = await attempt(runtime, [namespaceWrite(), systemWrite], install);
+    const afterRefusal = {
+      executions: spy.executions,
+      ledger: await integerOf(runtime, '*ledger*'),
+      plantedDefined: (await rootNamespace(runtime)).functions.includes('PLANTED'),
+      systemDefined: await systemDefined(runtime, 'probe-system'),
+    };
+    const granted = await attempt(runtime, [namespaceWrite(), systemWrite, programExecute(component)], install);
+    assert.deepEqual(
+      {
+        refused,
+        afterRefusal,
+        granted: {outcome: granted.outcome, demands: granted.demands},
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+        systemDefined: await systemDefined(runtime, 'probe-system'),
+      },
+      {
+        refused: {
+          outcome: 'AuthorityError',
+          demands: [namespaceWrite(), systemWrite, programExecute(component)],
+          writes: 0,
+        },
+        afterRefusal: {executions: 0, ledger: 10, plantedDefined: false, systemDefined: false},
+        granted: {outcome: 'completed', demands: [namespaceWrite(), systemWrite, programExecute(component)]},
+        executions: 1,
+        ledger: 666,
+        systemDefined: true,
+      },
+    );
+  });
+});
+
+test('(c) replacing a variable with an init form that runs code needs the execute grant as well as the definition grant', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const variableWrite = definitionWrite(COMMON_LISP_DEFINITION_KIND.VARIABLE, '*ledger*');
+    const source = '(defparameter *ledger* (fee 665))';
+    const replace = (require) => authorizedReplaceCommonLispDefinition({
+      runtime: spy.runtime,
+      imageId: IMAGE,
+      kind: COMMON_LISP_DEFINITION_KIND.VARIABLE,
+      name: '*ledger*',
+      source,
+      require,
+    });
+
+    const refused = await attempt(runtime, [namespaceWrite(), variableWrite], replace);
+    const afterRefusal = {executions: spy.executions, ledger: await integerOf(runtime, '*ledger*')};
+    const granted = await attempt(runtime, [namespaceWrite(), variableWrite, programExecute(source)], replace);
+    assert.deepEqual(
+      {
+        refused,
+        afterRefusal,
+        granted: {outcome: granted.outcome, demands: granted.demands},
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+      },
+      {
+        refused: {
+          outcome: 'AuthorityError',
+          demands: [namespaceWrite(), variableWrite, programExecute(source)],
+          writes: 0,
+        },
+        afterRefusal: {executions: 0, ledger: 10},
+        granted: {outcome: 'completed', demands: [namespaceWrite(), variableWrite, programExecute(source)]},
+        executions: 1,
+        ledger: 666,
+      },
+    );
+  });
+});
+
+test('(c) without a runtime that can execute, an install runs nothing and demands no execute grant', async () => {
+  await withImage(async (runtime) => {
+    const result = await attempt(runtime, [namespaceWrite()], (require) => authorizedInstallCommonLispProgram({
+      images: runtime.images,
+      compilation: runtime.compilation,
+      imageId: IMAGE,
+      source: '(defparameter *probe* (progn (setf *ledger* (fee 665)) 42))',
+      require,
+    }));
+    assert.deepEqual(
+      {
+        outcome: result.outcome,
+        demands: result.demands,
+        ledger: await integerOf(runtime, '*ledger*'),
+        probeDefined: (await rootNamespace(runtime)).variables.includes('*PROBE*'),
+      },
+      {outcome: 'completed', demands: [namespaceWrite()], ledger: 10, probeDefined: true},
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Execution authority (ADR 0111 decision 5): the resource, who supplies it, and when it is asked.
+
+test('(c) the execute resource names one program text in one namespace of one Image', async () => {
+  const source = '(defparameter *probe* (progn (setf *ledger* (fee 665)) 42))';
+  const decode = (resource) => resource.split('.').map((part) => Buffer.from(part, 'base64url').toString('utf8'));
+  assert.deepEqual(
+    {
+      parts: decode(commonLispProgramResource(IMAGE, source)),
+      distinct: new Set([
+        commonLispProgramResource(IMAGE, source),
+        // A different text is a different program, even when it reads to the same forms.
+        commonLispProgramResource(IMAGE, `${source} `),
+        commonLispProgramResource(IMAGE, source.toUpperCase()),
+        commonLispProgramResource('other', source),
+        commonLispProgramResource(IMAGE, source, {namespaceId: UNRELATED_OBJECT}),
+        // Parts that a plain concatenation would run together.
+        commonLispProgramResource('a.b', source, {namespaceId: 'c'}),
+        commonLispProgramResource('a', source, {namespaceId: 'b.c'}),
+      ]).size,
+    },
+    {
+      parts: [
+        IMAGE,
+        COMMON_LISP_NAMESPACE_ID,
+        `sha256:${createHash('sha256').update(source, 'utf8').digest('hex')}`,
+      ],
+      distinct: 7,
+    },
+  );
+
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const install = (require) => authorizedInstallCommonLispProgram({runtime: spy.runtime, imageId: IMAGE, source, require});
+    const execute = (resource) => ({operation: COMMON_LISP_PROGRAM_EXECUTE_OPERATION, resource});
+    // Each of these is an execute grant; none of them names this program in this namespace.
+    const strangers = [
+      ['another program text', execute(commonLispProgramResource(IMAGE, `${source} `))],
+      ['another Image', execute(commonLispProgramResource('other', source))],
+      ['another namespace', execute(commonLispProgramResource(IMAGE, source, {namespaceId: UNRELATED_OBJECT}))],
+      ['the namespace object', execute(objectResource(IMAGE, COMMON_LISP_NAMESPACE_ID))],
+    ];
+    const observed = [];
+    for (const [label, grant] of strangers) {
+      observed.push([label, await attempt(runtime, [namespaceWrite(), grant], install)]);
+    }
+    assert.deepEqual(
+      {observed, executions: spy.executions, ledger: await integerOf(runtime, '*ledger*')},
+      {
+        observed: strangers.map(([label]) => [
+          label,
+          {outcome: 'AuthorityError', demands: [namespaceWrite(), programExecute(source)], writes: 0},
+        ]),
+        executions: 0,
+        ledger: 10,
+      },
+    );
+  });
+});
+
+test('(c) only the execute grant supplies execution authority: every read and write grant together is refused before anything is evaluated', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const source = '(defparameter *probe* (progn (setf *ledger* (fee 665)) 42))';
+    // Read and write on the namespace, and a write grant of every kind on every name in sight.
+    const everythingButExecute = [
+      namespaceWrite(),
+      namespaceRead(),
+      namespaceWrite(UNRELATED_OBJECT),
+      ...Object.values(COMMON_LISP_DEFINITION_KIND).flatMap(
+        (kind) => ['*probe*', '*ledger*', 'fee', 'vault::fee'].map((name) => definitionWrite(kind, name)),
+      ),
+    ];
+    const result = await attempt(runtime, everythingButExecute, (require) => authorizedInstallCommonLispProgram({
+      runtime: spy.runtime,
+      imageId: IMAGE,
+      source,
+      require,
+    }));
+    assert.deepEqual(
+      {
+        result,
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+        probeDefined: (await rootNamespace(runtime)).variables.includes('*PROBE*'),
+      },
+      {
+        result: {outcome: 'AuthorityError', demands: [namespaceWrite(), programExecute(source)], writes: 0},
+        executions: 0,
+        ledger: 10,
+        probeDefined: false,
+      },
+    );
+  });
+});
+
+test('(c) execution and definition write are separate requirements: neither grant admits the other', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    // Redefines FEE, and runs an init form.
+    const source = '(defun fee (x) (+ x 1000)) (defparameter *probe* (progn (setf *ledger* (fee 665)) 42))';
+    const install = (require) => authorizedInstallCommonLispProgram({runtime: spy.runtime, imageId: IMAGE, source, require});
+    const untouched = async () => ({
+      executions: spy.executions,
+      ledger: await integerOf(runtime, '*ledger*'),
+      rootFee: await integerOf(runtime, '(fee 1)'),
+    });
+
+    const executeOnly = await attempt(runtime, [namespaceWrite(), programExecute(source)], install);
+    const afterExecuteOnly = await untouched();
+    const writeOnly = await attempt(runtime, [namespaceWrite(), functionWrite('fee')], install);
+    const afterWriteOnly = await untouched();
+    const both = await attempt(runtime, [namespaceWrite(), programExecute(source), functionWrite('fee')], install);
+    assert.deepEqual(
+      {
+        executeOnly,
+        afterExecuteOnly,
+        writeOnly,
+        afterWriteOnly,
+        both: {outcome: both.outcome, demands: both.demands},
+        after: await untouched(),
+      },
+      {
+        executeOnly: {
+          outcome: 'AuthorityError',
+          demands: [namespaceWrite(), programExecute(source), functionWrite('fee')],
+          writes: 0,
+        },
+        afterExecuteOnly: {executions: 0, ledger: 10, rootFee: 2},
+        writeOnly: {outcome: 'AuthorityError', demands: [namespaceWrite(), programExecute(source)], writes: 0},
+        afterWriteOnly: {executions: 0, ledger: 10, rootFee: 2},
+        both: {outcome: 'completed', demands: [namespaceWrite(), programExecute(source), functionWrite('fee')]},
+        after: {executions: 1, ledger: 1665, rootFee: 1001},
+      },
+    );
+  });
+});
+
+test('(c) the execute demand precedes every evaluation of the program\'s code: reading, expansion and init forms', async () => {
+  await withImage(async (runtime) => {
+    // Trusted setup: a macro that is already in the image.
+    await installCommonLispProgram({
+      runtime,
+      imageId: IMAGE,
+      source: '(defmacro installed-twice (x) (list (quote +) x x))',
+    });
+    const spy = spiedRuntime(runtime);
+    const twice = (name) => `(defmacro ${name} (x) (list (quote +) x x))`;
+    // [what is evaluated, source, demands made before the execute demand, outcome once it is granted]
+    const cases = [
+      // The host-side expander cannot reach the image, so what a macro body can show is that it ran:
+      // this one fails, which is visible only once the body is evaluated.
+      [
+        'a macro body, called at top level',
+        '(defmacro boom () (no-such-expansion-function)) (boom)',
+        [namespaceWrite()],
+        'SyntaxError',
+      ],
+      [
+        'a macro body, called in a function body',
+        `${twice('twice-a')} (defun in-function (y) (twice-a y))`,
+        [namespaceWrite()],
+        'completed',
+      ],
+      [
+        'a macro body, called in a method body',
+        `${twice('twice-b')} (defstruct shape (side 0)) (defgeneric area (s)) (defmethod area ((s shape)) (twice-b 3))`,
+        [namespaceWrite()],
+        'completed',
+      ],
+      [
+        'a macro body, called in a variable init form',
+        `${twice('twice-c')} (defparameter *twice* (twice-c 2))`,
+        [namespaceWrite()],
+        'completed',
+      ],
+      [
+        'a macro body, called in a slot default',
+        `${twice('twice-d')} (defstruct slotted (x (twice-d 2)))`,
+        [namespaceWrite()],
+        'completed',
+      ],
+      [
+        'the body of a macro already in the image',
+        '(defun in-installed (y) (installed-twice y))',
+        [namespaceWrite()],
+        'completed',
+      ],
+      [
+        'a long-form defsetf body',
+        '(defun cell-value (c) (car c)) (defun set-cell-value (c v) (rplaca c v)) '
+        + '(defsetf cell-value (c) (v) (list (quote set-cell-value) c v)) (defun store (c) (setf (cell-value c) 5))',
+        [namespaceWrite()],
+        'completed',
+      ],
+      [
+        'a long-form defsetf body, in a top-level form',
+        '(defun slot-value-of (c) (car c)) (defun set-slot-value-of (c v) (rplaca c v)) '
+        + '(defsetf slot-value-of (c) (v) (list (quote set-slot-value-of) c v)) (setf (slot-value-of *ledger*) 5)',
+        [namespaceWrite()],
+        'completed',
+      ],
+      // The handler runs while the source is read, which is before the seam's first write demand.
+      [
+        'a reader-macro handler',
+        '(set-macro-character #\\! (lambda (stream ch) (declare (ignore ch)) (list (quote not) (read stream t nil t)))) '
+        + '(defun negate (x) !x)',
+        [],
+        'completed',
+      ],
+      [
+        'an init form',
+        '(defparameter *bumped* (setf *ledger* (+ *ledger* 1)))',
+        [namespaceWrite()],
+        'completed',
+      ],
+    ];
+    const install = (source) => (require) => authorizedInstallCommonLispProgram({
+      runtime: spy.runtime,
+      imageId: IMAGE,
+      source,
+      require,
+    });
+
+    const namespaceBefore = await rootNamespace(runtime);
+    const refused = [];
+    for (const [label, source] of cases) {
+      refused.push([label, await attempt(runtime, [namespaceWrite()], install(source))]);
+    }
+    assert.deepEqual(
+      {
+        refused,
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+        namespace: await rootNamespace(runtime),
+      },
+      {
+        refused: cases.map(([label, source, before]) => [
+          label,
+          {outcome: 'AuthorityError', demands: [...before, programExecute(source)], writes: 0},
+        ]),
+        executions: 0,
+        ledger: 10,
+        namespace: namespaceBefore,
+      },
+    );
+
+    // The same programs with the execute grant: the evaluation happens, after the demand.
+    const granted = [];
+    for (const [label, source] of cases) {
+      const result = await attempt(runtime, [namespaceWrite(), programExecute(source)], install(source));
+      granted.push([label, result.outcome, result.demands.slice(0, 2)]);
+    }
+    assert.deepEqual(
+      {granted, ledger: await integerOf(runtime, '*ledger*'), doubled: await integerOf(runtime, '(in-function 21)')},
+      {
+        granted: cases.map(([label, source, before, outcome]) => [
+          label,
+          outcome,
+          before.length === 0
+            ? [programExecute(source), namespaceWrite()]
+            : [namespaceWrite(), programExecute(source)],
+        ]),
+        ledger: 11,
+        doubled: 42,
+      },
+    );
+  });
+});
+
+test('(c) forms that reach the seam already read cannot be admitted for evaluation; forms that evaluate nothing install', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const text = '(defparameter *probe* (progn (setf *ledger* (fee 665)) 42))';
+    const install = (source) => (require) => authorizedInstallCommonLispProgram({
+      runtime: spy.runtime,
+      imageId: IMAGE,
+      source,
+      require,
+    });
+    // The grant names the text; what arrives is forms, which have no text to name.
+    const evaluating = await attempt(
+      runtime,
+      [namespaceWrite(), programExecute(text)],
+      install(readCommonLispSource(text)),
+    );
+    const plain = await attempt(runtime, [namespaceWrite()], install(readCommonLispSource('(defun planted (x) x)')));
+    assert.deepEqual(
+      {
+        evaluating,
+        plain: {outcome: plain.outcome, demands: plain.demands},
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+        probeDefined: (await rootNamespace(runtime)).variables.includes('*PROBE*'),
+        plantedDefined: (await rootNamespace(runtime)).functions.includes('PLANTED'),
+      },
+      {
+        evaluating: {outcome: 'TypeError', demands: [namespaceWrite()], writes: 0},
+        plain: {outcome: 'completed', demands: [namespaceWrite()]},
+        executions: 0,
+        ledger: 10,
+        probeDefined: false,
+        plantedDefined: true,
+      },
+    );
+  });
+});
+
+test('(c) each system component is admitted on its own text', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const systemWrite = definitionWrite(COMMON_LISP_DEFINITION_KIND.SYSTEM, 'two-files');
+    const first = '(defun planted-first (x) x) (setf *ledger* (+ *ledger* 1))';
+    const second = '(defun planted-second (x) x) (setf *ledger* (+ *ledger* 100))';
+    // The grant for the first component's text does not admit the second.
+    const result = await attempt(
+      runtime,
+      [namespaceWrite(), systemWrite, programExecute(first)],
+      (require) => authorizedInstallCommonLispSystem({
+        runtime: spy.runtime,
+        imageId: IMAGE,
+        asdSource: '(defsystem :two-files :serial t :components ((:file "first") (:file "second")))',
+        files: {'first.lisp': first, 'second.lisp': second},
+        require,
+      }),
+    );
+    assert.deepEqual(
+      {
+        outcome: result.outcome,
+        demands: result.demands,
+        secondRan: (await integerOf(runtime, '*ledger*')) >= 100,
+        secondDefined: (await rootNamespace(runtime)).functions.includes('PLANTED-SECOND'),
+        systemDefined: await systemDefined(runtime, 'two-files'),
+      },
+      {
+        outcome: 'AuthorityError',
+        demands: [namespaceWrite(), systemWrite, programExecute(first), programExecute(second)],
+        secondRan: false,
+        secondDefined: false,
+        systemDefined: false,
+      },
+    );
+  });
+});
+
+test('(c) a program install does not run the program\'s top-level expressions and demands nothing for them', async () => {
+  await withImage(async (runtime) => {
+    const spy = spiedRuntime(runtime);
+    const result = await attempt(runtime, [namespaceWrite()], (require) => authorizedInstallCommonLispProgram({
+      runtime: spy.runtime,
+      imageId: IMAGE,
+      source: '(setf *ledger* 666) (defun planted (x) x)',
+      require,
+    }));
+    assert.deepEqual(
+      {
+        outcome: result.outcome,
+        demands: result.demands,
+        executions: spy.executions,
+        ledger: await integerOf(runtime, '*ledger*'),
+      },
+      {outcome: 'completed', demands: [namespaceWrite()], executions: 0, ledger: 10},
+    );
+  });
+});
+
+test('(c) a system component read with a reader macro already in the image needs the execute grant before anything is written', async () => {
+  await withImage(async (runtime) => {
+    // Trusted setup: the image reads `!form` as `(not form)`. The owner reads a component's text
+    // with the image's readtable, so reading this component runs that handler.
+    await installCommonLispProgram({
+      runtime,
+      imageId: IMAGE,
+      source: '(set-macro-character #\\! (lambda (stream ch) (declare (ignore ch)) (list (quote not) (read stream t nil t))))',
+    });
+    const systemWrite = definitionWrite(COMMON_LISP_DEFINITION_KIND.SYSTEM, 'reads-bang');
+    const component = '(defun negate (x) !x)';
+    const install = (require) => authorizedInstallCommonLispSystem({
+      runtime,
+      imageId: IMAGE,
+      asdSource: '(defsystem :reads-bang :components ((:file "a")))',
+      files: {'a.lisp': component},
+      require,
+    });
+
+    const refused = await attempt(runtime, [namespaceWrite(), systemWrite], install);
+    const negateDefinedAfterRefusal = (await rootNamespace(runtime)).functions.includes('NEGATE');
+    const granted = await attempt(runtime, [namespaceWrite(), systemWrite, programExecute(component)], install);
+    assert.deepEqual(
+      {
+        refused,
+        negateDefinedAfterRefusal,
+        granted: {outcome: granted.outcome, demands: granted.demands},
+        systemDefined: await systemDefined(runtime, 'reads-bang'),
+      },
+      {
+        refused: {
+          outcome: 'AuthorityError',
+          demands: [namespaceWrite(), systemWrite, programExecute(component)],
+          writes: 0,
+        },
+        negateDefinedAfterRefusal: false,
+        granted: {outcome: 'completed', demands: [namespaceWrite(), systemWrite, programExecute(component)]},
+        systemDefined: true,
       },
     );
   });

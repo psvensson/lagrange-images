@@ -408,6 +408,12 @@ install system    object/write on the namespace object and common-lisp-definitio
                   system, then the program demands for each component before it is installed
 replace           object/write on the namespace object and common-lisp-definition/write on the named
                   position; the source must define exactly that definition after package resolution
+evaluation        common-lisp-program/execute on commonLispProgramResource(imageId, source), which
+                  names the Image, the namespace and the SHA-256 of the exact program text (each
+                  component's text for a system); asked before the first evaluation of the
+                  program's code (a reader-macro handler, a macro or long-form defsetf body, an
+                  init form, a slot default, a component top-level expression) and before any
+                  write; implied by no read or write grant, and implying none
 ```
 
 ## Authorized native Smalltalk method replacement
