@@ -1832,6 +1832,83 @@ test('(d) before execution: malformed input is a TypeError as it is, and nothing
   });
 });
 
+test('(d) a signal that is already aborted cancels the run before the Block is entered', async () => {
+  await withWorld(async ({victim, installBlock, hitsOf, timeline, inspect}) => {
+    const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
+    const grants = [readDemand(mutator), executeDemand(mutator)];
+    const before = await hitsOf(victim);
+    const cancelled = new AbortController();
+    cancelled.abort('cancelled before the call');
+
+    const result = await inspect({block: mutator, grants, signal: cancelled.signal});
+
+    assert.deepEqual(
+      [result.status, result.errorName, result.description, result.value],
+      ['cancelled', 'ActivationCancelledError', 'activation cancelled', null],
+    );
+    assert.equal(executions(timeline), 1, 'the executor is entered and stops at its cancellation check');
+    assert.deepEqual(await hitsOf(victim), before, 'the Block the caller had cancelled must not have run');
+    assert.notDeepEqual(before, integerValue(99n));
+
+    // Positive control: the same call with a signal that is not aborted runs the Block, which writes.
+    const live = await inspect({block: mutator, grants, signal: new AbortController().signal});
+    assert.deepEqual([live.status, live.value], ['completed', integerValue(99n)]);
+    assert.deepEqual(await hitsOf(victim), integerValue(99n));
+  });
+});
+
+test('(d) the seam\'s listener is removed from the caller\'s signal on every way out after the executor is entered', async () => {
+  await withWorld(async ({runtime, installBlock, timeline, inspect}) => {
+    // A signal that records the removal handle the seam registered its listener with.
+    const listeningSignal = () => {
+      const signal = {
+        aborted: false,
+        listening: null,
+        addEventListener(type, listener, options) {
+          signal.listening = options.signal;
+        },
+      };
+      return signal;
+    };
+    const restartBlock = await installBlock('restart-target', '[ :p | 7 ]');
+    const lost = await installBlock('lost', '[ :p | p secretSelector ]');
+    const unhandled = await installBlock('unhandled', '[ :p | p fail ]');
+    const handled = await installBlock('handled', '[ :p | [ p fail ] on: Error do: [ :ex | ex return: 5 ] ]');
+    const binding = await installRestartChain(runtime, restartBlock);
+    const chain = CHAIN_RECORD_IDS.map((objectId) => readDemand(objectRef(IMAGE, objectId)));
+    const withoutCell = chain.filter((demand) => demand.resource !== objectResource(IMAGE, 'chain/cell'));
+    const grantsFor = (block, records) => [readDemand(block), executeDemand(block), readDemand(binding), ...records];
+
+    const exits = [
+      // [label, options, what the call ends with]
+      ['run-failed', {block: lost, grants: grantsFor(lost, [])}, 'run-failed'],
+      ['unhandled condition, reported', {block: unhandled, grants: grantsFor(unhandled, chain), restartBindingRef: binding}, 'unhandled-condition'],
+      ['unhandled condition, report refused', {block: unhandled, grants: grantsFor(unhandled, withoutCell), restartBindingRef: binding}, 'authority-refused'],
+      ['handled condition, report refused', {block: handled, grants: grantsFor(handled, withoutCell), restartBindingRef: binding}, 'authority-refused'],
+      ['unhandled condition, report failed', {
+        block: unhandled,
+        mode: 'allow-all',
+        restartBindingRef: binding,
+        afterDemand: (demand) => {
+          if (demand.resource === objectResource(IMAGE, 'chain/cell')) throw new RangeError('host failure');
+        },
+      }, 'report-failed'],
+    ];
+    for (const [label, options, ending] of exits) {
+      const signal = listeningSignal();
+      timeline.length = 0;
+      // eslint-disable-next-line no-await-in-loop
+      const {result, error} = await settle(inspect({...options, signal}));
+
+      // Each case really is the exit it is named for, and the executor was entered.
+      assert.equal(error ? error.reason : result.status, ending, label);
+      assert.equal(executions(timeline), 1, label);
+      assert.ok(signal.listening, `${label}: the seam registered no listener`);
+      assert.equal(signal.listening.aborted, true, `${label}: the listener was left on the caller's signal`);
+    }
+  });
+});
+
 test('(d) execution entered: however the run ends in error, the caller learns only that the executor was entered', async () => {
   await withWorld(async ({runtime, victim, installBlock, hitsOf, timeline, inspect}) => {
     const mutator = await installBlock('mutator', '[ :p | p poke. p hits ]');
