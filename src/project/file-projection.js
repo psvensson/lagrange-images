@@ -9,11 +9,10 @@ import {ensureShape, objectProjection} from '../graph/ensure-records.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
-import {TupleMap, TupleSet} from '../support/tuple-map.js';
+import {TupleMap} from '../support/tuple-map.js';
 import {
   canonicalizeValue,
   isObjectRef,
-  isPinnedRef,
   objectRef,
   textValue,
 } from '../value/index.js';
@@ -836,55 +835,6 @@ async function importGraphBundleMemberClosure({
   };
 }
 
-// --- Demand rounds (ADR 0104, ADR 0106) ---
-
-// Reads records in demand rounds, for the authorized export and for the import. `observe` takes
-// the identities one step is about to read. Every distinct one that has not been observed yet is
-// demanded (`demandRead` receives the whole round) before any record of the round is read, and is
-// then read once through `read`. `observeClosure` repeats that over what each round references;
-// pinned references are not followed. Identities are compared as pairs, never joined into a key.
-function createRoundObserver(read, demandRead) {
-  const observed = new TupleMap(2);
-  async function observe(identities) {
-    const round = [];
-    const inRound = new TupleSet(2);
-    for (const {imageId, objectId} of identities) {
-      if (observed.has([imageId, objectId]) || inRound.has([imageId, objectId])) continue;
-      inRound.add([imageId, objectId]);
-      round.push({imageId, objectId});
-    }
-    demandRead(round);
-    for (const {imageId, objectId} of round) {
-      // eslint-disable-next-line no-await-in-loop
-      observed.set([imageId, objectId], (await read(imageId, objectId)) ?? null);
-    }
-  }
-  // A record observed before this walk is not demanded again, but what it references is still
-  // followed, so the records it leads to arrive as a round and not one at a time later.
-  async function observeClosure(targets) {
-    const followed = new TupleSet(2);
-    let frontier = targets;
-    while (frontier.length > 0) {
-      // eslint-disable-next-line no-await-in-loop
-      await observe(frontier);
-      const next = [];
-      for (const {imageId, objectId} of frontier) {
-        if (followed.has([imageId, objectId])) continue;
-        followed.add([imageId, objectId]);
-        const record = observed.get([imageId, objectId]);
-        if (record) next.push(...referencesOfRecord(record).filter((reference) => !isPinnedRef(reference)));
-      }
-      frontier = next;
-    }
-  }
-  return Object.freeze({
-    observe,
-    observeClosure,
-    has: (imageId, objectId) => observed.has([imageId, objectId]),
-    get: (imageId, objectId) => observed.get([imageId, objectId]),
-  });
-}
-
 // --- The import plan: what RESOLVE read and the writes APPLY will make (ADR 0110) ---
 
 // A record the plan will write has no stored version yet. A later step that conditions on such a
@@ -922,7 +872,7 @@ class PlannedVersion {}
 // (`refuseOccupiedAllocations`). An id from a supplied `crypto` is caller-selected and is demanded
 // like an id in a file (the managed upgrade demands every batch id whatever the provider, bead
 // `lagrange-images-awai`).
-function createImportPlan(images, {project, demandRead, crypto}) {
+async function createImportPlan(images, {project, demandRead, crypto}) {
   const stored = new TupleMap(2);
   const planned = new TupleMap(2);
   const ownerMinted = new TupleMap(2);
@@ -940,7 +890,8 @@ function createImportPlan(images, {project, demandRead, crypto}) {
     if (planned.has([imageId, objectId])) return planned.get([imageId, objectId]);
     return await fromStorage(imageId, objectId);
   }
-  const observer = createRoundObserver(current, demandRead);
+  // The one demand-round helper, reading through the plan.
+  const observer = await observeRecordsInDemandRounds({read: current, demandRead});
   async function demandedRecord(imageId, objectId) {
     if (!planned.has([imageId, objectId])) await observer.observe([{imageId, objectId}]);
     return await current(imageId, objectId);
@@ -1061,7 +1012,7 @@ async function applyImportPlan(images, writes) {
 // the exact record ids involved; a minted CodeArtifact revision id or bundle record id is minted
 // here and is part of the plan. The result is the plan's writes and what the import will report.
 async function resolveProjectFileProjectionImport({images, imageId, files, manifest, crypto, demandRead}) {
-  const plan = createImportPlan(images, {
+  const plan = await createImportPlan(images, {
     project: {
       imageId,
       objectId: projectObjectId(manifest.projectId),
