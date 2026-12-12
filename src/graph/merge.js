@@ -862,15 +862,19 @@ const TARGET_ONLY_ACTIONS = new Set(['added-left', 'modified-left', 'removed-lef
 // branch frontier, unless
 //   (a) the plan decides that record (writes or removes it) and the head already holds what the
 //       plan leaves there; or
-//   (b) the plan decides that record, the SOURCE branch changed it since the base (the plan's
-//       action for it is not one of TARGET_ONLY_ACTIONS), and the head holds what the source
-//       branch frontier holds there.
+//   (b) the source branch is a branch of the target Image itself, the plan decides that record,
+//       the SOURCE branch changed it since the base (the plan's action for it is not one of
+//       TARGET_ONLY_ACTIONS), and the head holds what the source branch frontier holds there.
 // A record that exists on one side only counts as different. So:
 //   - a record nobody changed since the target branch frontier never diverges;
 //   - a record already in its merged state never diverges (nothing is written for it);
-//   - a record the source changed, holding the source's content, does not diverge: that content
-//     is an input of this merge, as it is when the source branch is a later frontier of the same
-//     Image, and the plan's answer replaces it;
+//   - inside one Image, a record the source branch changed, holding the source's content, does
+//     not diverge: the Image's working records are where that branch's content was made, so the
+//     content is an input of this merge and the plan's answer replaces it;
+//   - across Images (b) never applies. The source's content lives in the other Image, so a target
+//     working record that happens to equal it was put there by a change in the target: the
+//     source's side of a conflict the caller resolved the other way, a deletion the plan decided
+//     against, or a record the plan merges by slot. Replacing it would overwrite that change;
 //   - a record only the target branch changed is never excused by (b). The source's content is
 //     then just the base content, so a working record holding it is a working revert,
 //     re-creation or deletion of its own, which the plan would silently undo;
@@ -894,6 +898,7 @@ function mergePlanWorkingDivergence(mergePlan, {leftRecords, rightRecords, worki
     planned.set(record.id, rehomeRecordToImage(record, record.imageId ?? null, targetImageId));
   }
   for (const id of mergePlan.removedIds) planned.set(id, null);
+  const sourceInTarget = mergePlan.rightImageId === targetImageId;
   const targetOnly = new Set(
     mergePlan.appliedChanges.filter(({action}) => TARGET_ONLY_ACTIONS.has(action)).map(({id}) => id),
   );
@@ -905,7 +910,7 @@ function mergePlanWorkingDivergence(mergePlan, {leftRecords, rightRecords, worki
       if (same(now, left.get(id) ?? null)) return false;
       if (!planned.has(id)) return true;
       if (same(now, planned.get(id))) return false;
-      return targetOnly.has(id) || !same(now, right.get(id) ?? null);
+      return !sourceInTarget || targetOnly.has(id) || !same(now, right.get(id) ?? null);
     });
 }
 

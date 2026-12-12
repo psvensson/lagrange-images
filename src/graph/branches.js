@@ -709,8 +709,10 @@ async function mergeBranches({
   });
   if (divergedIds.length > 0) {
     throw new BranchDivergenceError(
-      `image ${imageId} holds working changes to ${divergedIds.length} record(s) that are neither on branch `
-      + `${targetBranch} nor decided by this merge of ${sourceBranch}: advance the branch, resolve or undo them first`,
+      `image ${imageId} holds ${divergedIds.length} working record(s) that differ from branch ${targetBranch} and `
+      + `that this merge of ${sourceBranch} would overwrite or leave unmerged (their ids are in divergedIds): `
+      + `advance ${targetBranch} over them or undo them first; where they are earlier work of ${sourceBranch} itself, `
+      + 'state the common ancestor of the two branches with baseBranch or baseFrontier',
       {branchName: targetBranch, branchRevision: targetRev, headRevision: observedHead, divergedIds},
     );
   }

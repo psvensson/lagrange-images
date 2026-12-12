@@ -865,11 +865,16 @@ for (const [backendName, create] of BACKENDS) {
       // eslint-disable-next-line no-await-in-loop
       await flow(earlier, async (runtime, mergeFeature) => {
         const before = await rawState(runtime);
-        await assert.rejects(
-          mergeFeature(),
-          (error) => named('BranchDivergenceError')(error) && error.divergedIds.join() === 'x',
-          earlier,
-        );
+        await assert.rejects(mergeFeature(), (error) => {
+          named('BranchDivergenceError')(error);
+          assert.deepEqual(error.divergedIds, ['x'], earlier);
+          // The message says what is true here (x IS on the source branch) and names the way
+          // out, with no record content in it.
+          assert.match(error.message, /differ from branch main/);
+          assert.match(error.message, /earlier work of feature itself.*baseBranch or baseFrontier/);
+          assert.doesNotMatch(error.message, /x-work|x-at-main|neither on branch/);
+          return true;
+        });
         assert.deepEqual(await rawState(runtime), before, earlier);
         assert.equal((await runtime.images.getObject(MAIN, 'x')).slots.label.value, 'x-work');
         // With a base that is not later than the target, the plan reads x as changed by the
@@ -921,6 +926,123 @@ for (const [backendName, create] of BACKENDS) {
       const result = await sideIntoMain({resolutions: {keep: 'left'}});
       assert.equal(result.applied, true);
       assert.equal((await runtime.images.getObject(MAIN, 'keep')).slots.label.value, 'left-keep');
+    });
+  });
+
+  // The source branch's content excuses a working record only when the source is a branch of the
+  // target Image itself, where the Image's working records ARE that branch's content. When the
+  // source is another Image, a target working record that happens to equal the source's content
+  // is a working change of the target, made by someone there, and the plan would overwrite it.
+  //
+  // MAIN holds p, q, r and s when FEATURE is forked. FEATURE changes p, removes q and r and sets
+  // the slot `extra` of s; MAIN changes p, q and the slot `label` of s, and advances `main`. The
+  // merge conflicts on p and q, both resolved to the target's side, removes r and merges the two
+  // slots of s.
+  const crossImage = async (working, body) => {
+    const runtime = await createRuntime({backend: {instance: create()}});
+    try {
+      const {images} = runtime;
+      const two = (imageId, id, label, extra = '') => ({
+        id, shape: objectRef(imageId, 'note-shape'), slots: {label: textValue(label), extra: textValue(extra)},
+      });
+      const put = async (imageId, id, label, extra) => {
+        const current = await images.getObject(imageId, id);
+        await images.putObject(imageId, two(imageId, id, label, extra), {expectedVersion: current._version});
+      };
+      await images.createImage({id: MAIN});
+      await images.putShape(MAIN, {id: 'note-shape', slots: [{id: 'label', name: 'label'}, {id: 'extra', name: 'extra'}]});
+      for (const id of ['p', 'q', 'r', 's']) await images.putObject(MAIN, two(MAIN, id, `base-${id}`));
+      await createBranch({images, imageId: MAIN, name: 'main'});
+      await forkImageFromBranch({
+        images, imageId: MAIN, branchName: 'main', targetImageId: FEATURE, createBranchName: 'feature',
+      });
+      await put(FEATURE, 'p', 'feature-p');
+      await images.sweepRecords(FEATURE, ['q', 'r']);
+      await put(FEATURE, 's', 'base-s', 'feature-extra');
+      await advanceBranch({images, imageId: FEATURE, name: 'feature'});
+      await put(MAIN, 'p', 'main-p');
+      await put(MAIN, 'q', 'main-q');
+      await put(MAIN, 's', 'main-s');
+      await advanceBranch({images, imageId: MAIN, name: 'main'});
+      await working({images, put});
+      return await body(runtime, (options = {}) => mergeBranches({
+        images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+        resolutions: {p: 'left', q: 'left'}, ...options,
+      }));
+    } finally {
+      await runtime.close();
+    }
+  };
+  const shown = async (images) => {
+    const out = {};
+    for (const id of ['p', 'q', 'r', 's']) {
+      // eslint-disable-next-line no-await-in-loop
+      const object = await images.getObject(MAIN, id);
+      out[id] = object ? `${object.slots.label.value}/${object.slots.extra.value}` : null;
+    }
+    return out;
+  };
+  const MERGED_ACROSS = {p: 'main-p/', q: 'main-q/', r: null, s: 'main-s/feature-extra'};
+  const SOURCE_CONTENT_WORKING_CHANGES = {
+    'the source side of a conflict resolved to the target side': {
+      change: ({put}) => put(MAIN, 'p', 'feature-p'),
+      diverged: ['p'],
+    },
+    'a deletion the source also made, resolved to keep the target record': {
+      change: ({images}) => images.sweepRecords(MAIN, ['q']),
+      diverged: ['q'],
+    },
+    'the source content of a record the plan merges by slot': {
+      change: ({put}) => put(MAIN, 's', 'base-s', 'feature-extra'),
+      diverged: ['s'],
+    },
+  };
+  for (const [label, {change, diverged}] of Object.entries(SOURCE_CONTENT_WORKING_CHANGES)) {
+    test(`${backendName}: across Images, a working record holding the source's content (${label}) is refused, not replaced`, async () => {
+      // Control: the same merge without the working change applies, as one publication.
+      await crossImage(async () => {}, async (runtime, mergeFeature) => {
+        const frontier = await runtime.images.frontier(MAIN);
+        assert.equal((await mergeFeature()).applied, true);
+        assert.deepEqual(await shown(runtime.images), MERGED_ACROSS);
+        // r removed, s merged, and the advance of `main`: p and q stay as the target has them.
+        assert.equal(await runtime.images.frontier(MAIN), frontier + 3);
+      });
+      await crossImage(change, async (runtime, mergeFeature) => {
+        const before = await rawState(runtime);
+        const held = await shown(runtime.images);
+        const counting = countingImages(runtime.images);
+        let asked = false;
+        await assert.rejects(mergeBranches({
+          images: counting.images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+          resolutions: {p: 'left', q: 'left'}, beforeApply: () => { asked = true; },
+        }), (error) => {
+          named('BranchDivergenceError')(error);
+          assert.deepEqual(error.divergedIds, diverged);
+          return true;
+        });
+        assert.equal(counting.writeCount(), 0, 'no mutating call was made');
+        assert.equal(asked, false, 'the apply was never announced');
+        assert.deepEqual(await rawState(runtime), before);
+        assert.deepEqual(await shown(runtime.images), held, 'the working change is still there');
+        // The plan stays available, and committing the working change to the target branch makes
+        // it the branch's own: the merge then applies.
+        assert.equal((await mergeFeature({apply: false})).applied, false);
+        await advanceBranch({images: runtime.images, imageId: MAIN, name: 'main'});
+        assert.equal((await mergeFeature()).applied, true);
+      });
+    });
+  }
+
+  test(`${backendName}: across Images, a working record already in its merged state, or removed as the plan removes it, is not divergence`, async () => {
+    // The other side of the same rule: what the head holds is what the plan leaves there.
+    await crossImage(async ({images, put}) => {
+      await put(MAIN, 's', 'main-s', 'feature-extra');
+      await images.sweepRecords(MAIN, ['r']);
+    }, async (runtime, mergeFeature) => {
+      const frontier = await runtime.images.frontier(MAIN);
+      assert.equal((await mergeFeature()).applied, true);
+      assert.deepEqual(await shown(runtime.images), MERGED_ACROSS);
+      assert.equal(await runtime.images.frontier(MAIN), frontier + 1, 'the advance alone');
     });
   });
 }
