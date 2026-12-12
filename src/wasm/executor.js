@@ -1,5 +1,5 @@
 import {assertWasmFunctionArtifactAnyVersion, functionModuleRef, resolveFunctionContract} from './function-contract.js';
-import {canonicalizeValue, isReference} from '../value/index.js';
+import {canonicalizeValue, isReferenceLike} from '../value/index.js';
 import {
   WASM_IMPORT_MODULE,
   WASM_VALUE_HANDLE_ABI_V0,
@@ -60,7 +60,7 @@ function normalizeSendSites(value) {
       throw new TypeError(`WASM send site ${index} languageId must be a non-empty string`);
     }
     const message = canonicalizeValue(site.message);
-    if (isReference(message)) throw new TypeError(`WASM send site ${index} message must not hide a graph reference`);
+    if (isReferenceLike(message)) throw new TypeError(`WASM send site ${index} message must not hide a graph reference`);
     return Object.freeze({
       languageId: site.languageId,
       message,

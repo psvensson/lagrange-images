@@ -495,7 +495,8 @@ test('authorized branch operations enforce no-existence-oracle authority orderin
     require: (op, res) => diffChecks.push({op, res}),
   });
   assert.equal(diffRes.identical, true);
-  assert.equal(diffChecks.length, 2);
+  // Two branch heads, then the history of the one Image (ADR 0107).
+  assert.equal(diffChecks.length, 3);
 
   const projChecks = [];
   const projDiffRes = await authorizedDiffProjectBranches({

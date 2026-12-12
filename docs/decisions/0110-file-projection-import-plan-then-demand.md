@@ -3,7 +3,7 @@
 Status: implemented
 Proven by: test/file-projection-import-authority.test.js, test/project-file-projection.test.js
 
-The numbers 0105 and 0107 to 0109 are not on this branch.
+The numbers 0105 and 0109 are not on this branch.
 
 ## Finding
 

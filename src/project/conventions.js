@@ -2,7 +2,7 @@ import {AuthorityContext, AuthorityError} from '../authority/authority-service.j
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {ensureShape} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
-import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlEncode, utf8EncodeStrict} from '../support/portable-bytes.js';
 import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {
   VALUE_KIND,
@@ -1252,7 +1252,8 @@ async function authorizedResolveNestedProjectGraph({
 }
 
 function encodeEntryPart(value, label) {
-  return base64urlEncode(utf8Encode(requiredText(value, label)));
+  // Ill-formed text is refused, never replaced by U+FFFD: the name stays injective (ADR 0108).
+  return base64urlEncode(utf8EncodeStrict(requiredText(value, label), label));
 }
 
 function assertExactEntryKeys(entry, keys) {

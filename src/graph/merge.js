@@ -834,6 +834,18 @@ async function applySingleMergedRecord(images, targetImageId, record) {
   }
 }
 
+// The records `applyImageMerge` writes for a plan, in the order it writes them. The one listing
+// of a plan's writes: a caller that must know them before the apply (ADR 0107) reads it here.
+function mergePlanRecordsToWrite(mergePlan) {
+  return mergePlan.appliedChanges
+    .filter((change) => change.record !== null)
+    .map((change) => change.record)
+    .sort((a, b) => {
+      const orderDiff = (KIND_APPLY_ORDER[a.kind] ?? 99) - (KIND_APPLY_ORDER[b.kind] ?? 99);
+      return orderDiff !== 0 ? orderDiff : compareText(a.id, b.id);
+    });
+}
+
 async function applyImageMerge({
   images,
   targetImageId,
@@ -856,13 +868,7 @@ async function applyImageMerge({
     );
   }
 
-  const recordsToWrite = mergePlan.appliedChanges
-    .filter((change) => change.record !== null)
-    .map((change) => change.record)
-    .sort((a, b) => {
-      const orderDiff = (KIND_APPLY_ORDER[a.kind] ?? 99) - (KIND_APPLY_ORDER[b.kind] ?? 99);
-      return orderDiff !== 0 ? orderDiff : compareText(a.id, b.id);
-    });
+  const recordsToWrite = mergePlanRecordsToWrite(mergePlan);
 
   const written = [];
   for (const record of recordsToWrite) {
@@ -884,5 +890,6 @@ export {
   applyImageMerge,
   mergeImageFrontiers,
   mergeImageRecords,
+  mergePlanRecordsToWrite,
   rehomeRecordToImage,
 };
