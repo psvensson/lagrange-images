@@ -158,3 +158,63 @@ no lane then compiles to `wasm-function/v2` from the recovered declaration. Scop
 development runtime uses the mock backend. The successor runtime uses the Lagrange
 backend adapter over a local SQLite file on one host. This is not real distributed
 Lagrange. No upgrade, activation or migration is exercised.
+
+## Amendment (2026-12-13, bead `lagrange-images-nhwh`): authorized Cuis import does not accept or execute post-load initializers
+
+Decision 2 above stated that "`planCuisNativeImport` and `importCuisNativePackage` (and
+`authorizedImportCuisPackage`) accept optional `postLoadInitializers` (on the manifest or
+options)." That parenthetical does not match the implemented authorized seam, and this
+amendment reconciles ADR 0096 with actual behavior without introducing automatic
+initializer execution.
+
+Actual behavior on `main` (`src/language/smalltalk-authorized-import.js`,
+`src/language/cuis-native-import.js`):
+
+1. **Privileged adapter only.** `planCuisNativeImport` (`importPlan`) validates and orders
+   optional `postLoadInitializers` (from `manifest.postLoadInitializers` or options, not
+   both). `importCuisNativePackage` executes them only when its caller explicitly supplies
+   both `invocations` (`sendMessage`) and `executor` (`execute`); if either is missing when
+   `plan.postLoadInitializers.length > 0`, `importCuisNativePackage` refuses before reading
+   the kernel or writing any record (`CuisNativeImportError`: `"invocations must be an
+   invocation service when postLoadInitializers are present"` or `"executor must be an
+   execution service when postLoadInitializers are present"`).
+2. **Authorized seam does not accept or execute initializers.** `authorizedImportCuisPackage`
+   (ADR 0094) accepts only `{images, compilation, imageId, manifest, scope, retainSource,
+   retainProvenance, require, signal, onProgress}` and forwards only those arguments (with
+   its progress tracker) to `importCuisNativePackage`. Its pure demand set
+   (`importDemandsFor`) demands only `object/create` and `object/write` grants for the
+   declared classes, mapped superclasses, mapped extension targets, and global namespace;
+   it supplies neither `invocations` nor `executor` and never dispatches initializers:
+   - A manifest with non-empty `postLoadInitializers` passes `planCuisNativeImport(manifest,
+     scope)` and the create/write authority demands, and is then refused by
+     `importCuisNativePackage` with `CuisNativeImportError` (`"invocations must be an
+     invocation service when postLoadInitializers are present"`) before the first graph read
+     or write (frontier unchanged). A manifest with `postLoadInitializers: []` plans zero
+     initializers and executes nothing.
+   - `postLoadInitializers`, `invocations`, and `executor` passed as options to
+     `authorizedImportCuisPackage` are ignored by its parameter list and not forwarded: the
+     import installs declared classes and class-side `initialize` methods without sending
+     or executing any initializer.
+3. **Suspected initializer bypass refuted within the tested seam.** Bead
+   `lagrange-images-nhwh` audited whether create/write import grants could trigger
+   post-load initializer execution through `authorizedImportCuisPackage`. That suspicion is
+   refuted within the tested seam by executable witnesses in PR #420 (`d7fffd7`,
+   `test/cuis-import-initializer-authority.test.js`, approved at `d7fffd7`): under
+   create/write grants alone, neither manifest-declared nor option-supplied
+   `postLoadInitializers` enters `initialize` or mutates own or pre-existing class
+   variables; paired positive controls on `importCuisNativePackage` execute `initialize`
+   and mutate class variables; and a falsification check temporarily forwarding
+   `postLoadInitializers`, `invocations`, and `executor` through the seam turned 6 of 9
+   tests red while keeping all 3 positive controls green.
+4. **No automatic initializer execution on the authorized seam.** This amendment does not
+   add automatic post-load initializer execution to `authorizedImportCuisPackage`. Any
+   future change that admits post-load initializers through `authorizedImportCuisPackage`
+   must require explicitly supplied execution authority — never inferred from
+   `object/create` or `object/write` grants — demanded before any initializer executes.
+
+Scope. This amendment reconciles ADR 0096 with existing behavior and records the
+refutation within the tested `authorizedImportCuisPackage` seam (create/write grants,
+manifest- and option-supplied `postLoadInitializers`, class-variable side effects on the
+WASM lane). It makes no product-code changes, leaves `importCuisNativePackage` unchanged,
+and does not establish host-capability denial inside an initializer or behavior on
+non-WASM lanes.
