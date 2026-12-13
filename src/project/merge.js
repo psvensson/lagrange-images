@@ -4,7 +4,15 @@ import {mergeImageFrontiers} from '../graph/merge.js';
 import {isObjectRef, objectRef} from '../value/index.js';
 import {normalizeProjectDescriptor, normalizeProjectReleaseManifest} from './model.js';
 import {requireObjectsInCanonicalOrder} from './object-demands.js';
-import {PROJECT_SHAPE_ID, projectObjectId, readProjectDescriptor} from './working-state.js';
+import {
+  PROJECT_MEMBER_SHAPE_ID,
+  PROJECT_SHAPE_ID,
+  isProjectMemberObjectId,
+  projectMemberKeyIsUnambiguous,
+  projectMemberObjectId,
+  projectObjectId,
+  readProjectDescriptor,
+} from './working-state.js';
 
 const PROJECT_DESCRIPTOR_MERGE_V1 = 'lagrange-project-descriptor-merge/v1';
 const PROJECT_RELEASE_MERGE_V1 = 'lagrange-project-release-merge/v1';
@@ -630,26 +638,52 @@ function assembleProjectDescriptorFromRecords(records, projectId) {
     throw new TypeError(`durable Project not found at requested frontier: ${idRef}`);
   }
   const memberRefs = Array.isArray(project.indexed) ? project.indexed : [];
+  for (const ref of memberRefs) {
+    if (
+      !isObjectRef(ref)
+      || (typeof project.imageId === 'string' && ref.imageId !== project.imageId)
+      || !isProjectMemberObjectId(projectId, ref.objectId)
+    ) {
+      throw new TypeError(`durable Project ${projectId} indexed linkage contains a non-member or foreign reference`);
+    }
+  }
   const members = [];
+  const memberEntries = [];
   for (const ref of memberRefs) {
     const member = byId.get(ref.objectId);
     if (!member) {
       throw new TypeError(`durable Project member not found at requested frontier: ${ref.objectId}`);
     }
+    if (
+      !isObjectRef(member.shape)
+      || member.shape.objectId !== PROJECT_MEMBER_SHAPE_ID
+      || member.slots?.['project-member-key']?.kind !== 'text'
+      || member.slots?.['project-member-role']?.kind !== 'text'
+    ) {
+      throw new TypeError(`durable Project member ${ref.objectId} is not the expected Project member representation`);
+    }
+    const key = member.slots['project-member-key'].value;
     members.push({
-      key: member.slots['project-member-key'].value,
+      key,
       role: member.slots['project-member-role'].value,
       target: member.slots['project-member-target'],
     });
+    memberEntries.push({ref, key});
   }
   const namespace = project.slots['project-namespace'];
-  return normalizeProjectDescriptor({
+  const descriptor = normalizeProjectDescriptor({
     format: 'lagrange-project/v1',
     projectId: project.slots['project-id'].value,
     name: project.slots['project-name'].value,
     namespace: isObjectRef(namespace) && namespace.objectId !== PROJECT_NONE_ID ? namespace : null,
     members,
   });
+  for (const {ref, key} of memberEntries) {
+    if (!projectMemberKeyIsUnambiguous(projectId, key) || projectMemberObjectId(projectId, key) !== ref.objectId) {
+      throw new TypeError(`durable Project member ${ref.objectId} key does not match its derived member object id`);
+    }
+  }
+  return descriptor;
 }
 
 async function mergeProjectAtFrontiers({
