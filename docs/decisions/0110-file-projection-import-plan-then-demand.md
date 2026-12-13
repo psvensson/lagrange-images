@@ -1,9 +1,9 @@
 # ADR 0110: The authorized file-projection import resolves a plan, and demands every record its files select before reading it and before the first write
 
 Status: implemented
-Proven by: test/file-projection-import-authority.test.js, test/record-reference-positions.test.js, test/project-file-projection.test.js
+Proven by: test/file-projection-import-authority.test.js, test/record-reference-positions.test.js, test/project-file-projection.test.js, test/authority-resource-injectivity.test.js, test/project-identity-allocation-authority.test.js
 
-The numbers 0105, 0109, 0111 and 0112 are not on this branch.
+Reconciled with ADR 0109 (`publishRecordChangesAtFrontier`), `lagrange-images-ij3q`, `lagrange-images-0pw6`, `lagrange-images-1q19`, and `lagrange-images-kgip`.
 
 ## Finding
 
@@ -64,9 +64,7 @@ without an id mapping, and the `<id>@<uuid>` fallback, where the file decides th
 and no file decides the UUID. The plan knows which ids it minted, and from which provider: the
 installed default, or a `crypto` the caller supplied.
 
-**APPLY** makes exactly the writes of the plan, in the order RESOLVE planned them, each one the
-call RESOLVE recorded. A write that is conditional on a record the plan itself wrote earlier uses
-the version that earlier write was stored at.
+**APPLY** publishes the coalesced final change list in ONE atomic `GraphImageService.publishRecordChangesAtFrontier(imageId, changes, expectedFrontier)` transaction (ADR 0109), conditional on the Image frontier captured at the start of RESOLVE (before reading the Project or any record in `imageId`) and on every updated record's observed `_version`. Any cross-Image records read during RESOLVE are pre-flight checked for version stability immediately before publication. Every admitted record, edge, Project bookkeeping update and history event commits atomically, or nothing commits.
 
 The Project working state (`createProject`, `addProjectMember`, `readProjectDescriptor`), the Shape
 admission owner (`ensureShape`) and the graph-bundle owner are called as before, with the plan in
@@ -77,15 +75,9 @@ nothing. It remains the trusted-host path.
 
 ### What the authorized seam demands, in order
 
-1. **Caller input is validated first**, the manifest included. `importableManifestFromFiles` also
-   refuses any manifest member key for which `projectMemberKeyIsUnambiguous(projectId, key)`
-   (`src/project/working-state.js`) is false — a key whose derived id `project/<projectId>/member/<key>`
-   splits into a Project id and a key in more than one way and could therefore be another Project's
-   member record id — before any authority check or storage read.
-2. **The Project object**: `object/read`, then `object/write`, before any read. A caller without
-   either learns nothing, including whether the Project exists.
-3. **Every record the files select that RESOLVE or the Image service reads**: `object/read`,
-   before the record is read, in rounds. Members are resolved in key order.
+1. **Caller input is validated first**, the manifest and `require`/`authority` callback included. `importableManifestFromFiles` also validates `projectObjectId(manifest.projectId)` (refusing `/member/` in `projectId`, bead `lagrange-images-ij3q`) and refuses any manifest member key for which `projectMemberKeyIsUnambiguous(projectId, key)` (`src/project/working-state.js`) is false — before any authority check or storage read. `assertRequireOrAuthority` enforces the strict synchronous `undefined`-returning `require(demand)` contract (`src/authority/authority-service.js`, bead `lagrange-images-kgip`).
+2. **The Project object**: `object/read`, then `object/write`, before any read (including before `images.frontier(imageId)`). A caller without either learns nothing, including whether the Project exists.
+3. **Frontier capture & every record the files select that RESOLVE or the Image service reads**: RESOLVE first captures `expectedFrontier = await images.frontier(imageId)`, then demands `object/read` before every read, in rounds. Members are resolved in key order.
    - A CodeArtifact member: one round of the record at every artifact id the member names and at
      every dependency id those artifacts name, in the member or outside it. RESOLVE reads the
      artifact ids. The dependency ids are read by the Image service, which validates each
@@ -120,9 +112,19 @@ nothing. It remains the trusted-host path.
    below).
 5. **Every new or changed edge to a record the import does not create, other than the four
    fixed-position Project-representation edges**: `object/edge-write` on the target, in canonical
-   order, after the write demands and before the first write (see "Edges" and "Edges of the
+   order, after the write demands and before creation admission (see "Edges" and "Edges of the
    Project representation").
-6. **APPLY.**
+6. **Every freshly created record in the planned publication**: `project/materialize`
+   (`PROJECT_MATERIALIZE_OPERATION`) on `projectMaterializeResource(imageId, projectId, kind,
+   {representation?})` via `requireProjectMaterializations` (`src/project/object-demands.js`),
+   deduplicated and sorted canonically per distinct `(kind, representation?)` across the closed
+   durable record-kind vocabulary (`shape`, `object`, `code-artifact` with its exact
+   `representation`, `lexical-environment`, `block`), before APPLY. Every `{insert}` in the
+   atomic change list — owner-allocated and caller-selected alike, Project representation records
+   when created included — requires `project/materialize`; updates to existing records are
+   governed by `object/write` and require no `project/materialize`.
+7. **APPLY**: pre-flight version check of any cross-Image records read during RESOLVE, then ONE
+   atomic `GraphImageService.publishRecordChangesAtFrontier(imageId, changes, expectedFrontier)`.
 
 One refused demand at any step refuses the import. Nothing has been written at that point and
 nothing is returned. A record whose read demand was refused has not been read.
@@ -212,31 +214,35 @@ representation. They are destinations like any other, under `object/read` and `o
 
 ### Allocating a new id
 
-One helper decides whether an id is owner-allocated or caller-selected: `allocateRecordId` in
-`src/project/object-demands.js`. The plan's `mint` calls it for both minting sites. An
-owner-allocated id is left out of the demands only under four conditions:
+The single canonical allocator `createCanonicalRecordAllocator` in `src/project/object-demands.js`
+(beads `lagrange-images-0pw6`, `lagrange-images-1q19`) decides whether a minted id is
+owner-allocated or caller-selected, enforces the structural reserved-namespace boundary (refusing
+any id containing `/` or starting with `~`, plus ill-formed Unicode and session duplicates), and
+tracks allocated ids for insert-only publication and safe static collision translation
+(`OwnerAllocationCollisionError` via `translateOwnerAllocationCollision`). The plan's `mint`
+calls it for both minting sites (using an unreserved `<spec.id>@` prefix when `spec.id` is
+unreserved and an unprefixed opaque UUID otherwise). An owner-allocated id is left out of
+id-scoped `object/read`/`object/write` demands only under four conditions (while creation still
+requires `project/materialize`):
 
-1. **Trusted composition.** The UUID comes from `getDefaultCryptoProvider()`, the provider the
-   host installed. A `crypto` that is passed to the seam is the caller's, whatever object it is,
-   the installed default provider's own object included. It never has allocator status: every id
-   minted from it is caller-selected, demanded with `object/read` when it is minted (before
-   anything inspects it) and with `object/write` with the other writes.
-2. **Fresh.** The UUID is drawn at RESOLVE time for this record. A file can put a prefix before
-   it (`<id>@`), and cannot fix the UUID.
-3. **Insert-only.** The two minting sites store the record with `putCodeArtifact` and
-   `createRecords`, which create and never update.
-4. **Safe collision handling.** RESOLVE reads the record at every owner-allocated id. If one is
-   there the import is refused before any write, with a message that names neither the id nor
-   anything about the occupant. If another writer takes an owner-allocated id between RESOLVE and
-   APPLY, `applyImportPlan` translates the backend `VersionConflictError` into a static refusal
-   naming neither the id nor the occupant's version (with no `cause`); because APPLY is not
-   atomic (bead `lagrange-images-7pe2`), writes made before the collision remain stored, and the
-   refusal says so.
+1. **Trusted composition.** `ownerAllocated` is true ONLY when the caller passed NO `crypto`
+   (`crypto === undefined || crypto === null`), resolving `getDefaultCryptoProvider()`. Any
+   caller-supplied `crypto` — including the installed default provider's own object — produces
+   `ownerAllocated: false`: every id minted from it is caller-selected, demanded with `object/read`
+   when minted and with `object/write` before APPLY.
+2. **Fresh & unreserved.** Every minted id is well-formed Unicode, free of `/` and leading `~`,
+   and unique within the allocator session.
+3. **Insert-only.** Both minting sites produce `{insert}` changes in the atomic publication and
+   never update an existing record.
+4. **Safe collision handling.** RESOLVE checks every owner-allocated id and refuses occupied ids
+   with `OwnerAllocationCollisionError` (no id, no collection, no version, no `cause`) before any
+   write. If another writer mutates `imageId` between RESOLVE and APPLY, `publishRecordChangesAtFrontier`
+   atomically rejects with `StreamRevisionConflictError` and zero writes; if an in-transaction
+   `VersionConflictError` hits an owner-allocated id, `applyImportPlan` translates it through
+   `translateOwnerAllocationCollision` to `OwnerAllocationCollisionError` with zero writes.
 
-The managed upgrade (`src/project/managed-installation.js`) is not changed by this decision. On
-main it demands `object/read` and `object/write` on every id of its batch whatever provider minted
-it. Reconciling the two seams to this one rule, through this helper, is bead
-`lagrange-images-1q19`.
+Both `src/project/file-projection.js` and `src/project/managed-installation.js` now share this
+single canonical allocator owner (`lagrange-images-1q19`).
 
 ### Edges
 
@@ -348,40 +354,32 @@ an id before it reads or writes there when this Project does not already link it
 
 ### Edges to records the import creates
 
-An edge whose target the same import creates is classified `created` and is not demanded. ADR 0067
-exempts an edge to a fresh object only inside the transaction that creates the object. APPLY is a
-sequence of separate writes, not one publication, so this import does not meet that condition and
-does not claim that exemption. The behaviour is kept for now and blocks the pull request leaving
-draft (see "What blocks leaving draft"). The exemption becomes valid when APPLY publishes the
-plan's writes as one atomic publication through the owner of bead `lagrange-images-7pe2`
-(`publishRecordChangesAtFrontier`, PR #419, not merged and not used here). `applyImportPlan`
-takes the plan's one list of writes, so that change replaces that function and nothing else.
+An edge whose target is a genuinely new record created in THIS SAME atomic publication
+(`!before` and inserted in `changes`, independently admitted by `project/materialize`) is
+classified `created` and is not demanded with `object/edge-write`, meeting ADR 0067's exact
+condition because `applyImportPlan` publishes the entire plan in ONE atomic
+`GraphImageService.publishRecordChangesAtFrontier` transaction (ADR 0109). An edge to any
+pre-existing record (even one targeted by a colliding insert) is NOT classified `created` and
+still requires `object/edge-write`.
 
-### Creation
+### Creation (`project/materialize`)
 
-Allocating an id, creating a record, storing an edge and executing code are four different
-authorities (the owner, 2026-12-12). This import demands nothing for creation as such. A record
-created at an id the caller's files select is under `object/write` on that id, as approved on
-2026-12-11. A record created at an id the default provider allocated is under no demand of its
-own. Neither demand looks at the kind of the record, and a bundle can hold a Block or a
-CodeArtifact.
+Allocating an id, creating a record, storing an edge and executing code are four distinct
+authorities. `src/project/object-demands.js` defines the bounded heterogeneous creation contract:
 
-No operation is added here. The contract for it, a bounded heterogeneous Project materialization,
-is being designed separately (ADR 0046, ADR 0062, ADR 0067, ADR 0074); `object/write` on the
-Project object is not widened and the class-scoped `object/create` is not generalized. What this
-decision adds is the place for the demand: RESOLVE returns `creations`, one entry per record the
-import creates, with its image id, object id, kind and `executable` (true for a Block and a
-CodeArtifact). `importManifestIntoImage` hands it to `admitCreations` after the edge demands and
-before APPLY. Both callers pass a function that does nothing. The same list decides which edges
-are classified `created`.
+- Operation: `PROJECT_MATERIALIZE_OPERATION = 'project/materialize'`
+- Closed record-kind vocabulary: `PROJECT_MATERIALIZE_RECORD_KINDS = ['shape', 'object', 'code-artifact', 'lexical-environment', 'block']`
+- Injective resource encoder/decoder: `projectMaterializeResource(imageId, projectId, kind, {representation?})` and exact inverse `parseProjectMaterializeResource(resource)`, encoded as 3 dot-separated strict base64url parts for `shape`/`object`/`lexical-environment`/`block` and 4 parts for `code-artifact` (requiring a non-empty well-formed `representation`, forbidden for the other 4 kinds), rejecting `/member/` in `projectId` via `projectObjectId` and pairwise disjoint from `imageResource` (1 part) and `objectResource` (2 parts).
+- Enforcer: `requireProjectMaterializations(require, {imageId, projectId, entries})`, deduplicating and sorting canonically, building all resources before the first demand, and calling `invokeRequireSynchronously`.
 
-The import evaluates no code. It stores a Block and a CodeArtifact as records. Witness ("the
-import stores executable definitions and evaluates none"): a member whose closure holds a Block
-and its CodeArtifact is imported into an empty Image of a runtime whose executor, invocation
-service, compilation service, code executor and compiler registries, dispatchers, foreign
-runtimes and toolchains have every method tapped; the import makes no call to any of them.
-Control: the stored Block is then invoked and executed through the same runtime, returns its
-result, and the tap records the calls.
+Every `{insert}` in the planned publication — including owner-allocated records and Project
+representation records when created — requires `project/materialize` before APPLY (zero hidden
+creation exemptions). Updating an existing record requires `object/write`, not
+`project/materialize`. Allocation alone never conveys creation authority.
+
+The import evaluates no code: inert Blocks and CodeArtifacts are materialized under
+`project/materialize` with zero execute grants (`block/execute`, `project-test/execute`,
+`common-lisp-program/execute`) and zero evaluator, invocation, compiler or dispatcher calls.
 
 ### The owner's decisions
 
@@ -519,85 +517,26 @@ tap the storage backend, so they see the reads the Image service makes for itsel
 - The writes made are the plan's writes and no others.
 - A caller holding every demanded grant gets the result the unauthorised import gives.
 
-### What blocks leaving draft
+### Draft blockers resolved
 
-1. **No creation demand.** The import creates records, of any kind a bundle can hold, Blocks and
-   CodeArtifacts included, under `object/write` on the id when the files select it and under no
-   demand of their own when the default provider allocated it. The owner's rule is that creation
-   is explicitly authorized. The operation is not designed yet; `creations` and `admitCreations`
-   are where it attaches.
-2. **Edges to records the import creates are not demanded**, and the only rule that would exempt
-   them (ADR 0067) needs the creation and the edge in one atomic publication.
-3. **APPLY is not atomic** (first item below). Item 2 is resolved by publishing the plan through
-   the owner of bead `lagrange-images-7pe2`.
+All three prior draft blockers are resolved:
 
-### Not established
+1. **Bounded creation authority (`project/materialize`)**: implemented in `src/project/object-demands.js` and enforced uniformly for every freshly created record in `authorizedImportProjectFileProjection` before APPLY.
+2. **Atomic APPLY (`publishRecordChangesAtFrontier`)**: implemented via ADR 0109's single conditional publication owner in `src/image/graph-image-service.js`, binding the entire plan to RESOLVE's `expectedFrontier` and every updated record's `_version`.
+3. **Fresh-target `object/edge-write` exemption**: now applies strictly to `project/materialize`-admitted fresh creations committed atomically in the same `publishRecordChangesAtFrontier` transaction (ADR 0067).
 
-- **APPLY is not atomic.** It is a sequence of separate storage writes. A storage failure, another
-  writer after the first write, or a write the Image service refuses (a dependency the caller may
-  read that is not a CodeArtifact) can leave part of an import applied. Same class as bead
-  `lagrange-images-7pe2`.
-- **The plan is not bound to the Image state it was made from.** An update of an existing record is
-  conditional on the version RESOLVE observed, and a Shape, a CodeArtifact and a `createRecords`
-  batch are insert-only, so those writes fail if their own record changed. A change to a record the
-  plan only read is not detected, and the first write of a new member record is unconditional, as
-  it was before.
-- **No convergence at APPLY.** Called directly, `createProject` and `ensureShape` adopt an identical
-  record that a concurrent writer created first. RESOLVE makes that decision against the plan; at
-  APPLY a lost insert surfaces as the storage conflict of that write. A second import resolves
-  again and converges.
-- **What the Project object's indexed part names is read as its member records, whatever it is.**
-  The working-state owner reads each indexed reference by object id and does not check that the
-  record is a member record of this Project. If the indexed part of a Project object names another
-  Project's member record, the import reads it with no demand and returns its key, role and target
-  in `removedMemberKeys` and the descriptor; if the import rewrites such a record, the Image
-  service reads the Shape it names. This import no longer lets a file write the Project object or
-  a member record of the Project (see "Destinations a file cannot select"), so it cannot put such
-  a reference there. A reference put there by another seam is still read (bead
-  `lagrange-images-ij3q`). The check belongs to the Project working-state owner.
-- **The representation records tell a caller whether the Image holds a Project.** They are read
-  with no demand. A caller holding the grants on its own Project is asked for `object/write` on
-  them only when they are missing, and gets a conflict if one differs from the module's.
-- **No creation authority.** See "What blocks leaving draft", item 1.
-- **Edge kinds no witness executes.** The classification is one rule over
-  `positionedReferencesOfRecord` / `addedReferencesOfRecord` (`src/graph/references.js`), whose
-  equivalence with `referencesOfRecord` across all 11 structural positions and multiset rule are
-  proven by `test/record-reference-positions.test.js`. The end-to-end import witnesses in
-  `test/file-projection-import-authority.test.js` execute it for an object's Shape, behavior and
-  slot references, a CodeArtifact's dependency and `derivedFrom`, a Block's `code` and
-  `environment`, a LexicalEnvironment's `parent` and `binding`, a member record's target, and the
-  Project object's namespace and links. Only an `indexed` reference of a non-Project bundle object
-  and a `content` reference of a CodeArtifact are covered by the unit rule without an end-to-end
-  import witness.
-- **`creations` is not visible outside the module.** Its use for the `created` classification is
-  witnessed. Its `kind` and `executable` fields have no consumer yet and no witness.
-- **A collision that arises after RESOLVE.** If another writer takes a default-allocated id
-  between RESOLVE's check and the insert, `applyImportPlan` translates the backend
-  `VersionConflictError` into the static refusal naming neither the id nor the occupant's version
-  (with no `cause`), but earlier writes of the plan stay applied because APPLY is not atomic
-  (bead `lagrange-images-7pe2`).
-- **A Project that reaches itself.** If a member's closure holds this Project's own object or
-  member records (two Projects that name each other as subprojects), an import of that member in
-  place is refused unless those records are identical to what the plan holds.
-- **Member record ids are not collision-free.** `project/<projectId>/member/<key>` joins two ids
-  that may both contain `/`, so a member record id of one Project can equal a record id of
-  another. `projectMemberKeyIsUnambiguous` (`src/project/working-state.js`) now causes the import
-  to refuse any manifest key whose derived id splits in more than one way (so it can never be
-  another Project's member record id). A derived id can still equal the Project object id of a
-  Project named `<projectId>/member/<key>`; the import demands `object/read` on such an id before
-  reading it when the Project does not link it, and `object/write` before writing it. The id
-  scheme itself belongs to the Project working-state owner and is unchanged.
-- **Not every demand is in a round.** A member record id of a new key and a revision id are
-  demanded alone, where the import reaches them.
-- **A planned record is the write's input.** A later RESOLVE step sees a record the plan holds as
-  the fields the write was given, not as storage will normalize them. See the third difference
-  under Consequences.
+### Not established / honest boundaries
+
+- **Images with peer topology are refused.** `publishRecordChangesAtFrontier` (ADR 0109) requires a local Image with no peer topology.
+- **Cross-Image dependencies are pre-flight checked, not multi-Image atomic.** Single-Image frontier binding is atomic via `publishRecordChangesAtFrontier`; when RESOLVE reads records in another Image (`depImageId !== imageId`), `applyImportPlan` re-checks their `_version` immediately before publication and refuses drift with zero writes, because no multi-Image atomic transaction lock exists.
+- **No convergence at APPLY.** Called directly, `createProject` and `ensureShape` adopt an identical record that a concurrent writer created first. RESOLVE makes that decision against the plan; at APPLY a concurrent change surfaces as `StreamRevisionConflictError` / `VersionConflictError` with zero writes, and a second import resolves again and converges.
+- **The representation records tell a caller whether the Image holds a Project.** They are read under the Project grant. A caller holding the grants on its own Project is asked for `object/write` and `project/materialize` on them only when they are missing, and gets a conflict if one differs from the module's.
+- **Edge kinds no witness executes.** The classification is one rule over `positionedReferencesOfRecord` / `addedReferencesOfRecord` (`src/graph/references.js`), proven across all 11 structural positions by `test/record-reference-positions.test.js`. Only an `indexed` reference of a non-Project bundle object and a `content` reference of a CodeArtifact are covered by the unit rule without an end-to-end import witness.
+- **A Project that reaches itself.** If a member's closure holds this Project's own object or member records (two Projects that name each other as subprojects), an import of that member in place is refused unless those records are identical to what the plan holds.
+- **Not every demand is in a round.** A member record id of a new key and a revision id are demanded alone, where the import reaches them.
+- **A planned record is the write's input.** A later RESOLVE step sees a record the plan holds as the fields the write was given, not as storage will normalize them.
 - **The put-time listing is by hand** (see "What a planned write makes the Image service read").
-  That a bundle record of kind LexicalEnvironment or Block cannot name a parent, code or
-  environment outside the bundle follows from the graph-bundle owner's one token check, which was
-  read; the witness executes it for an Object's Shape and slot.
-- **Backend.** The witnesses run through the public seam on the mock backend. No real Lagrange
-  lane covers this seam.
+- **Backend.** The witnesses run through the public seam on the mock backend. Real Lagrange overlapping publication isolation is proven for `publishRecordChangesAtFrontier` by `fixtures/record-publication-overlap-scenario.js` (ADR 0109); no separate real Lagrange lane covers `file-projection.js`.
 
 ## Consequences
 
@@ -766,3 +705,15 @@ verified identical before and after:
 Not falsified by a witness: the plan's handling of versions between its own writes is exercised
 only by the imports that create a Project and add members (`test/project-file-projection.test.js`,
 the import into an empty Image and the demand-rounds witness), not by a removal.
+
+### Sixth round, `project/materialize`, canonical allocation, and atomic `publishRecordChangesAtFrontier` APPLY (47 tests in `file-projection-import-authority.test.js`, plus 50 tests in `authority-resource-injectivity.test.js`)
+
+Run after backing up `src/project/file-projection.js` and `src/project/object-demands.js` to `/tmp/wnxa-step23-mut/` and verifying byte-identical SHA-256 after restore:
+
+| guard removed | red | witnesses that went red |
+| --- | --- | --- |
+| drop `requireProjectMaterializations` (`admitCreations: () => {}`) | 4 | demand rounds; unmapped bundle (allocation alone is not creation authority); `project/materialize` per distinct `(kind, representation?)`; fresh-target edge exemption requires `project/materialize` |
+| omit CodeArtifact `representation` from `projectMaterializeResource` (3 parts instead of 4) | 3 | `projectMaterializeResource (code-artifact representation)` injectivity; `projectMaterializeResource`/`parseProjectMaterializeResource` round-trip; `project/materialize` per distinct `(kind, representation?)` |
+| ignore RESOLVE-time `expectedFrontier` (read `images.frontier(imageId)` at APPLY time) | 1 | stale plan protection (non-mutated record in `imageId` mutated between RESOLVE and APPLY) |
+| drop cross-Image dependency version re-check in `applyImportPlan` | 1 | stale plan protection (cross-Image dependency mutated between RESOLVE and APPLY) |
+| bypass `publishRecordChangesAtFrontier` (separate per-record puts) | 15 | atomic APPLY mid-transaction failure, stale plan protection, default-allocated race, demand rounds, batch/control/materialization witnesses |

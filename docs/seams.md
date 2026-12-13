@@ -623,6 +623,7 @@ Not representations — these appear inside artifact content as an `abi` or cont
 | `cuis-runtime-definition/v0`, `cuis-build/v0` | artifact content contracts |
 | `authority-grant/v0` | exact-match `{operation, resource}` grants; execution-time only, never durable |
 | `object-resource/v0` | injective authority resource name for an object; build only via `objectResource()` |
+| `project-materialize-resource/v0` | injective authority resource name for bounded Project creation (`project/materialize`, ADR 0110) over the closed durable record-kind vocabulary (`shape`, `object`, `code-artifact` with exact `representation`, `lexical-environment`, `block`); build only via `projectMaterializeResource()` |
 | `smalltalk-method-position-resource/v0` | injective authority resource for one logical `{imageId, Class/Metaclass, selector}` position; build only via `smalltalkMethodPositionResource()` and use with `smalltalk-method/read` |
 | `object-version/v0` | opaque object-scoped optimistic-concurrency token; build only via `objectVersionToken()` |
 | `interface-composite/v0` | schema-directed envelope carrying one composite InterfaceValue as bytes; undecodable without the declared interface type. The Component lane unpacks it; the foreign-runtime lane carries the payload alone, with the host owning the header |
