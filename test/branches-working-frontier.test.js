@@ -480,7 +480,9 @@ test('authorized branch operations enforce no-existence-oracle authority orderin
       name: 'alpha',
       require: () => {},
     })).versionToken,
-    require: (op, res) => mergeChecks.push({op, res}),
+    require: (op, res) => {
+      mergeChecks.push({op, res});
+    },
   });
   assert.deepEqual(mergeChecks, [
     {op: OBJECT_WRITE_OPERATION, res: objectResource(IMAGE_ID, branchObjectId('alpha'))},
@@ -492,7 +494,9 @@ test('authorized branch operations enforce no-existence-oracle authority orderin
     imageId: IMAGE_ID,
     baseBranch: 'main',
     targetBranch: 'alpha',
-    require: (op, res) => diffChecks.push({op, res}),
+    require: (op, res) => {
+      diffChecks.push({op, res});
+    },
   });
   assert.equal(diffRes.identical, true);
   // Two branch heads, then the history of the one Image (ADR 0107).
@@ -505,7 +509,9 @@ test('authorized branch operations enforce no-existence-oracle authority orderin
     projectId: 'p1',
     leftBranch: 'main',
     rightBranch: 'alpha',
-    require: (op, res) => projChecks.push({op, res}),
+    require: (op, res) => {
+      projChecks.push({op, res});
+    },
   });
   assert.equal(projDiffRes.identical, true);
   assert.ok(
@@ -518,7 +524,9 @@ test('authorized branch operations enforce no-existence-oracle authority orderin
     imageId: IMAGE_ID,
     sourceBranch: 'alpha',
     targetBranch: 'main',
-    require: (op, res) => authMergeChecks.push({op, res}),
+    require: (op, res) => {
+      authMergeChecks.push({op, res});
+    },
   });
   assert.equal(authMergeRes.clean, true);
   assert.ok(

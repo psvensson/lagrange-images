@@ -123,13 +123,17 @@ import {
 
 // Witnesses for bead lagrange-images-kgip:
 // Every authorized seam, callable binding, host-import provider, foreign-runtime transport, and
-// ActivationExecutor must enforce the single synchronous `require(demand)` admission contract
-// owned by `src/authority/authority-service.js`:
-//   - an `async` callback, or any callback returning a Promise (rejected or resolved) or custom
-//     thenable, is refused fail-closed with `TypeError` (or the seam's `TypeError` input subclass);
-//   - zero side effects, zero reads, zero leaked events, zero unhandled promise rejections;
+// ActivationExecutor must enforce the single synchronous, void-returning `require(demand)`
+// admission contract owned by `src/authority/authority-service.js`:
+//   - normal return of `undefined` admits;
+//   - synchronous throw refuses;
+//   - async functions, sync/async generator functions, and ANY non-`undefined` return value
+//     (native Promise, generator, async generator, custom thenable, boolean/number/object/null)
+//     are refused fail-closed with `TypeError` (or the seam's `TypeError` input subclass);
+//   - arbitrary custom thenable `.then` methods are NEVER invoked;
+//   - genuine native rejected Promises are marked handled so zero `unhandledRejection` events leak;
 //   - positive controls: synchronous throwing `require` refuses with `AuthorityError`, and
-//     synchronous valid `require` (including `(d) => demands.push(d)` returning a number) succeeds.
+//     synchronous void-returning `require` (`result === undefined`) admits.
 
 const unhandledRejections = [];
 const onUnhandledRejection = (reason) => {
@@ -160,8 +164,8 @@ async function assertNoUnhandledRejections(context = '') {
   );
 }
 
-// The four asynchronous / thenable refusal modes every seam family must reject.
-function asyncRequireVariants() {
+// Functions rejected upfront by `assertSynchronousRequire` before invocation (even at 0 demands).
+function upfrontRejectedRequireVariants() {
   return [
     {
       label: 'async function throwing AuthorityError',
@@ -170,23 +174,77 @@ function asyncRequireVariants() {
       },
     },
     {
-      label: 'sync function returning rejected Promise',
+      label: 'sync generator function throwing AuthorityError',
+      require: function* (demand) {
+        throw new AuthorityError(`sync generator denied: ${demand?.operation} on ${demand?.resource}`, demand ?? {});
+      },
+    },
+    {
+      label: 'async generator function throwing AuthorityError',
+      require: async function* (demand) {
+        throw new AuthorityError(`async generator denied: ${demand?.operation} on ${demand?.resource}`, demand ?? {});
+      },
+    },
+  ];
+}
+
+// Ordinary synchronous functions whose non-`undefined` return value is rejected by
+// `assertSynchronousRequireResult`.
+function resultRejectedRequireVariants() {
+  return [
+    {
+      label: 'sync function returning rejected native Promise',
       require: (demand) => Promise.reject(
         new AuthorityError(`rejected promise: ${demand?.operation} on ${demand?.resource}`, demand ?? {}),
       ),
     },
     {
-      label: 'sync function returning resolved Promise',
+      label: 'sync function returning resolved native Promise',
       require: () => Promise.resolve(undefined),
     },
     {
-      label: 'sync function returning custom thenable',
-      require: (demand) => ({
-        then(_resolve, reject) {
-          reject(new AuthorityError(`custom thenable: ${demand?.operation} on ${demand?.resource}`, demand ?? {}));
+      label: 'sync function returning custom thenable (then must never be invoked)',
+      require: () => ({
+        then() {
+          throw new Error('custom thenable .then must never be invoked');
         },
       }),
     },
+    {
+      label: 'sync function returning sync generator object',
+      require: (demand) => (function* () {
+        throw new AuthorityError(`wrapped sync generator: ${demand?.operation}`, demand ?? {});
+      })(),
+    },
+    {
+      label: 'sync function returning async generator object',
+      require: (demand) => (async function* () {
+        throw new AuthorityError(`wrapped async generator: ${demand?.operation}`, demand ?? {});
+      })(),
+    },
+    {
+      label: 'sync function returning boolean true',
+      require: () => true,
+    },
+    {
+      label: 'sync function returning number 1',
+      require: () => 1,
+    },
+    {
+      label: 'sync function returning plain object',
+      require: () => ({}),
+    },
+    {
+      label: 'sync function returning null',
+      require: () => null,
+    },
+  ];
+}
+
+function asyncRequireVariants() {
+  return [
+    ...upfrontRejectedRequireVariants(),
+    ...resultRejectedRequireVariants(),
   ];
 }
 
@@ -196,6 +254,12 @@ function twoArgThenableVariants() {
       label: '2-arg async function',
       require: async (operation, resource) => {
         throw new AuthorityError(`async 2-arg denied: ${operation} on ${resource}`, {operation, resource});
+      },
+    },
+    {
+      label: '2-arg sync generator function',
+      require: function* (operation, resource) {
+        throw new AuthorityError(`gen 2-arg denied: ${operation} on ${resource}`, {operation, resource});
       },
     },
     {
@@ -211,10 +275,20 @@ function twoArgThenableVariants() {
     {
       label: '2-arg sync function returning custom thenable',
       require: (_operation, _resource) => ({
-        then(_resolve, reject) {
-          reject(new AuthorityError('custom 2-arg thenable'));
+        then() {
+          throw new Error('custom 2-arg thenable .then must never be invoked');
         },
       }),
+    },
+    {
+      label: '2-arg sync function returning generator object',
+      require: (operation, resource) => (function* () {
+        throw new AuthorityError(`wrapped gen 2-arg: ${operation} on ${resource}`, {operation, resource});
+      })(),
+    },
+    {
+      label: '2-arg sync function returning non-undefined primitive',
+      require: (_operation, _resource) => true,
     },
   ];
 }
@@ -226,6 +300,14 @@ function customAsyncAuthorityVariants() {
       authority: {
         async require(_context, demand) {
           throw new AuthorityError(`async authority.require: ${demand?.operation}`, demand ?? {});
+        },
+      },
+    },
+    {
+      label: '{authority, authorityContext} with generator authority.require',
+      authority: {
+        *require(_context, demand) {
+          throw new AuthorityError(`generator authority.require: ${demand?.operation}`, demand ?? {});
         },
       },
     },
@@ -250,10 +332,18 @@ function customAsyncAuthorityVariants() {
       authority: {
         require() {
           return {
-            then(_resolve, reject) {
-              reject(new AuthorityError('thenable authority.require'));
+            then() {
+              throw new Error('custom authority.require thenable .then must never be invoked');
             },
           };
+        },
+      },
+    },
+    {
+      label: '{authority, authorityContext} returning non-undefined value',
+      authority: {
+        require() {
+          return 1;
         },
       },
     },
@@ -269,9 +359,10 @@ function syncDeny(demand) {
 
 function makeAllowRecorder() {
   const demands = [];
-  // Intentionally returns a number (Array.prototype.push return value) to prove
-  // non-thenable synchronous return values remain accepted.
-  const require = (demand) => demands.push(demand);
+  // Strictly void-returning (`undefined`) per the synchronous admission contract.
+  const require = (demand) => {
+    demands.push(demand);
+  };
   require.demands = demands;
   return require;
 }
@@ -320,21 +411,26 @@ test('owner contract: assertSynchronousRequire, assertSynchronousRequireResult, 
     assert.throws(() => invokeRequireSynchronously(bad, {operation: 'a', resource: 'b'}, 'unit'), TypeError);
   }
 
-  // AsyncFunction and AsyncGeneratorFunction rejected upfront without invocation
+  // AsyncFunction, GeneratorFunction, and AsyncGeneratorFunction rejected upfront without invocation
   let invoked = false;
   const asyncFn = async () => {
     invoked = true;
   };
+  const syncGen = function* () {
+    invoked = true;
+    throw new AuthorityError('sync generator body');
+  };
   const asyncGen = async function* () {
     invoked = true;
-    yield 1;
+    throw new AuthorityError('async generator body');
   };
-  assert.throws(() => assertSynchronousRequire(asyncFn, 'unit'), TypeError);
-  assert.throws(() => invokeRequireSynchronously(asyncFn, {operation: 'a', resource: 'b'}, 'unit'), TypeError);
-  assert.throws(() => assertSynchronousRequire(asyncGen, 'unit'), TypeError);
-  assert.equal(invoked, false, 'async require must never even be invoked');
+  for (const fn of [asyncFn, syncGen, asyncGen]) {
+    assert.throws(() => assertSynchronousRequire(fn, 'unit'), TypeError);
+    assert.throws(() => invokeRequireSynchronously(fn, {operation: 'a', resource: 'b'}, 'unit'), TypeError);
+  }
+  assert.equal(invoked, false, 'async and generator require callbacks must never be invoked');
 
-  // All Promise / thenable return shapes rejected
+  // Wrapped sync/async generators, Promises, thenables, and all non-undefined return shapes rejected
   for (const {label, require} of asyncRequireVariants()) {
     assert.throws(
       () => invokeRequireSynchronously(require, {operation: OBJECT_READ_OPERATION, resource: objectResource('img', 'o')}, 'unit'),
@@ -343,42 +439,84 @@ test('owner contract: assertSynchronousRequire, assertSynchronousRequireResult, 
     );
   }
 
-  // Mutating `.then` getter is read ONCE so it cannot hide on a second read
-  let getterReads = 0;
-  const trickyThenable = {
-    get then() {
-      getterReads += 1;
-      return getterReads === 1 ? (_res, rej) => rej(new Error('first-only')) : undefined;
-    },
-  };
-  assert.throws(() => assertSynchronousRequireResult(trickyThenable, 'unit'), TypeError);
-  assert.equal(getterReads, 1, 'must read .then exactly once');
-
-  // Throwing `.then` getter fails closed
-  const throwingGetter = {
-    get then() {
-      throw new RangeError('getter exploded');
-    },
-  };
-  assert.throws(() => assertSynchronousRequireResult(throwingGetter, 'unit'), RangeError);
-
-  // Hostile `.then()` that throws when called still refuses with TypeError
-  const hostileThen = {
+  // Custom thenable `.then` MUST NEVER be invoked (neither read nor called)
+  let thenInvoked = false;
+  const customThenable = {
     then() {
-      throw new Error('hostile then');
+      thenInvoked = true;
+      return Promise.reject(new Error('trap'));
     },
   };
-  assert.throws(() => assertSynchronousRequireResult(hostileThen, 'unit'), TypeError);
+  assert.throws(() => assertSynchronousRequireResult(customThenable, 'unit'), TypeError);
+  assert.equal(thenInvoked, false, 'custom thenable .then must never be invoked');
 
-  // Custom ErrorClass option works for both upfront and result checks
+  let getterInvoked = false;
+  const getterThenable = {
+    get then() {
+      getterInvoked = true;
+      return () => {};
+    },
+  };
+  assert.throws(() => assertSynchronousRequireResult(getterThenable, 'unit'), TypeError);
+  assert.equal(getterInvoked, false, 'custom thenable .then getter must never be accessed');
+
+  // Promise subclass and Promise with own `.then` or own `constructor` MUST NOT execute user code
+  class SubPromise extends Promise {
+    then(onFulfilled, onRejected) {
+      thenInvoked = true;
+      return super.then(onFulfilled, onRejected);
+    }
+  }
+  const subPromise = new SubPromise((resolve) => resolve(undefined));
+  assert.throws(() => assertSynchronousRequireResult(subPromise, 'unit'), TypeError);
+  assert.equal(thenInvoked, false, 'Promise subclass .then must never be invoked');
+
+  const patchedThen = Promise.resolve(undefined);
+  Object.defineProperty(patchedThen, 'then', {
+    value() {
+      thenInvoked = true;
+    },
+  });
+  assert.throws(() => assertSynchronousRequireResult(patchedThen, 'unit'), TypeError);
+  assert.equal(thenInvoked, false, 'Promise with own .then must never have it invoked');
+
+  const patchedCtor = Promise.resolve(undefined);
+  let ctorAccessed = false;
+  Object.defineProperty(patchedCtor, 'constructor', {
+    get() {
+      ctorAccessed = true;
+      return Promise;
+    },
+  });
+  assert.throws(() => assertSynchronousRequireResult(patchedCtor, 'unit'), TypeError);
+  assert.equal(ctorAccessed, false, 'Promise with own constructor must never have it accessed');
+
+  // All malformed non-undefined admission results rejected
+  for (const invalidResult of [null, true, false, 0, 1, 42, 'ok', {}, [], () => {}, {then: 123}]) {
+    assert.throws(() => assertSynchronousRequireResult(invalidResult, 'unit'), TypeError);
+  }
+  const accidentalPush = [];
+  assert.throws(
+    () => invokeRequireSynchronously((d) => accidentalPush.push(d), {operation: 'a', resource: 'b'}, 'unit'),
+    TypeError,
+    'returning Array.push count (non-undefined) must be refused',
+  );
+
+  // Custom ErrorClass option works for both upfront (async & generator) and result checks
   class CustomInputError extends TypeError {}
   assert.throws(() => assertSynchronousRequire(async () => {}, 'unit', {ErrorClass: CustomInputError}), CustomInputError);
+  assert.throws(() => assertSynchronousRequire(function* () {}, 'unit', {ErrorClass: CustomInputError}), CustomInputError);
+  assert.throws(() => assertSynchronousRequire(async function* () {}, 'unit', {ErrorClass: CustomInputError}), CustomInputError);
   assert.throws(
     () => invokeRequireSynchronously(() => Promise.resolve(), {operation: 'a', resource: 'b'}, 'unit', {ErrorClass: CustomInputError}),
     CustomInputError,
   );
+  assert.throws(
+    () => invokeRequireSynchronously(() => true, {operation: 'a', resource: 'b'}, 'unit', {ErrorClass: CustomInputError}),
+    CustomInputError,
+  );
 
-  // Positive controls: synchronous throw propagates AuthorityError; non-thenable returns accepted
+  // Positive controls: synchronous throw propagates AuthorityError; void return (`undefined`) admits
   assert.throws(
     () => invokeRequireSynchronously(syncDeny, {operation: 'a', resource: 'b'}, 'unit'),
     AuthorityError,
@@ -387,10 +525,7 @@ test('owner contract: assertSynchronousRequire, assertSynchronousRequireResult, 
   const ret = invokeRequireSynchronously(recorder, {operation: 'a', resource: 'b'}, 'unit');
   assert.equal(ret, undefined, 'invokeRequireSynchronously always returns undefined');
   assert.equal(recorder.demands.length, 1);
-
-  for (const nonThenable of [undefined, null, true, false, 0, 42, 'ok', {}, [], () => {}, {then: 123}]) {
-    assert.equal(assertSynchronousRequireResult(nonThenable, 'unit'), undefined);
-  }
+  assert.equal(assertSynchronousRequireResult(undefined, 'unit'), undefined);
 
   await assertNoUnhandledRejections('owner unit tests');
 });
@@ -785,12 +920,14 @@ test('callable seams: all 7 image bindings enforce synchronous require with zero
       'obs-page',
       obsTypes,
     );
-    // Live-follow with 0 candidates still rejects async function upfront!
-    await assert.rejects(
-      () => invokeDirect(obs, [textValue('')], async () => { throw new AuthorityError('async'); }),
-      TypeError,
-      'observation binding must reject async require even with zero candidate events',
-    );
+    // Live-follow with 0 candidates still rejects async / generator functions upfront!
+    for (const {label, require} of upfrontRejectedRequireVariants()) {
+      await assert.rejects(
+        () => invokeDirect(obs, [textValue('')], require),
+        TypeError,
+        `observation binding must reject ${label} even with zero candidate events`,
+      );
+    }
     await runtime.images.putObject('demo', {
       id: 'item-1',
       shape: objectRef('demo', shape.id),
@@ -914,15 +1051,16 @@ test('callable seams: ComponentHostImportRegistry, image-resource-provider, and 
         },
       }), policy);
 
-      // Async function rejected upfront at create()
-      await assert.rejects(
-        () => registry.create('demo:host/check', {
-          require: async () => { throw new AuthorityError('async'); },
-        }),
-        TypeError,
-      );
-      // Returning Promise / thenable rejected when provider invokes scoped require
-      for (const {label, require} of asyncRequireVariants().slice(1)) {
+      // Async and generator functions rejected upfront at create()
+      for (const {label, require} of upfrontRejectedRequireVariants()) {
+        await assert.rejects(
+          () => registry.create('demo:host/check', {require}),
+          TypeError,
+          `host-import-registry rejects ${label} upfront`,
+        );
+      }
+      // Non-undefined returns rejected when provider invokes scoped require
+      for (const {label, require} of resultRejectedRequireVariants()) {
         const impl = await registry.create('demo:host/check', {require});
         assert.throws(() => impl.run(), TypeError, `host-import-registry must reject ${label}`);
       }
@@ -950,11 +1088,14 @@ test('callable seams: ComponentHostImportRegistry, image-resource-provider, and 
       projection: objectRef('demo', proj.bindingArtifact.id),
       objectId: 'item-1',
     });
-    await assert.rejects(
-      () => provider({require: async () => { throw new AuthorityError('async'); }}),
-      TypeError,
-    );
-    for (const {label, require} of asyncRequireVariants().slice(1)) {
+    for (const {label, require} of upfrontRejectedRequireVariants()) {
+      await assert.rejects(
+        () => provider({require}),
+        TypeError,
+        `image-resource-provider rejects ${label} upfront`,
+      );
+    }
+    for (const {label, require} of resultRejectedRequireVariants()) {
       const impl = await provider({require});
       assert.throws(() => impl.openItem(), TypeError, `openItem rejects ${label}`);
       const handle = new impl.Item();
@@ -986,12 +1127,14 @@ test('callable seams: ComponentHostImportRegistry, image-resource-provider, and 
       [LAGRANGE_HOST_CALLABLE_DISPATCH_SPECIFIER, (impl) => impl.invokeCallable('ping', [])],
     ];
     for (const [specifier, invoke] of sdkCalls) {
-      await assert.rejects(
-        () => rustRegistry.create(specifier, {require: async () => { throw new AuthorityError('async'); }}),
-        TypeError,
-        `${specifier} rejects async upfront`,
-      );
-      for (const {label, require} of asyncRequireVariants().slice(1)) {
+      for (const {label, require} of upfrontRejectedRequireVariants()) {
+        await assert.rejects(
+          () => rustRegistry.create(specifier, {require}),
+          TypeError,
+          `${specifier} rejects ${label} upfront`,
+        );
+      }
+      for (const {label, require} of resultRejectedRequireVariants()) {
         const impl = await rustRegistry.create(specifier, {require});
         await assert.rejects(() => invoke(impl), TypeError, `${specifier} rejects ${label}`);
       }
@@ -1038,19 +1181,22 @@ test('foreign-runtime seams: service, binding, and callable-executor enforce syn
   const service = new ForeignRuntimeService({providers});
   const started = await service.start({providerId: 'mock-fr', definition: {}});
   try {
-    // Async require rejected upfront BEFORE provider.call
-    await assert.rejects(
-      () => service.call({
-        runtimeId: started.runtimeId,
-        interface: {checkRequire: true},
-        require: async () => { throw new AuthorityError('async'); },
-      }),
-      TypeError,
-    );
+    // Async and generator require rejected upfront BEFORE provider.call
+    for (const {label, require} of upfrontRejectedRequireVariants()) {
+      await assert.rejects(
+        () => service.call({
+          runtimeId: started.runtimeId,
+          interface: {checkRequire: true},
+          require,
+        }),
+        TypeError,
+        `ForeignRuntimeService.call rejects ${label} upfront`,
+      );
+    }
     assert.equal(providerCalls, 0);
 
-    // Thenable returning require rejected inside provider.call's context.require
-    for (const {label, require} of asyncRequireVariants().slice(1)) {
+    // Non-undefined returning require rejected inside provider.call's context.require
+    for (const {label, require} of resultRejectedRequireVariants()) {
       await assert.rejects(
         () => service.call({
           runtimeId: started.runtimeId,
@@ -1490,12 +1636,14 @@ test('language seams: Common Lisp browse, install, system, and replace enforce s
 // ============================================================================
 
 test('project seams: object-demands, working-state, diff, merge enforce synchronous require', async () => {
-  // 6a. requireObjectsInCanonicalOrder direct (including 0-identity async check!)
-  assert.throws(
-    () => requireObjectsInCanonicalOrder(async () => {}, OBJECT_READ_OPERATION, []),
-    TypeError,
-    'requireObjectsInCanonicalOrder must reject async require even on 0 identities',
-  );
+  // 6a. requireObjectsInCanonicalOrder direct (including 0-identity upfront check!)
+  for (const {label, require} of upfrontRejectedRequireVariants()) {
+    assert.throws(
+      () => requireObjectsInCanonicalOrder(require, OBJECT_READ_OPERATION, []),
+      TypeError,
+      `requireObjectsInCanonicalOrder must reject ${label} even on 0 identities`,
+    );
+  }
   for (const {label, require} of asyncRequireVariants()) {
     assert.throws(
       () => requireObjectsInCanonicalOrder(require, OBJECT_READ_OPERATION, [{imageId: 'img', objectId: 'o'}]),
