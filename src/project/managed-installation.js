@@ -23,7 +23,12 @@ import {
   normalizeProjectReleaseManifest,
   planProjectUpgrade,
 } from './model.js';
-import {observeRecordsInDemandRounds, requireObjectsInCanonicalOrder} from './object-demands.js';
+import {
+  createCanonicalRecordAllocator,
+  observeRecordsInDemandRounds,
+  requireObjectsInCanonicalOrder,
+  translateOwnerAllocationCollision,
+} from './object-demands.js';
 
 const PROJECT_INSTALLATION_PROVENANCE_V1 = 'lagrange-project-installation-provenance/v1';
 
@@ -380,6 +385,10 @@ async function installManagedProjectReleaseInternal({
     reusedInstallations = discovered.reusedInstallations;
   }
 
+  // One canonical allocator governs every dynamically minted record id across both
+  // bundle import preparation and installation record materialization (beads 0pw6, 1q19).
+  const allocator = createCanonicalRecordAllocator({crypto, label: 'managed installation record id'});
+
   // One shared graph owner prepares fresh ids/refs without durable effect.
   const plan = await prepareGraphBundleImport({
     images,
@@ -387,7 +396,7 @@ async function installManagedProjectReleaseInternal({
     bundle: validatedMaterial.bundle,
     expectedContentIdentity: validatedMaterial.contentIdentity,
     preboundLocalRefs,
-    crypto,
+    crypto: allocator.crypto,
   });
   const installation = createProjectInstallation({
     release: normalizedRelease,
@@ -423,13 +432,14 @@ async function installManagedProjectReleaseInternal({
   const installationRecords = materializeInstallationRecords({
     installation,
     provenance: installationProvenance,
-    crypto,
+    crypto: allocator.crypto,
   });
 
   // The sole installation effect: graph + members + snapshot + deterministic
   // head are insert-only candidates in ONE createRecords transaction. Only a
-  // conflict on that exact head key is an install race; every other collision or
-  // failure propagates unchanged and the batch owner guarantees zero partials.
+  // conflict on that exact head key is an install race; owner-allocated id
+  // collisions translate to a static collision refusal and every other failure
+  // propagates unchanged while the batch owner guarantees zero partials.
   try {
     const records = [...plan.recordInputs, ...installationRecords];
     if (approved) {
@@ -438,9 +448,11 @@ async function installManagedProjectReleaseInternal({
       await images.createRecords(targetImageId, records);
     }
   } catch (error) {
-    if (approved) throw error; // No automatic reapproval/adopt-winner in this lane.
+    if (approved) throw translateOwnerAllocationCollision(error, allocator); // No automatic reapproval/adopt-winner in this lane.
     const headId = installationHeadObjectId(normalizedRelease.projectId);
-    if (!(error instanceof VersionConflictError) || error.key !== headId) throw error;
+    if (!(error instanceof VersionConflictError) || error.key !== headId) {
+      throw translateOwnerAllocationCollision(error, allocator);
+    }
     const winner = await readManagedProjectInstallation({
       images,
       targetImageId,
@@ -608,13 +620,17 @@ async function upgradeManagedProjectReleaseInternal({
     reusedInstallations = discovered.reusedInstallations;
   }
 
+  // One canonical allocator governs every dynamically minted record id across both
+  // bundle import preparation and installation snapshot/member materialization (beads 0pw6, 1q19).
+  const allocator = createCanonicalRecordAllocator({crypto, label: 'managed upgrade record id'});
+
   const plan = await prepareGraphBundleImport({
     images: closureImages,
     targetImageId,
     bundle: validatedMaterial.bundle,
     expectedContentIdentity: validatedMaterial.contentIdentity,
     preboundLocalRefs,
-    crypto,
+    crypto: allocator.crypto,
   });
 
   const installation = createProjectInstallation({
@@ -660,7 +676,7 @@ async function upgradeManagedProjectReleaseInternal({
   const {memberRecords, snapshot, snapshotRef} = materializeInstallationSnapshotRecords({
     installation,
     provenance: installationProvenance,
-    crypto,
+    crypto: allocator.crypto,
   });
 
   // 1. Atomically publish any new graph records + the new installation member and snapshot records.
@@ -675,7 +691,11 @@ async function upgradeManagedProjectReleaseInternal({
     demands.read(batchIdentities);
     demands.write(batchIdentities);
   }
-  await images.createRecords(targetImageId, batch);
+  try {
+    await images.createRecords(targetImageId, batch);
+  } catch (error) {
+    throw translateOwnerAllocationCollision(error, allocator);
+  }
 
   // 2. Atomically advance the deterministic head via CAS at expectedVersion: existingState.headVersion.
   try {
