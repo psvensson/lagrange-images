@@ -99,9 +99,10 @@ nothing. It remains the trusted-host path.
    - A member key the existing Project does not link: the member record id that key names, alone,
      before the working-state owner reads it.
    - With a supplied `crypto`: each id minted from it is demanded with `object/read` when it is
-     minted (`mint`), before the plan or the Image service inspects what is there. The Image
-     service reads the record at such an id when it inserts there, and RESOLVE reads it to
-     compare the planned record's edges with what is stored.
+     minted (`mint`), before the plan or the Image service inspects what is there. RESOLVE reads
+     it to compare the planned record's edges with what is stored, and the storage backend enforces
+     insert-only occupancy (`expectedVersion: 0`) at commit (`createRecords` does not pre-read
+     `candidate.id`).
 
    Within a round each distinct `(imageId, objectId)` is demanded once, in canonical order over the
    raw ids, through `requireObjectsInCanonicalOrder`, and the whole round is demanded before any
@@ -130,8 +131,10 @@ nothing is returned. A record whose read demand was refused has not been read.
 
 The Image service resolves some references of a record when it stores it: the Shape of an Object,
 the artifact of each dependency of a CodeArtifact, the parent of a LexicalEnvironment, the code and
-the environment of a Block. It also reads the record at the id itself for an insert-only or a
-conditional write. Step 3 covers each of these that a caller's files can select:
+the environment of a Block. For insert-only writes (`putCodeArtifact`, `createRecords`), occupancy
+is enforced at commit via `expectedVersion: 0` without a pre-read of `candidate.id`; conditional
+updates (`putObject`, `putLexicalEnvironment`) check the stored record at the id. Step 3 covers
+each of these that a caller's files can select:
 
 - a planned CodeArtifact's dependencies are in its member's round;
 - a planned Object's Shape, and every other reference of a record of a bundle, is a local id of the
@@ -467,8 +470,9 @@ tap the storage backend, so they see the reads the Image service makes for itsel
 - The records read with no demand of their own during a whole import, RESOLVE, APPLY and the
   descriptor read after it, are exactly these: the four representation records, the records the
   stored Project object's indexed part names, and the ids minted in RESOLVE from the default
-  crypto provider, which RESOLVE reads to find them free and the Image service reads when it
-  inserts there. This is asserted for six imports: one that adds a CodeArtifact
+  crypto provider, which RESOLVE reads to find them free (and whose insert-only writes enforce
+  occupancy at commit via `expectedVersion: 0` without pre-reading `candidate.id`). This is
+  asserted for six imports: one that adds a CodeArtifact
   member to an existing Project, one into an empty Image, one of a bundle without an id mapping,
   one that updates an object in place, one that creates three objects in one batch, and one that
   changes a member's role, removes another member and names a namespace.
@@ -730,18 +734,20 @@ upgrade witness files (67 tests); the others on the import witness file.
 
 The diff of `src` and `test` was byte-identical before and after this round.
 
-### Fifth round, structural positions, unsteerable exemptions, mint-time demands and late collision (42 tests across two files)
+### Fifth round, structural positions, unsteerable exemptions, mint-time demands and late collision (44 tests across two files, plus `graph-create-records` and `managed-upgrade-authority`)
 
-Run on the `test/file-projection-import-authority.test.js` (40 tests) and
-`test/record-reference-positions.test.js` (2 tests) files, backing up `src/project/file-projection.js`
-and `src/graph/references.js` to `/tmp/wnxa-mut/` and restoring with `git diff` SHA-256 verified
-identical before and after:
+Run on `test/file-projection-import-authority.test.js` (42 tests) and
+`test/record-reference-positions.test.js` (2 tests) — with the `createRecordBatch` mutant also
+run on `test/graph-create-records.test.js` (21 tests) and `test/managed-upgrade-authority.test.js`
+(19 tests) — backing up mutated sources to `/tmp/wnxa-mut/` and restoring with `git diff` SHA-256
+verified identical before and after:
 
 | guard removed | red | witnesses that went red |
 | --- | --- | --- |
 | two writes at one id refused in RESOLVE (drop `!planned.has(key)`) | 1 | two writes of one import at one id |
 | structural-position check in `addedReferencesOfRecord` (drop `samePosition`) | 4 | representation edges; moved reference (slot swap); reference moved to another structural position (slot to behavior); `addedReferencesOfRecord` unit witness |
 | multiset multiplicity in `addedReferencesOfRecord` (drop `!used[index]`) | 1 | `addedReferencesOfRecord` unit witness |
+| `{unbound}` / `{cell}` binding guard in `positionedReferencesOfRecord` (drop `Object.hasOwn(binding, 'value')`) | 2 | both `record-reference-positions` witnesses |
 | Block `code` in `positionedReferencesOfRecord` | 4 | stores executable definitions and evaluates none; Block and LexicalEnvironment edges; both `record-reference-positions` witnesses |
 | Block `environment` in `positionedReferencesOfRecord` | 3 | Block and LexicalEnvironment edges; both `record-reference-positions` witnesses |
 | LexicalEnvironment `parent` in `positionedReferencesOfRecord` | 3 | Block and LexicalEnvironment edges; both `record-reference-positions` witnesses |
@@ -754,7 +760,8 @@ identical before and after:
 | destination refusal for linked member whose key the manifest omits (drop `linked` from `isProjectOwned`) | 1 | destinations a file cannot select (`linkedMemberBeingRemoved`) |
 | minted destination refused from id alone without reading (drop `!minted.has(key)`) | 1 | supplied-`crypto` destination demanded at mint time and Project-owned refused from id alone |
 | supplied-`crypto` id demanded at mint time (drop `demandReadOnce` in `mint`) | 2 | id minted from supplied `crypto`; supplied-`crypto` destination demanded at mint time |
-| late APPLY collision on owner-allocated id translated (drop `VersionConflictError` catch in `applyImportPlan`) | 1 | default-allocated id taken between RESOLVE and APPLY |
+| late APPLY collision on owner-allocated id translated (drop `VersionConflictError` catch in `applyImportPlan`) | 2 | default-allocated id taken between RESOLVE and APPLY; default-allocated lexical-environment id taken between RESOLVE and APPLY |
+| insert-only `createRecordBatch` passes `existing: null` instead of pre-reading `candidate.id` (`src/image/graph-image-service.js`) | 3 | default-allocated lexical-environment id taken between RESOLVE and APPLY; `PREEXISTING-ID COLLISION ON LEXICAL ENVIRONMENT` (`graph-create-records`); `a caller holding exactly the demanded grants upgrades` (`managed-upgrade-authority`) |
 
 Not falsified by a witness: the plan's handling of versions between its own writes is exercised
 only by the imports that create a Project and add members (`test/project-file-projection.test.js`,
