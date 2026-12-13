@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION} from '../authority/object-resource.js';
 import {VersionConflictError, assertAppendRevision} from '../backend/backend-contract.js';
 import {
@@ -766,18 +767,31 @@ async function authorizedUpgradeManagedProjectRelease({
     crypto,
   });
 
+  const label = 'authorizedUpgradeManagedProjectRelease';
+  if (typeof require === 'function') {
+    assertSynchronousRequire(require, label);
+  } else if (authority && typeof authority.require === 'function') {
+    assertSynchronousRequire(authority.require, label);
+  } else {
+    throw new TypeError(
+      `${label} requires either a require function or {authority, authorityContext}`,
+    );
+  }
+
   const requireOne = (demand) => {
     if (typeof require === 'function') {
-      if (require.length >= 2) {
-        require(demand.operation, demand.resource);
-      } else {
-        require(demand);
-      }
+      assertSynchronousRequire(require, label);
+      const result = require.length >= 2
+        ? require(demand.operation, demand.resource)
+        : require(demand);
+      assertSynchronousRequireResult(result, label);
     } else if (authority && typeof authority.require === 'function') {
-      authority.require(authorityContext, demand);
+      assertSynchronousRequire(authority.require, label);
+      const result = authority.require(authorityContext, demand);
+      assertSynchronousRequireResult(result, label);
     } else {
       throw new TypeError(
-        'authorizedUpgradeManagedProjectRelease requires either a require function or {authority, authorityContext}',
+        `${label} requires either a require function or {authority, authorityContext}`,
       );
     }
   };

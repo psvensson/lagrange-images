@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
 import {
   assertGraphBundleV1,
@@ -1238,20 +1239,35 @@ async function readProjectFileProjectionFromDirectory({
 
 // --- Authorized Project File Projection Seams ---
 
-function invokeRequire(require, authority, authorityContext, operation, resource) {
+function assertRequireOrAuthority(require, authority, label) {
   if (typeof require === 'function') {
-    if (require.length >= 2) {
-      require(operation, resource);
-    } else {
-      require({operation, resource});
-    }
+    assertSynchronousRequire(require, label);
     return;
   }
   if (authority && typeof authority.require === 'function') {
-    authority.require(authorityContext, {operation, resource});
+    assertSynchronousRequire(authority.require, label);
     return;
   }
-  throw new TypeError('authorized file projection operation requires a require function or {authority, authorityContext}');
+  throw new TypeError(`${label} requires a require function or {authority, authorityContext}`);
+}
+
+function invokeRequire(require, authority, authorityContext, operation, resource) {
+  const label = 'authorized file projection operation';
+  if (typeof require === 'function') {
+    assertSynchronousRequire(require, label);
+    const result = require.length >= 2
+      ? require(operation, resource)
+      : require({operation, resource});
+    assertSynchronousRequireResult(result, label);
+    return;
+  }
+  if (authority && typeof authority.require === 'function') {
+    assertSynchronousRequire(authority.require, label);
+    const result = authority.require(authorityContext, {operation, resource});
+    assertSynchronousRequireResult(result, label);
+    return;
+  }
+  throw new TypeError(`${label} requires a require function or {authority, authorityContext}`);
 }
 
 async function authorizedExportProjectFileProjection({
@@ -1272,6 +1288,7 @@ async function authorizedExportProjectFileProjection({
   requiredText(projectId, 'projectId');
   normalizeRelativeProjectionPath(manifestPath, 'manifestPath');
   normalizeGitDependencyList(gitDependencies);
+  assertRequireOrAuthority(require, authority, 'authorizedExportProjectFileProjection');
 
   // Demands go in rounds (ADR 0104's rule, bead lagrange-images-vhr2): reading a Project or a
   // record does not authorize reading what it references, even in the same Image.
@@ -1325,6 +1342,7 @@ async function authorizedImportProjectFileProjection({
   requiredText(imageId, 'imageId');
   // 1. Validate pure caller inputs and manifest BEFORE any authority check or storage read.
   const {manifest} = parseManifestFromFiles(files, manifestPath);
+  assertRequireOrAuthority(require, authority, 'authorizedImportProjectFileProjection');
 
   // 2. Demand object/write on the Project object BEFORE any existence read or write (no-existence-oracle).
   invokeRequire(

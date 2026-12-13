@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
 import {OBJECT_CREATE_OPERATION} from '../callable/image-creation-binding.js';
 import {
@@ -86,9 +87,11 @@ function assertServices(images, compilation, require) {
   if (!compilation || typeof compilation.compileArtifact !== 'function') {
     throw new SmalltalkImportInputError('authorizedImportCuisPackage requires a compilation service');
   }
-  if (typeof require !== 'function') {
-    throw new SmalltalkImportInputError('authorizedImportCuisPackage requires a require(demand) authority-check function');
-  }
+  assertSynchronousRequire(
+    require,
+    'authorizedImportCuisPackage',
+    {ErrorClass: SmalltalkImportInputError},
+  );
 }
 
 function assertProgressOptions(signal, onProgress) {
@@ -157,7 +160,14 @@ async function authorizedImportCuisPackage({
     }
     throw error;
   }
-  for (const demand of demands) require(demand);
+  for (const demand of demands) {
+    invokeRequireSynchronously(
+      require,
+      demand,
+      'authorizedImportCuisPackage',
+      {ErrorClass: SmalltalkImportInputError},
+    );
+  }
 
   // 3. Progress plumbing: remember what is being admitted so a refusal can name it.
   const admitted = {classes: [], methods: []};

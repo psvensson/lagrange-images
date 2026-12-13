@@ -1,5 +1,6 @@
 import {isObjectRef, objectRef, textValue} from '../value/index.js';
 import {SHAPE_INDEXED} from '../object/model.js';
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
 import {objectVersionToken, parseObjectVersionToken, putObjectAtExpectedVersion} from '../object/version-token.js';
 import {normalizeProjectDescriptor} from './model.js';
@@ -333,10 +334,7 @@ async function readProjectDescriptor(args) {
 }
 
 function assertRequire(require, label) {
-  if (typeof require !== 'function') {
-    throw new TypeError(`${label} requires a require(demand) authority-check function`);
-  }
-  return require;
+  return assertSynchronousRequire(require, label);
 }
 
 // The AUTHORIZED version-aware semantic Project read seam (ADR 0080): the
@@ -375,7 +373,11 @@ async function authorizedReadProject({images, imageId, projectId, require} = {})
   requiredText(imageId, 'imageId');
   requiredText(projectId, 'projectId');
   assertRequire(require, 'authorizedReadProject');
-  require({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, projectObjectId(projectId))});
+  invokeRequireSynchronously(
+    require,
+    {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, projectObjectId(projectId))},
+    'authorizedReadProject',
+  );
   return readProjectState({images, imageId, projectId});
 }
 
@@ -427,7 +429,11 @@ async function authorizedRenameProject({images, imageId, projectId, name, expect
   const idRef = projectObjectId(projectId);
   const expectedVersion = parseObjectVersionToken(expectedVersionToken, imageId, idRef);
 
-  require({operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, idRef)});
+  invokeRequireSynchronously(
+    require,
+    {operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, idRef)},
+    'authorizedRenameProject',
+  );
 
   const project = assertProjectRecord(await images.getObject(imageId, idRef), projectId, idRef);
   const stored = await putObjectAtExpectedVersion(images, imageId, {

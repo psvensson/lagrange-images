@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {shapeIndexedKind} from '../object/model.js';
 import {isObjectRef} from '../value/index.js';
@@ -93,10 +94,7 @@ function requiredText(value, label) {
 }
 
 function assertRequire(require, label) {
-  if (typeof require !== 'function') {
-    throw new TypeError(`${label} requires a require(demand) authority-check function`);
-  }
-  return require;
+  return assertSynchronousRequire(require, label);
 }
 
 // Caller-supplied input only: this rejects a malformed argument without touching the graph, so it
@@ -204,7 +202,11 @@ async function authorizedDescribeSmalltalkClass({images, imageId, classRef, requ
   assertLocalClassRef(classRef, imageId, 'authorizedDescribeSmalltalkClass');
   assertRequire(require, 'authorizedDescribeSmalltalkClass');
 
-  require(readDemand(imageId, classRef.objectId));
+  invokeRequireSynchronously(
+    require,
+    readDemand(imageId, classRef.objectId),
+    'authorizedDescribeSmalltalkClass',
+  );
 
   const kernel = await findSmalltalkKernel({images, imageId});
   if (!kernel) throw new TypeError(`image ${imageId} has no Smalltalk kernel`);
@@ -240,11 +242,15 @@ async function authorizedMethodPosition({images, imageId, classRef, selector, re
   requiredText(selector, 'selector');
   assertRequire(require, operation);
 
-  require(readDemand(imageId, classRef.objectId));
-  require({
-    operation: SMALLTALK_METHOD_READ_OPERATION,
-    resource: smalltalkMethodPositionResource(imageId, classRef, selector),
-  });
+  invokeRequireSynchronously(require, readDemand(imageId, classRef.objectId), operation);
+  invokeRequireSynchronously(
+    require,
+    {
+      operation: SMALLTALK_METHOD_READ_OPERATION,
+      resource: smalltalkMethodPositionResource(imageId, classRef, selector),
+    },
+    operation,
+  );
 
   const kernel = await findSmalltalkKernel({images, imageId});
   if (!kernel) throw new TypeError(`image ${imageId} has no Smalltalk kernel`);

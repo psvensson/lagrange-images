@@ -159,9 +159,64 @@ function createAuthorityService() {
   });
 }
 
+// Synchronous `require(demand)` admission contract (bead lagrange-images-kgip).
+//
+// Every authorized seam invokes `require` synchronously and treats a normal return as allowed and
+// a thrown error as refused. An `async` function or any callback returning a Promise / thenable
+// would otherwise return an object synchronously and allow the operation even when the Promise
+// rejects. This is the single canonical owner of that check:
+//   - `assertSynchronousRequire` rejects non-functions and `AsyncFunction` /
+//     `AsyncGeneratorFunction` upfront (catching `async (demand) => ...` immediately even on
+//     zero-demand inputs and across realms via `Object.prototype.toString`).
+//   - `assertSynchronousRequireResult` inspects the return value once: if it is a Promise or
+//     thenable, marks any rejection handled so Node does not terminate with
+//     `UnhandledPromiseRejection`, then throws synchronously (fail closed). Non-thenable return
+//     values (e.g. `undefined` or a number from `(d) => demands.push(d)`) remain accepted.
+//   - `invokeRequireSynchronously` composes both around a single `require(demand)` call and always
+//     returns `undefined`.
+function assertSynchronousRequire(require, label = 'authority check', {ErrorClass = TypeError} = {}) {
+  if (typeof require !== 'function') {
+    throw new ErrorClass(`${label} requires a require(demand) authority-check function`);
+  }
+  const tag = Object.prototype.toString.call(require);
+  if (tag === '[object AsyncFunction]' || tag === '[object AsyncGeneratorFunction]') {
+    throw new ErrorClass(`${label} require(demand) must be synchronous and must not be an async function`);
+  }
+  return require;
+}
+
+function assertSynchronousRequireResult(result, label = 'authority check', {ErrorClass = TypeError} = {}) {
+  if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+    // Read `.then` ONCE so a throwing or mutating getter cannot evade detection; if reading
+    // `.then` throws, let it propagate (fail closed).
+    const then = result.then;
+    if (typeof then === 'function') {
+      // Mark any rejected Promise / thenable handled so refusing synchronously does not leak an
+      // UnhandledPromiseRejection; ignore any error from a hostile `.then` while still refusing.
+      try {
+        then.call(result, () => {}, () => {});
+      } catch {
+        // Refused unconditionally below.
+      }
+      throw new ErrorClass(
+        `${label} require(demand) must be synchronous and must not return a Promise or thenable`,
+      );
+    }
+  }
+}
+
+function invokeRequireSynchronously(require, demand, label = 'authority check', options = undefined) {
+  assertSynchronousRequire(require, label, options);
+  const result = require(demand);
+  assertSynchronousRequireResult(result, label, options);
+}
+
 export {
   AUTHORITY_GRANT_ALGEBRA_V0,
   AuthorityContext,
   AuthorityError,
+  assertSynchronousRequire,
+  assertSynchronousRequireResult,
   createAuthorityService,
+  invokeRequireSynchronously,
 };

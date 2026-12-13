@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
@@ -75,10 +76,7 @@ function requiredText(value, label) {
 }
 
 function assertRequire(require, label) {
-  if (typeof require !== 'function') {
-    throw new TypeError(`${label} requires a require(demand) authority-check function`);
-  }
-  return require;
+  return assertSynchronousRequire(require, label);
 }
 
 const readDemand = (imageId, objectId) => ({
@@ -106,9 +104,9 @@ function assertInstallNamespace(namespaceId, label) {
 
 // The namespace is read to plan the install and written to apply it: both are demanded, read
 // first, before the namespace is read.
-function requireNamespace(require, imageId, namespaceId) {
-  require(readDemand(imageId, namespaceId));
-  require(writeDemand(imageId, namespaceId));
+function requireNamespace(require, imageId, namespaceId, label = 'Common Lisp namespace authority check') {
+  invokeRequireSynchronously(require, readDemand(imageId, namespaceId), label);
+  invokeRequireSynchronously(require, writeDemand(imageId, namespaceId), label);
 }
 
 function compareText(a, b) {
@@ -122,11 +120,15 @@ function compareText(a, b) {
 // authority: not the namespace write, not a definition write, not a read. Forms that reached the
 // seam already read have no text to name: `commonLispProgramResource` refuses them, so they cannot
 // be admitted for evaluation.
-function programExecution(require, imageId, namespaceId) {
-  return (source) => require({
-    operation: COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
-    resource: commonLispProgramResource(imageId, source, {namespaceId}),
-  });
+function programExecution(require, imageId, namespaceId, label = 'Common Lisp program execution') {
+  return (source) => invokeRequireSynchronously(
+    require,
+    {
+      operation: COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
+      resource: commonLispProgramResource(imageId, source, {namespaceId}),
+    },
+    label,
+  );
 }
 
 // The write demands an install plan needs beyond the namespace write. The owner calls this with
@@ -134,20 +136,24 @@ function programExecution(require, imageId, namespaceId) {
 // leaves the image as it was. Every definition the install would overwrite needs the same
 // `common-lisp-definition/write` the replace seam demands, in canonical (kind, name) order. The
 // execute grant is no part of this: holding it admits no write.
-function requireInstallPlan(require, imageId, namespaceId, plan) {
+function requireInstallPlan(require, imageId, namespaceId, plan, label = 'Common Lisp install plan') {
   const redefined = [...plan.redefines].sort(
     (a, b) => compareText(String(a.kind), String(b.kind)) || compareText(a.name, b.name),
   );
   for (const {kind, name} of redefined) {
-    require({
-      operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
-      resource: commonLispDefinitionResource(imageId, kind, name, {namespaceId}),
-    });
+    invokeRequireSynchronously(
+      require,
+      {
+        operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+        resource: commonLispDefinitionResource(imageId, kind, name, {namespaceId}),
+      },
+      label,
+    );
   }
   // A new struct or class gets a backing Smalltalk class. The owner reads whether one exists
   // under that id, and refuses if it does: the read is the caller's.
   for (const objectId of [...plan.reads].sort(compareText)) {
-    require(readDemand(imageId, objectId));
+    invokeRequireSynchronously(require, readDemand(imageId, objectId), label);
   }
 }
 
@@ -161,7 +167,11 @@ async function authorizedDescribeCommonLispNamespace({
   requiredText(namespaceId, 'namespaceId');
   assertRequire(require, 'authorizedDescribeCommonLispNamespace');
 
-  require(readDemand(imageId, namespaceId));
+  invokeRequireSynchronously(
+    require,
+    readDemand(imageId, namespaceId),
+    'authorizedDescribeCommonLispNamespace',
+  );
 
   const bindings = await listCommonLispNamespaceBindings({images, imageId, namespaceId});
   return Object.freeze({
@@ -194,11 +204,19 @@ async function authorizedDescribeCommonLispDefinition({
   ).toUpperCase();
   assertRequire(require, 'authorizedDescribeCommonLispDefinition');
 
-  require(readDemand(imageId, namespaceId));
-  require({
-    operation: COMMON_LISP_DEFINITION_READ_OPERATION,
-    resource: commonLispDefinitionResource(imageId, validKind, canonicalName, {namespaceId}),
-  });
+  invokeRequireSynchronously(
+    require,
+    readDemand(imageId, namespaceId),
+    'authorizedDescribeCommonLispDefinition',
+  );
+  invokeRequireSynchronously(
+    require,
+    {
+      operation: COMMON_LISP_DEFINITION_READ_OPERATION,
+      resource: commonLispDefinitionResource(imageId, validKind, canonicalName, {namespaceId}),
+    },
+    'authorizedDescribeCommonLispDefinition',
+  );
 
   const namespaceRef = objectRef(imageId, namespaceId);
 
@@ -511,10 +529,14 @@ async function authorizedInstallCommonLispSystem({
     systemName,
     evaluation: refuseSystemDefinitionEvaluation(),
   });
-  const requireSystem = (name) => require({
-    operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
-    resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, name, {namespaceId}),
-  });
+  const requireSystem = (name) => invokeRequireSynchronously(
+    require,
+    {
+      operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+      resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, name, {namespaceId}),
+    },
+    'authorizedInstallCommonLispSystem',
+  );
 
   requireNamespace(require, imageId, namespaceId);
   requireSystem(sysDef.name);
@@ -559,7 +581,11 @@ async function authorizeSystemArtifactGraph({
   if (visited.has(artifactId)) return;
   visited.add(artifactId);
 
-  require(readDemand(imageId, artifactId));
+  invokeRequireSynchronously(
+    require,
+    readDemand(imageId, artifactId),
+    'authorizedInstallCommonLispSystemFromArtifact',
+  );
 
   const artifact = await images.getCodeArtifact(imageId, artifactId);
   if (!artifact || artifact.representation !== COMMON_LISP_SYSTEM_V0 || artifact.content?.kind !== VALUE_KIND.TEXT) {
@@ -567,10 +593,14 @@ async function authorizeSystemArtifactGraph({
   }
   const rawSysDef = JSON.parse(artifact.content.value);
   const sysName = requiredText(rawSysDef?.name, 'Common Lisp system name').toUpperCase();
-  require({
-    operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
-    resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, sysName, {namespaceId}),
-  });
+  invokeRequireSynchronously(
+    require,
+    {
+      operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+      resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, sysName, {namespaceId}),
+    },
+    'authorizedInstallCommonLispSystemFromArtifact',
+  );
 
   for (const dep of artifact.dependencies ?? []) {
     const role = typeof dep?.role === 'string' ? dep.role : '';
@@ -586,7 +616,11 @@ async function authorizeSystemArtifactGraph({
         visited,
       });
     } else if (role.startsWith('component:')) {
-      require(readDemand(imageId, depRef.objectId));
+      invokeRequireSynchronously(
+        require,
+        readDemand(imageId, depRef.objectId),
+        'authorizedInstallCommonLispSystemFromArtifact',
+      );
     }
   }
 }
@@ -688,11 +722,15 @@ async function authorizedReplaceCommonLispDefinition({
   const forms = readCommonLispSource(sourceText, {evaluation: commonLispEvaluationGate(admitExecution)});
   validateReplacementForm(forms, validKind, canonicalName);
 
-  requireNamespace(require, imageId, namespaceId);
-  require({
-    operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
-    resource: commonLispDefinitionResource(imageId, validKind, canonicalName, {namespaceId}),
-  });
+  requireNamespace(require, imageId, namespaceId, 'authorizedReplaceCommonLispDefinition');
+  invokeRequireSynchronously(
+    require,
+    {
+      operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+      resource: commonLispDefinitionResource(imageId, validKind, canonicalName, {namespaceId}),
+    },
+    'authorizedReplaceCommonLispDefinition',
+  );
 
   const effectiveImages = images ?? runtime?.images;
   const existing = await readExistingDefinitionByKind({

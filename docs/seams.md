@@ -581,6 +581,24 @@ Nothing rolls back; a corrected or repeated import converges (exact replay is wr
 the already-landed declarations as admitted again. Published by name from `src/runtime.js`, never
 through the language barrel.
 
+## Synchronous authority checks
+
+Every authorized seam, callable image binding, host-import provider, foreign-runtime transport and
+`ActivationExecutor` routes its `require` validation and invocation through the single owner in
+`src/authority/authority-service.js` (`assertSynchronousRequire`, `assertSynchronousRequireResult`,
+`invokeRequireSynchronously`, bead `lagrange-images-kgip`):
+
+- `require` must be a synchronous function (`typeof require === 'function'` and not an
+  `AsyncFunction` / `AsyncGeneratorFunction`, checked via `Object.prototype.toString.call`).
+  `async` callbacks are rejected upfront even when a call has zero demands.
+- Returning a Promise or any thenable (`.then` is read once and checked with `typeof then === 'function'`)
+  is refused fail-closed with `TypeError` (or the seam's `TypeError` input-error subclass, such as
+  `SmalltalkMethodReplacementInputError` or `SmalltalkImportInputError`). Any rejected Promise is
+  marked handled (`then.call(result, () => {}, () => {})`) before throwing so refusal never produces
+  an `UnhandledPromiseRejection`.
+- Synchronous callbacks returning non-thenable values (for example `undefined`, or a number returned
+  by `(demand) => demands.push(demand)`) remain accepted.
+
 ## ABI and contract identifiers
 
 Not representations — these appear inside artifact content as an `abi` or contract tag.
