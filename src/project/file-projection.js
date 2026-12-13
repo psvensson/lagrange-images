@@ -10,6 +10,7 @@ import {
 } from '../graph/bundle.js';
 import {ensureShape, objectProjection} from '../graph/ensure-records.js';
 import {addedReferencesOfRecord, referencesOfRecord} from '../graph/references.js';
+import {sanitizePublicationFailureError} from '../image/graph-image-service.js';
 import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {utf8Encode} from '../support/portable-bytes.js';
@@ -2012,22 +2013,26 @@ async function authorizedImportProjectFileProjection({
   demandWrite([project]);
 
   // 3-7. The one import. The Project object's write is already demanded.
-  return await importManifestIntoImage({
-    images,
-    imageId,
-    files,
-    manifest,
-    crypto,
-    demandRead,
-    demandWrite: (identities) => demandWrite(identities.filter(
-      (identity) => identity.imageId !== project.imageId || identity.objectId !== project.objectId,
-    )),
-    demandEdgeWrite: demand(OBJECT_EDGE_WRITE_OPERATION),
-    admitCreations: (creations) => requireProjectMaterializations(
-      (demanded) => invokeRequire(require, authority, authorityContext, demanded.operation, demanded.resource),
-      {imageId, projectId: manifest.projectId, entries: creations},
-    ),
-  });
+  try {
+    return await importManifestIntoImage({
+      images,
+      imageId,
+      files,
+      manifest,
+      crypto,
+      demandRead,
+      demandWrite: (identities) => demandWrite(identities.filter(
+        (identity) => identity.imageId !== project.imageId || identity.objectId !== project.objectId,
+      )),
+      demandEdgeWrite: demand(OBJECT_EDGE_WRITE_OPERATION),
+      admitCreations: (creations) => requireProjectMaterializations(
+        (demanded) => invokeRequire(require, authority, authorityContext, demanded.operation, demanded.resource),
+        {imageId, projectId: manifest.projectId, entries: creations},
+      ),
+    });
+  } catch (error) {
+    throw sanitizePublicationFailureError(error);
+  }
 }
 
 export {

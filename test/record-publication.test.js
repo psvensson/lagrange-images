@@ -1,14 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './ensure-node-crypto.test-helper.js';
-import {MockBackend, LagrangeBackend} from '../src/backend/index.js';
-import {ImageService} from '../src/image/graph-image-service.js';
+import {MockBackend, LagrangeBackend, PUBLICATION_NON_COMMIT_SETTLEMENT} from '../src/backend/index.js';
+import {
+  ImageService,
+  RecordPublicationNotCommittedError,
+} from '../src/image/graph-image-service.js';
 import {history, records} from '../src/image/storage-layout.js';
 import {integerValue, objectRef} from '../src/value/index.js';
 import {blockingBackend, optimisticBackend} from './support/overlapping-test-backends.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 import {
-  FAILURE_MODES, coreTransactionFailure, failingAt, instrumented, withMutatingCalls, withRejectionEnvelope, withTransaction,
+  CORE_OUTCOME,
+  CORE_PROVENANCE,
+  CORE_SETTLEMENT,
+  FAILURE_MODES,
+  createCoreV044ErrorContract,
+  createCoreV044TransactionalRuntime,
+  failingAt,
+  instrumented,
+  withMutatingCalls,
+  withRejectionEnvelope,
+  withTransaction,
 } from './support/backend-transaction-probe.js';
 import {
   assertPublicationProofs, proveLostAnswerIsUnknown, proveOverlappingPublications,
@@ -493,29 +506,52 @@ test('mock: the overlap scenario reports truthfully that a serializing backend d
 });
 
 // A confirmed non-commit is a third answer, distinct from a contract conflict and from an unknown
-// outcome. Only a backend that says so confirms it: the Lagrange adapter, from Core's envelope
-// (test/lagrange-backend.test.js proves that reading). Here the envelope is emulated above the
-// adapter over SQLite, which really did roll back.
-test('a failure the backend confirms as not committed is reported as that, and anything less stays unknown', async () => {
-  const sql = BACKENDS[1][1];
-  const failed = 'injected failure before';
-  const attempt = (create, envelope, failAt = 3) => withImage(create, async ({backend, images, frontier, changes, before}) => {
-    const error = await withRejectionEnvelope(backend, envelope, () => withMutatingCalls(
-      backend, failingAt(failAt, 'before the call'),
-      () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
-    ));
-    assert.deepEqual(await storedState(backend), before, 'the backend rolled back');
-    // Whatever was reported, the same publication then goes through whole.
-    assert.equal((await images.publishRecordChangesAtFrontier(IMAGE, changes, frontier)).frontier, frontier + 4);
-    return {error, frontier};
-  });
+// outcome, and preserves truthful settlement ('rolled-back' vs 'cleanup-pending' vs 'unspecified')
+// without disclosing backend internals. Only a backend that authoritatively says so confirms it:
+// the Lagrange adapter via Core v0.4.4's public `ApplicationDatabaseError` and
+// `recoverApplicationCallbackError` contract (proven in test/lagrange-backend.test.js).
+test('a failure the backend confirms as not committed preserves settlement status, and anything less stays unknown', async () => {
+  const attemptOnCore = (mode, {failAt = 3, failureOrigin = 'statement'} = {}) => {
+    const harness = createCoreV044TransactionalRuntime({mode: 'rolled_back', failureOrigin});
+    const create = () => new LagrangeBackend({
+      runtime: harness.runtime,
+      ApplicationDatabaseError: harness.contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: harness.contract.recoverApplicationCallbackError,
+    });
+    return withImage(create, async ({backend, images, frontier, changes, before}) => {
+      harness.setMode(mode, {failureOrigin});
+      const error = await withMutatingCalls(
+        backend, failingAt(failAt, 'before the call'),
+        () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
+      );
+      const lastTx = harness.lastTransaction();
+      assert.deepEqual(await storedState(backend), before, 'records, history, and frontier are preserved');
+      if (mode === 'abort_decided_cleanup_pending') {
+        // Genuine durable abort with cleanup pending: no participant can subsequently prepare
+        // or commit the aborted transaction, and recovery cleanup finishes cleanly.
+        assert.equal(harness.decisionOf(lastTx.txId).decision, 'ROLLBACK');
+        for (const participantId of ['p1', 'p2']) {
+          assert.equal(harness.attemptParticipantPrepare(participantId, lastTx.txId).failureCode, 'TERMINAL');
+          assert.equal(harness.attemptParticipantCommit(participantId, lastTx.txId).failureCode, 'TERMINAL');
+        }
+        assert.deepEqual(harness.pendingRecoveryIds(), [lastTx.txId]);
+        assert.deepEqual(harness.runRecoveryCleanup(), [lastTx.txId]);
+        assert.deepEqual(harness.pendingRecoveryIds(), []);
+      }
+      // Whatever was reported, after cleanup the same publication goes through whole.
+      harness.setMode('rolled_back');
+      assert.equal((await images.publishRecordChangesAtFrontier(IMAGE, changes, frontier)).frontier, frontier + 4);
+      return {error, frontier, harness, lastTx};
+    });
+  };
 
-  // Confirmed, at every mutating call: Core's completed-rollback envelope, and its envelope for a
-  // COMMIT that failed before its commit point.
+  // Completed rollback at every mutating call, plus COMMIT failed before its commit point.
   for (let failAt = 1; failAt <= 8; failAt += 1) {
     // eslint-disable-next-line no-await-in-loop
-    const {error, frontier} = await attempt(sql, (original) => coreTransactionFailure(original.message), failAt);
+    const {error, frontier} = await attemptOnCore('rolled_back', {failAt, failureOrigin: 'statement'});
     named('RecordPublicationNotCommittedError')(error);
+    assert.equal(error.settlement, PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK);
+    assert.throws(() => { error.settlement = 'cleanup-pending'; }, TypeError, 'settlement is read-only');
     assert.deepEqual(
       {imageId: error.imageId, expectedFrontier: error.expectedFrontier, changeCount: error.changeCount},
       {imageId: IMAGE, expectedFrontier: frontier, changeCount: 4},
@@ -523,39 +559,249 @@ test('a failure the backend confirms as not committed is reported as that, and a
     assert.match(error.message, /was not committed/);
     assert.equal(error.cause.name, 'ApplicationDatabaseError');
   }
-  named('RecordPublicationNotCommittedError')(
-    (await attempt(sql, (original) => coreTransactionFailure(original.message, {operation: 'commit'}))).error,
-  );
+  const beforeCommitPoint = await attemptOnCore('commit_before_commit_point');
+  named('RecordPublicationNotCommittedError')(beforeCommitPoint.error);
+  assert.equal(beforeCommitPoint.error.settlement, PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK);
 
-  // Not confirmed: a failed ROLLBACK, an unknown commit outcome, and no envelope at all.
-  const unconfirmed = {
-    'failed ROLLBACK': (original) => coreTransactionFailure(original.message, {rollbackError: new Error('rollback broke')}),
-    'unknown commit outcome': (original) => coreTransactionFailure(original.message, {code: 'TRANSACTION_OUTCOME_UNKNOWN', operation: 'commit'}),
-    'no envelope': (original) => original,
-  };
-  for (const [label, envelope] of Object.entries(unconfirmed)) {
+  // Genuine durable abort with cleanup pending (statement failure).
+  const cleanupPendingStatement = await attemptOnCore('abort_decided_cleanup_pending', {failureOrigin: 'statement'});
+  named('RecordPublicationNotCommittedError')(cleanupPendingStatement.error);
+  assert.equal(cleanupPendingStatement.error.settlement, PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING);
+  assert.throws(() => { cleanupPendingStatement.error.settlement = 'rolled-back'; }, TypeError);
+  assert.match(cleanupPendingStatement.error.message, /cleanup pending/);
+  assert.equal(cleanupPendingStatement.error.cause.transactionSettlement, CORE_SETTLEMENT.ABORT_DECIDED_CLEANUP_PENDING);
+
+  // Genuine durable abort with cleanup pending when the callback threw a real StreamRevisionConflictError:
+  // MUST NOT unwrap the conflict; MUST report RecordPublicationNotCommittedError with 'cleanup-pending'
+  // and preserve records, history, and frontier!
+  {
+    const harness = createCoreV044TransactionalRuntime({mode: 'rolled_back', failureOrigin: 'callback'});
+    const create = () => new LagrangeBackend({
+      runtime: harness.runtime,
+      ApplicationDatabaseError: harness.contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: harness.contract.recoverApplicationCallbackError,
+    });
+    await withImage(create, async ({backend, images, frontier, changes}) => {
+      let intervened = false;
+      const error = await withTransaction(backend, async (transact, work) => {
+        if (!intervened) {
+          intervened = true;
+          await images.putObject(IMAGE, numbered('intruder', 1));
+          harness.setMode('abort_decided_cleanup_pending', {failureOrigin: 'callback'});
+        }
+        return await transact(work);
+      }, () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown));
+
+      assert.equal(intervened, true);
+      named('RecordPublicationNotCommittedError')(error);
+      assert.equal(error.settlement, PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING);
+      assert.equal(error.cause instanceof harness.contract.ApplicationDatabaseError, true);
+      assert.equal(error.cause.transactionSettlement, CORE_SETTLEMENT.ABORT_DECIDED_CLEANUP_PENDING);
+      assert.equal(harness.contract.recoverApplicationCallbackError(error.cause).recovered, false);
+      const lastTx = harness.lastTransaction();
+      assert.equal(lastTx.original.name, 'StreamRevisionConflictError');
+      for (const participantId of ['p1', 'p2']) {
+        assert.equal(harness.attemptParticipantPrepare(participantId, lastTx.txId).failureCode, 'TERMINAL');
+        assert.equal(harness.attemptParticipantCommit(participantId, lastTx.txId).failureCode, 'TERMINAL');
+      }
+      // Only the intruder's write is present; none of the aborted publication's changes landed.
+      assert.equal(await images.frontier(IMAGE), frontier + 1);
+      assert.equal(await images.getObject(IMAGE, 'fresh'), null);
+      assert.equal((await images.getObject(IMAGE, 'a')).slots.n.value, '1');
+      // After recovery cleanup, a fresh publication at the new frontier succeeds cleanly.
+      assert.deepEqual(harness.runRecoveryCleanup(), [lastTx.txId]);
+      harness.setMode('rolled_back', {failureOrigin: 'callback'});
+      const retried = await images.publishRecordChangesAtFrontier(IMAGE, changes, frontier + 1);
+      assert.equal(retried.frontier, frontier + 5);
+    });
+  }
+
+  // Unresolved rollback, commit decided during rollback, and unknown commit outcome all stay unknown.
+  for (const [label, mode] of [
+    ['unresolved rollback', 'unresolved_rollback'],
+    ['commit decided during rollback', 'commit_decided'],
+    ['unknown commit outcome', 'commit_unknown'],
+  ]) {
     // eslint-disable-next-line no-await-in-loop
-    const {error} = await attempt(sql, envelope);
+    const {error} = await attemptOnCore(mode);
     assert.equal(error.name, 'RecordPublicationOutcomeUnknownError', label);
   }
-  // A backend that does not confirm anything (the mock) leaves even the completed-rollback
-  // envelope unknown: the service never reads an envelope itself.
-  const onMock = await attempt(BACKENDS[0][1], (original) => coreTransactionFailure(original.message));
-  assert.equal(onMock.error.name, 'RecordPublicationOutcomeUnknownError');
-  assert.match(onMock.error.cause.message, new RegExp(failed));
 
-  // A contract conflict stays a conflict even on a backend that confirms rollbacks.
-  await withImage(sql, async ({backend, images, frontier, changes}) => {
-    let intervened = false;
-    await withTransaction(backend, async (transact, work) => {
-      if (!intervened) {
-        intervened = true;
-        await images.putObject(IMAGE, numbered('intruder', 1));
-      }
-      return await transact(work);
-    }, () => assert.rejects(images.publishRecordChangesAtFrontier(IMAGE, changes, frontier), named('StreamRevisionConflictError')));
-    assert.equal(intervened, true);
-  });
+  // Negative controls at publishRecordChangesAtFrontier: forged plain objects, copied fields,
+  // prototype-manipulated errors, proxies, and caller-constructed ApplicationDatabaseError are
+  // NEVER trusted as confirmed non-commits.
+  {
+    const contract = createCoreV044ErrorContract();
+    const authentic = contract.createCoreError('DISTRIBUTED_PARTICIPANT_FAILURE', 'rolled back', {
+      operation: 'query',
+      provenance: CORE_PROVENANCE.INFRASTRUCTURE_AUTHORITY,
+      transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+      transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
+      storageRetrySafe: true,
+      rollbackError: null,
+    });
+    const forgedCandidates = {
+      'forged plain object': () => Object.freeze(Object.assign(new Error('forged'), {
+        name: 'ApplicationDatabaseError',
+        code: 'DISTRIBUTED_PARTICIPANT_FAILURE',
+        operation: 'query',
+        provenance: CORE_PROVENANCE.INFRASTRUCTURE_AUTHORITY,
+        transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+        transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
+        storageRetrySafe: true,
+        rollbackError: null,
+      })),
+      'copied fields': () => Object.freeze({...authentic}),
+      'prototype-manipulated': () => Object.freeze(Object.defineProperties(
+        Object.create(contract.ApplicationDatabaseError.prototype),
+        Object.getOwnPropertyDescriptors(authentic),
+      )),
+      'Proxy over authentic error': () => new Proxy(authentic, {}),
+      'caller-constructed ApplicationDatabaseError': () => new contract.ApplicationDatabaseError('caller', {
+        code: 'DISTRIBUTED_PARTICIPANT_FAILURE',
+        provenance: CORE_PROVENANCE.INFRASTRUCTURE_AUTHORITY,
+        transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+        transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
+        storageRetrySafe: true,
+        rollbackError: null,
+      }),
+      'plain error without envelope': (original) => original,
+    };
+    for (const [label, makeError] of Object.entries(forgedCandidates)) {
+      // Inject directly at `runtime.openApplicationDatabase().transaction()` so each forged
+      // candidate passes through `LagrangeBackend.transaction()` itself (testing Core branding
+      // refusal, not only outer-wrapper rejection).
+      const sqlite = createSqliteApplicationRuntime();
+      const rejectingRuntime = {
+        ...sqlite,
+        openApplicationDatabase(...args) {
+          const database = sqlite.openApplicationDatabase(...args);
+          return Object.freeze({
+            query: (sql, params) => database.query(sql, params),
+            async transaction(work) {
+              try {
+                return await database.transaction(work);
+              } catch (original) {
+                throw makeError(original);
+              }
+            },
+          });
+        },
+      };
+      // eslint-disable-next-line no-await-in-loop
+      await withImage(() => new LagrangeBackend({
+        runtime: rejectingRuntime,
+        ApplicationDatabaseError: contract.ApplicationDatabaseError,
+        recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+      }), async ({backend, images, frontier, changes, before}) => {
+        const error = await withMutatingCalls(
+          backend, failingAt(3, 'before the call'),
+          () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
+        );
+        assert.equal(error?.name, 'RecordPublicationOutcomeUnknownError', `${label} must stay unknown`);
+        assert.deepEqual(await storedState(backend), before, label);
+      });
+    }
+
+    // Transaction-association negative controls at publishRecordChangesAtFrontier:
+    // (a) cross-backend authentic Core error, (b) extracted outerErr.rollbackError, and
+    // (c) callback throwing a previously captured authentic Core error on a non-wrapping runtime
+    // must ALL stay RecordPublicationOutcomeUnknownError.
+    const otherHarness = createCoreV044TransactionalRuntime({
+      contract,
+      mode: 'abort_decided_cleanup_pending',
+      failureOrigin: 'statement',
+    });
+    const otherBackend = new LagrangeBackend({
+      runtime: otherHarness.runtime,
+      ApplicationDatabaseError: contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+    });
+    await otherBackend.start();
+    let crossBackendError;
+    try {
+      crossBackendError = await otherBackend.transaction(async () => {
+        throw new Error('other backend failure');
+      }).then(() => null, (thrown) => thrown);
+      assert.equal(otherBackend.nonCommitSettlement(crossBackendError), PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING);
+    } finally {
+      await otherBackend.stop();
+    }
+
+    for (const [label, unassociatedError] of [
+      ['cross-backend authentic Core error', crossBackendError],
+      ['extracted rollbackError from authentic Core error', crossBackendError.rollbackError],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      await withImage(() => new LagrangeBackend({
+        runtime: createSqliteApplicationRuntime(),
+        ApplicationDatabaseError: contract.ApplicationDatabaseError,
+        recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+      }), async ({backend, images, frontier, changes, before}) => {
+        const error = await withRejectionEnvelope(backend, () => unassociatedError, () => withMutatingCalls(
+          backend, failingAt(3, 'before the call'),
+          () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
+        ));
+        assert.equal(error?.name, 'RecordPublicationOutcomeUnknownError', `${label} must stay unknown`);
+        assert.equal(error.cause, unassociatedError);
+        assert.deepEqual(await storedState(backend), before, label);
+      });
+    }
+
+    // Callback throwing a previously captured authentic Core error on a non-wrapping runtime.
+    await withImage(() => new LagrangeBackend({
+      runtime: createSqliteApplicationRuntime(),
+      ApplicationDatabaseError: contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+    }), async ({backend, images, frontier, changes, before}) => {
+      let calls = 0;
+      const error = await withMutatingCalls(backend, (name, call) => {
+        calls += 1;
+        if (calls !== 3) return call();
+        throw crossBackendError;
+      }, () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown));
+      assert.equal(error?.name, 'RecordPublicationOutcomeUnknownError');
+      assert.equal(error.cause, crossBackendError);
+      assert.deepEqual(await storedState(backend), before);
+    });
+
+    // A backend that does not confirm anything (the mock) leaves even an authentic Core error unknown.
+    await withImage(BACKENDS[0][1], async ({backend, images, frontier, changes}) => {
+      const error = await withRejectionEnvelope(backend, () => authentic, () => withMutatingCalls(
+        backend, failingAt(3, 'before the call'),
+        () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
+      ));
+      assert.equal(error?.name, 'RecordPublicationOutcomeUnknownError');
+      assert.equal(error.cause, authentic);
+    });
+  }
+
+  // RecordPublicationNotCommittedError refuses any settlement outside the closed vocabulary.
+  assert.throws(
+    () => new RecordPublicationNotCommittedError({imageId: IMAGE, expectedFrontier: 1, changeCount: 1, settlement: 'leaked-detail'}),
+    /invalid record publication non-commit settlement/,
+  );
+
+  // A contract conflict stays a conflict after completed rollback on Core v0.4.4.
+  {
+    const harness = createCoreV044TransactionalRuntime({mode: 'rolled_back', failureOrigin: 'callback'});
+    const create = () => new LagrangeBackend({
+      runtime: harness.runtime,
+      ApplicationDatabaseError: harness.contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: harness.contract.recoverApplicationCallbackError,
+    });
+    await withImage(create, async ({backend, images, frontier, changes}) => {
+      let intervened = false;
+      await withTransaction(backend, async (transact, work) => {
+        if (!intervened) {
+          intervened = true;
+          await images.putObject(IMAGE, numbered('intruder', 1));
+        }
+        return await transact(work);
+      }, () => assert.rejects(images.publishRecordChangesAtFrontier(IMAGE, changes, frontier), named('StreamRevisionConflictError')));
+      assert.equal(intervened, true);
+    });
+  }
 });
 
 // The conflict is decided BEFORE the backend is asked whether it confirms a non-commit. The
@@ -576,6 +822,7 @@ for (const [backendName, create] of BACKENDS) {
     await withImage(confirmingAll, async (fixture) => {
       const error = await withMutatingCalls(fixture.backend, failingAt(3, 'before the call'), () => publish(fixture));
       named('RecordPublicationNotCommittedError')(error);
+      assert.equal(error.settlement, PUBLICATION_NON_COMMIT_SETTLEMENT.UNSPECIFIED);
       assert.deepEqual(fixture.backend.asked, ['Error']);
       assert.deepEqual(await storedState(fixture.backend), fixture.before);
     });
@@ -664,6 +911,11 @@ for (const disjoint of [false, true]) {
       overlapped: true, settled: true, outsideRead: 'the Image as it was',
       loser: 'not committed, confirmed by the backend', winner: 'committed',
     });
+    assert.equal(result.settlements[result.loser], PUBLICATION_NON_COMMIT_SETTLEMENT.UNSPECIFIED);
+    assert.ok('provenance' in result.failures[result.loser]);
+    assert.ok('transactionOutcome' in result.failures[result.loser]);
+    assert.ok('transactionSettlement' in result.failures[result.loser]);
+    assert.ok('storageRetrySafe' in result.failures[result.loser]);
   });
 
   test(`overlap scenario control, ${pair}: a blocking backend leaves a contract conflict`, async () => {

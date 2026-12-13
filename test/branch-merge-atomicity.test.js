@@ -18,7 +18,12 @@ import {
 import {LagrangeBackend, MockBackend} from '../src/backend/index.js';
 import {history, records} from '../src/image/storage-layout.js';
 import {
-  FAILURE_MODES, coreTransactionFailure, failingAt, withMutatingCalls, withRejectionEnvelope, withTransaction,
+  FAILURE_MODES,
+  createCoreV044TransactionalRuntime,
+  failingAt,
+  withMutatingCalls,
+  withRejectionEnvelope,
+  withTransaction,
 } from './support/backend-transaction-probe.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 
@@ -1048,34 +1053,79 @@ for (const [backendName, create] of BACKENDS) {
 }
 
 // Recovery after a partial failure has three distinct answers at the merge: a conflict (the Image
-// moved, nothing written), a confirmed non-commit (the backend failed and confirms its rollback),
-// and an unknown outcome. The second is shown on the SQL adapter with Core's completed-rollback
-// envelope emulated above it; the mock confirms nothing, so the same failure there is unknown.
-test('a merge whose backend confirms the rollback reports a confirmed non-commit, not a conflict and not an unknown outcome', async () => {
+// moved, nothing written), a confirmed non-commit (the backend failed and confirms either completed
+// rollback or durable abort with cleanup pending), and an unknown outcome. Shown on the SQL adapter
+// wired with the Core v0.4.4 vault-branded runtime stand-in; the mock confirms nothing, so the same
+// failure there is unknown.
+test('a merge whose backend confirms non-commit reports truthful settlement, not a conflict and not an unknown outcome', async () => {
   const [, mock] = BACKENDS[0];
   const [, sql] = BACKENDS[1];
   const complete = await undisturbed(sql);
-  const failedMerge = (create, envelope) => withFixture(async (runtime) => {
-    const before = await rawState(runtime);
-    const error = await withRejectionEnvelope(runtime.backend, envelope, () => withMutatingCalls(
+  const failedMergeOnCore = (mode, options = {}) => {
+    const harness = createCoreV044TransactionalRuntime({mode, ...options});
+    const create = () => new LagrangeBackend({
+      runtime: harness.runtime,
+      ApplicationDatabaseError: harness.contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: harness.contract.recoverApplicationCallbackError,
+    });
+    return withFixture(async (runtime) => {
+      const before = await rawState(runtime);
+      harness.setMode(mode, options);
+      const error = await withMutatingCalls(
+        runtime.backend, failingAt(5, 'after the call returned'),
+        () => merge(runtime.images).then(() => null, (thrown) => thrown),
+      );
+      assert.deepEqual(await rawState(runtime), before, 'the backend rolled back');
+      if (mode === 'abort_decided_cleanup_pending') {
+        const failedTx = harness.lastTransaction();
+        assert.equal(harness.attemptParticipantCommit('p2', failedTx.txId).failureCode, 'TERMINAL');
+        assert.deepEqual(harness.runRecoveryCleanup(), [failedTx.txId]);
+      }
+      // Control and recovery: the same merge then applies whole.
+      harness.setMode('rolled_back');
+      assert.equal((await merge(runtime.images)).applied, true);
+      return {error, after: await rawState(runtime)};
+    }, {create});
+  };
+
+  const rolledBack = await failedMergeOnCore('rolled_back', {failureOrigin: 'statement'});
+  named('RecordPublicationNotCommittedError')(rolledBack.error);
+  assert.equal(rolledBack.error.settlement, 'rolled-back');
+  assert.ok(!(rolledBack.error instanceof BranchConflictError));
+  assert.deepEqual(rolledBack.after, complete.after);
+
+  const cleanupPending = await failedMergeOnCore('abort_decided_cleanup_pending', {failureOrigin: 'statement'});
+  named('RecordPublicationNotCommittedError')(cleanupPending.error);
+  assert.equal(cleanupPending.error.settlement, 'cleanup-pending');
+  assert.ok(!(cleanupPending.error instanceof BranchConflictError));
+  assert.deepEqual(cleanupPending.after, complete.after);
+
+  const unresolved = await failedMergeOnCore('unresolved_rollback', {failureOrigin: 'statement'});
+  named('RecordPublicationOutcomeUnknownError')(unresolved.error);
+
+  const commitDecided = await failedMergeOnCore('commit_decided', {failureOrigin: 'statement'});
+  named('RecordPublicationOutcomeUnknownError')(commitDecided.error);
+
+  const commitUnknown = await failedMergeOnCore('commit_unknown', {failureOrigin: 'statement'});
+  named('RecordPublicationOutcomeUnknownError')(commitUnknown.error);
+
+  // Mock confirms nothing, even if an authentic Core v0.4.4 rolled-back error is thrown above it.
+  const harness = createCoreV044TransactionalRuntime({mode: 'rolled_back', failureOrigin: 'statement'});
+  const authenticError = harness.contract.createCoreError('DISTRIBUTED_PARTICIPANT_FAILURE', 'rolled back', {
+    operation: 'query',
+    provenance: 'infrastructure_authority',
+    transactionOutcome: 'not_committed',
+    transactionSettlement: 'rolled_back',
+    storageRetrySafe: true,
+    rollbackError: null,
+  });
+  const unconfirming = await withFixture(async (runtime) => {
+    const error = await withRejectionEnvelope(runtime.backend, () => authenticError, () => withMutatingCalls(
       runtime.backend, failingAt(5, 'after the call returned'),
       () => merge(runtime.images).then(() => null, (thrown) => thrown),
     ));
-    assert.deepEqual(await rawState(runtime), before, 'the backend rolled back');
-    // Control and recovery: the same merge then applies whole.
-    assert.equal((await merge(runtime.images)).applied, true);
-    return {error, after: await rawState(runtime)};
-  }, {create});
-
-  const confirmed = await failedMerge(sql, (original) => coreTransactionFailure(original.message));
-  named('RecordPublicationNotCommittedError')(confirmed.error);
-  assert.ok(!(confirmed.error instanceof BranchConflictError));
-  assert.deepEqual(confirmed.after, complete.after);
-
-  const rollbackFailed = await failedMerge(sql, (original) => coreTransactionFailure(original.message, {rollbackError: new Error('rollback broke')}));
-  named('RecordPublicationOutcomeUnknownError')(rollbackFailed.error);
-
-  const unconfirming = await failedMerge(mock, (original) => coreTransactionFailure(original.message));
+    return {error};
+  }, {create: mock});
   named('RecordPublicationOutcomeUnknownError')(unconfirming.error);
 });
 

@@ -48,8 +48,18 @@ async function createLagrangeBackend({loaded, lagrangeFactory, options}) {
   }
 
   if (typeof loaded.module.createEmbeddedLagrange === 'function') {
+    if (
+      typeof loaded.module.ApplicationDatabaseError !== 'function' ||
+      typeof loaded.module.recoverApplicationCallbackError !== 'function'
+    ) {
+      throw new LagrangeIntegrationError(
+        'lagrange-server >=0.4.4 is required: missing public ApplicationDatabaseError or recoverApplicationCallbackError export',
+      );
+    }
     return new LagrangeBackend({
       createEmbeddedLagrange: loaded.module.createEmbeddedLagrange,
+      ApplicationDatabaseError: loaded.module.ApplicationDatabaseError,
+      recoverApplicationCallbackError: loaded.module.recoverApplicationCallbackError,
       configuration: options.configuration ?? {},
       namespace: options.namespace ?? 'lagrange-images',
     });
