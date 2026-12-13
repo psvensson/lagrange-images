@@ -248,6 +248,8 @@ function transactionView(database, isActive) {
 }
 
 class LagrangeBackend {
+  #rejectedTransactionErrors = new WeakSet();
+
   constructor({
     createEmbeddedLagrange,
     configuration = {},
@@ -360,6 +362,8 @@ class LagrangeBackend {
     assertWork(work);
     const database = this.assertStarted();
     let callbackConflict;
+    let callbackThrown = null;
+    let hasCallbackThrown = false;
     try {
       return await database.transaction(async (sqlTransaction) => {
         let active = true;
@@ -367,6 +371,8 @@ class LagrangeBackend {
         try {
           return await work(transaction);
         } catch (error) {
+          hasCallbackThrown = true;
+          callbackThrown = error;
           if (error instanceof StreamRevisionConflictError || error instanceof VersionConflictError) {
             callbackConflict = error;
           }
@@ -386,11 +392,17 @@ class LagrangeBackend {
       // Never unwrap on `abort_decided_cleanup_pending`, rollback failures,
       // uncertain commit outcomes, forged errors, or unrelated callback errors,
       // and never replay the callback automatically. Zero legacy fallback.
-      if (callbackConflict) {
-        const recovery = inspectCoreError(this, error);
-        if (recovery?.recovered === true && recovery.error === callbackConflict) {
-          throw callbackConflict;
-        }
+      const recovery = inspectCoreError(this, error);
+      if (callbackConflict && recovery?.recovered === true && recovery.error === callbackConflict) {
+        throw callbackConflict;
+      }
+      // Record authentic Core errors that actually rejected this backend's
+      // `database.transaction(...)` call (excluding an error thrown verbatim by
+      // the callback on a non-wrapping runtime), so `nonCommitSettlement` and
+      // `confirmsNoCommit` refuse cross-backend, autocommit `query()`,
+      // extracted `rollbackError`, and unassociated errors.
+      if (recovery !== null && (!hasCallbackThrown || error !== callbackThrown)) {
+        this.#rejectedTransactionErrors.add(error);
       }
       throw error;
     }
@@ -398,18 +410,24 @@ class LagrangeBackend {
 
   // Authoritative Core v0.4.4 non-commit settlement classification (ADR 0109
   // amendment). The adapter is the sole reader of Core's public
-  // `ApplicationDatabaseError` contract:
-  //   - authentic Core-branded error with `transactionOutcome === 'not_committed'`,
-  //     `storageRetrySafe === true`, `transactionSettlement === 'rolled_back'`,
-  //     and `rollbackError === null` -> 'rolled-back';
-  //   - authentic Core-branded error with `transactionOutcome === 'not_committed'`,
-  //     `storageRetrySafe === true`, and
-  //     `transactionSettlement === 'abort_decided_cleanup_pending'` -> 'cleanup-pending';
+  // `ApplicationDatabaseError` contract, strictly bound to authentic errors
+  // actually rejected by THIS backend's `transaction()`:
+  //   - authentic Core-branded error from `this.transaction()` with
+  //     `transactionOutcome === 'not_committed'`, `storageRetrySafe === true`,
+  //     `transactionSettlement === 'rolled_back'`, and `rollbackError === null`
+  //     -> 'rolled-back';
+  //   - authentic Core-branded error from `this.transaction()` with
+  //     `transactionOutcome === 'not_committed'`, `storageRetrySafe === true`,
+  //     and `transactionSettlement === 'abort_decided_cleanup_pending'`
+  //     -> 'cleanup-pending';
   //   - everything else (`not_started`, `unresolved`, `committed`,
   //     `transactionOutcome !== 'not_committed'`, `storageRetrySafe !== true`,
-  //     `provenance === 'ambiguous_outcome'`, unauthenticated/forged/copied/
-  //     caller-constructed errors, or missing Core contract exports) -> null.
+  //     `provenance === 'ambiguous_outcome'`, errors from another backend /
+  //     autocommit query / extracted `rollbackError` / rethrown callback error,
+  //     unauthenticated/forged/copied/caller-constructed errors, or missing
+  //     Core contract exports) -> null.
   nonCommitSettlement(error) {
+    if (!this.#rejectedTransactionErrors.has(error)) return null;
     if (!inspectCoreError(this, error)) return null;
     if (readOwnData(error, 'transactionOutcome') !== 'not_committed') return null;
     if (readOwnData(error, 'storageRetrySafe') !== true) return null;

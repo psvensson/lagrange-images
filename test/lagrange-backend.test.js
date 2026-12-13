@@ -547,37 +547,62 @@ test('SQL adapter classifies Core v0.4.4 non-commit settlements truthfully and r
     }
   }
 
-  // Non-envelopes, contract conflicts, and Core-branded errors with invalid field combinations.
-  const {harness, backend} = createCoreBackend();
-  const rolledBackWithRollbackError = harness.contract.createCoreError('QUERY_FAILED', 'contradictory', {
-    operation: 'transaction',
-    provenance: CORE_PROVENANCE.APPLICATION_CALLBACK,
-    transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
-    transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
-    storageRetrySafe: true,
-    rollbackError: harness.contract.createCoreError('ROLLBACK_FAILED', 'rollback broke', {
-      operation: 'rollback',
-      provenance: CORE_PROVENANCE.ROLLBACK_FAILURE,
-      transactionOutcome: CORE_OUTCOME.UNKNOWN,
-      transactionSettlement: CORE_SETTLEMENT.UNRESOLVED,
+  // Contradictory Core-branded errors rejected directly by `database.transaction()` (so they ARE
+  // associated with `this.transaction()`) must still be rejected by field checks.
+  const contract = createCoreV044ErrorContract();
+  const contradictoryCases = {
+    'rolled_back with non-null rollbackError': () => contract.createCoreError('QUERY_FAILED', 'contradictory', {
+      operation: 'transaction',
+      provenance: CORE_PROVENANCE.APPLICATION_CALLBACK,
+      transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+      transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
+      storageRetrySafe: true,
+      rollbackError: contract.createCoreError('ROLLBACK_FAILED', 'rollback broke', {
+        operation: 'rollback',
+        provenance: CORE_PROVENANCE.ROLLBACK_FAILURE,
+        transactionOutcome: CORE_OUTCOME.UNKNOWN,
+        transactionSettlement: CORE_SETTLEMENT.UNRESOLVED,
+        storageRetrySafe: false,
+      }),
+    }),
+    'abort_decided_cleanup_pending with storageRetrySafe false': () => contract.createCoreError('QUERY_FAILED', 'unsafe retry', {
+      operation: 'transaction',
+      provenance: CORE_PROVENANCE.INFRASTRUCTURE_AUTHORITY,
+      transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+      transactionSettlement: CORE_SETTLEMENT.ABORT_DECIDED_CLEANUP_PENDING,
       storageRetrySafe: false,
     }),
-  });
-  const notRetrySafeAbort = harness.contract.createCoreError('QUERY_FAILED', 'unsafe retry', {
-    operation: 'transaction',
-    provenance: CORE_PROVENANCE.INFRASTRUCTURE_AUTHORITY,
-    transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
-    transactionSettlement: CORE_SETTLEMENT.ABORT_DECIDED_CLEANUP_PENDING,
-    storageRetrySafe: false,
-  });
-  const ambiguousProvenanceNotCommitted = harness.contract.createCoreError('QUERY_FAILED', 'ambiguous', {
-    operation: 'transaction',
-    provenance: CORE_PROVENANCE.AMBIGUOUS_OUTCOME,
-    transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
-    transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
-    storageRetrySafe: true,
-    rollbackError: null,
-  });
+    'ambiguous_outcome provenance with not_committed': () => contract.createCoreError('QUERY_FAILED', 'ambiguous', {
+      operation: 'transaction',
+      provenance: CORE_PROVENANCE.AMBIGUOUS_OUTCOME,
+      transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+      transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
+      storageRetrySafe: true,
+      rollbackError: null,
+    }),
+  };
+  for (const [label, makeError] of Object.entries(contradictoryCases)) {
+    const {runtime, seen} = rejectingRuntime(makeError);
+    const backend = new LagrangeBackend({
+      runtime,
+      ApplicationDatabaseError: contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+    });
+    await backend.start();
+    try {
+      const failure = await backend.transaction(async () => {
+        throw new Error('trigger rejection');
+      }).then(() => null, (error) => error);
+      assert.equal(failure, seen.thrown, label);
+      assert.equal(backend.nonCommitSettlement(failure), null, label);
+      assert.equal(backend.confirmsNoCommit(failure), false, label);
+    } finally {
+      await backend.stop();
+    }
+  }
+
+  // Non-envelopes and contract conflicts never confirm.
+  const {backend} = createCoreBackend();
   for (const value of [
     undefined,
     null,
@@ -585,11 +610,140 @@ test('SQL adapter classifies Core v0.4.4 non-commit settlements truthfully and r
     new Error('plain'),
     {},
     new VersionConflictError({collection: 'c', key: 'k', expectedVersion: 0, actualVersion: 1}),
-    rolledBackWithRollbackError,
-    notRetrySafeAbort,
-    ambiguousProvenanceNotCommitted,
   ]) {
     assert.equal(backend.nonCommitSettlement(value), null);
     assert.equal(backend.confirmsNoCommit(value), false);
+  }
+});
+
+test('SQL adapter binds nonCommitSettlement and confirmsNoCommit strictly to errors rejected by this backend\'s transaction()', async () => {
+  const sharedContract = createCoreV044ErrorContract();
+  const {harness: harnessA, backend: backendA} = createCoreBackend({
+    contract: sharedContract,
+    mode: 'rolled_back',
+    failureOrigin: 'statement',
+  });
+  const {backend: backendB} = createCoreBackend({
+    contract: sharedContract,
+    mode: 'rolled_back',
+    failureOrigin: 'statement',
+  });
+  await backendA.start();
+  await backendB.start();
+  try {
+    // Positive controls on backendA: authentic rolled_back and abort_decided_cleanup_pending errors
+    // actually rejected by backendA.transaction() are classified truthfully on backendA.
+    harnessA.setMode('rolled_back', {failureOrigin: 'statement'});
+    const rolledBackFromA = await backendA.transaction(async (tx) => {
+      await tx.put('assoc', 'k1', {value: 1}, {expectedVersion: 0});
+      throw new Error('rolled back on A');
+    }).then(() => null, (error) => error);
+    assert.equal(backendA.nonCommitSettlement(rolledBackFromA), PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK);
+    assert.equal(backendA.confirmsNoCommit(rolledBackFromA), true);
+
+    harnessA.setMode('abort_decided_cleanup_pending', {failureOrigin: 'statement'});
+    const cleanupPendingFromA = await backendA.transaction(async (tx) => {
+      await tx.put('assoc', 'k2', {value: 2}, {expectedVersion: 0});
+      throw new Error('cleanup pending on A');
+    }).then(() => null, (error) => error);
+    assert.equal(backendA.nonCommitSettlement(cleanupPendingFromA), PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING);
+    assert.equal(backendA.confirmsNoCommit(cleanupPendingFromA), true);
+
+    // (a) Cross-backend negative control: backendB shares the exact same Core contract exports,
+    // yet refuses errors that rejected on backendA.transaction().
+    assert.equal(backendB.nonCommitSettlement(rolledBackFromA), null);
+    assert.equal(backendB.confirmsNoCommit(rolledBackFromA), false);
+    assert.equal(backendB.nonCommitSettlement(cleanupPendingFromA), null);
+    assert.equal(backendB.confirmsNoCommit(cleanupPendingFromA), false);
+
+    // (c) Extracted outerErr.rollbackError negative control: even though rollbackError is itself
+    // a Core-branded ApplicationDatabaseError with not_committed / abort_decided_cleanup_pending /
+    // storageRetrySafe: true, it was never the rejection of backendA.transaction() itself.
+    assert.ok(cleanupPendingFromA.rollbackError instanceof sharedContract.ApplicationDatabaseError);
+    assert.equal(cleanupPendingFromA.rollbackError.transactionOutcome, CORE_OUTCOME.NOT_COMMITTED);
+    assert.equal(cleanupPendingFromA.rollbackError.transactionSettlement, CORE_SETTLEMENT.ABORT_DECIDED_CLEANUP_PENDING);
+    assert.equal(cleanupPendingFromA.rollbackError.storageRetrySafe, true);
+    assert.equal(backendA.nonCommitSettlement(cleanupPendingFromA.rollbackError), null);
+    assert.equal(backendA.confirmsNoCommit(cleanupPendingFromA.rollbackError), false);
+
+    // Direct unassociated Core-branded error never thrown by backendA.transaction().
+    const unassociated = sharedContract.createCoreError('DISTRIBUTED_PARTICIPANT_FAILURE', 'never in tx', {
+      operation: 'query',
+      provenance: CORE_PROVENANCE.INFRASTRUCTURE_AUTHORITY,
+      transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+      transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
+      storageRetrySafe: true,
+      rollbackError: null,
+    });
+    assert.equal(backendA.nonCommitSettlement(unassociated), null);
+    assert.equal(backendA.confirmsNoCommit(unassociated), false);
+
+    // (b) Autocommit query() error outside transaction(): rejected by database.query() via get(),
+    // never by transaction().
+    const autocommitSqlite = createSqliteApplicationRuntime();
+    let failGet = false;
+    let autocommitError = null;
+    const autocommitRuntime = {
+      ...autocommitSqlite,
+      openApplicationDatabase(...args) {
+        const database = autocommitSqlite.openApplicationDatabase(...args);
+        return Object.freeze({
+          async query(sql, params) {
+            if (failGet) {
+              autocommitError = sharedContract.createCoreError('DISTRIBUTED_PARTICIPANT_FAILURE', 'autocommit failure', {
+                operation: 'query',
+                provenance: CORE_PROVENANCE.INFRASTRUCTURE_AUTHORITY,
+                transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+                transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK,
+                storageRetrySafe: true,
+                rollbackError: null,
+              });
+              throw autocommitError;
+            }
+            return await database.query(sql, params);
+          },
+          transaction: (work) => database.transaction(work),
+        });
+      },
+    };
+    const autocommitBackend = new LagrangeBackend({
+      runtime: autocommitRuntime,
+      ApplicationDatabaseError: sharedContract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: sharedContract.recoverApplicationCallbackError,
+    });
+    await autocommitBackend.start();
+    try {
+      failGet = true;
+      const caughtQueryErr = await autocommitBackend.get('assoc', 'k1').then(() => null, (error) => error);
+      assert.equal(caughtQueryErr, autocommitError);
+      assert.equal(autocommitBackend.nonCommitSettlement(caughtQueryErr), null);
+      assert.equal(autocommitBackend.confirmsNoCommit(caughtQueryErr), false);
+    } finally {
+      await autocommitBackend.stop();
+    }
+
+    // (d) Callback throwing a previously captured authentic Core error on a non-wrapping runtime:
+    // the runtime rethrows the callback's own error verbatim (`error === callbackThrown`), so this
+    // backend must NOT record or trust it as an authoritative transaction abort outcome.
+    const nonWrappingBackend = new LagrangeBackend({
+      runtime: createSqliteApplicationRuntime(),
+      ApplicationDatabaseError: sharedContract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: sharedContract.recoverApplicationCallbackError,
+    });
+    await nonWrappingBackend.start();
+    try {
+      const rethrown = await nonWrappingBackend.transaction(async (tx) => {
+        await tx.put('assoc', 'k3', {value: 3}, {expectedVersion: 0});
+        throw rolledBackFromA;
+      }).then(() => null, (error) => error);
+      assert.equal(rethrown, rolledBackFromA);
+      assert.equal(nonWrappingBackend.nonCommitSettlement(rethrown), null);
+      assert.equal(nonWrappingBackend.confirmsNoCommit(rethrown), false);
+    } finally {
+      await nonWrappingBackend.stop();
+    }
+  } finally {
+    await backendA.stop();
+    await backendB.stop();
   }
 });

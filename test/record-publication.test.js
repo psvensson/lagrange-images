@@ -668,20 +668,103 @@ test('a failure the backend confirms as not committed preserves settlement statu
       'plain error without envelope': (original) => original,
     };
     for (const [label, makeError] of Object.entries(forgedCandidates)) {
+      // Inject directly at `runtime.openApplicationDatabase().transaction()` so each forged
+      // candidate passes through `LagrangeBackend.transaction()` itself (testing Core branding
+      // refusal, not only outer-wrapper rejection).
+      const sqlite = createSqliteApplicationRuntime();
+      const rejectingRuntime = {
+        ...sqlite,
+        openApplicationDatabase(...args) {
+          const database = sqlite.openApplicationDatabase(...args);
+          return Object.freeze({
+            query: (sql, params) => database.query(sql, params),
+            async transaction(work) {
+              try {
+                return await database.transaction(work);
+              } catch (original) {
+                throw makeError(original);
+              }
+            },
+          });
+        },
+      };
+      // eslint-disable-next-line no-await-in-loop
+      await withImage(() => new LagrangeBackend({
+        runtime: rejectingRuntime,
+        ApplicationDatabaseError: contract.ApplicationDatabaseError,
+        recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+      }), async ({backend, images, frontier, changes, before}) => {
+        const error = await withMutatingCalls(
+          backend, failingAt(3, 'before the call'),
+          () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
+        );
+        assert.equal(error?.name, 'RecordPublicationOutcomeUnknownError', `${label} must stay unknown`);
+        assert.deepEqual(await storedState(backend), before, label);
+      });
+    }
+
+    // Transaction-association negative controls at publishRecordChangesAtFrontier:
+    // (a) cross-backend authentic Core error, (b) extracted outerErr.rollbackError, and
+    // (c) callback throwing a previously captured authentic Core error on a non-wrapping runtime
+    // must ALL stay RecordPublicationOutcomeUnknownError.
+    const otherHarness = createCoreV044TransactionalRuntime({
+      contract,
+      mode: 'abort_decided_cleanup_pending',
+      failureOrigin: 'statement',
+    });
+    const otherBackend = new LagrangeBackend({
+      runtime: otherHarness.runtime,
+      ApplicationDatabaseError: contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+    });
+    await otherBackend.start();
+    let crossBackendError;
+    try {
+      crossBackendError = await otherBackend.transaction(async () => {
+        throw new Error('other backend failure');
+      }).then(() => null, (thrown) => thrown);
+      assert.equal(otherBackend.nonCommitSettlement(crossBackendError), PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING);
+    } finally {
+      await otherBackend.stop();
+    }
+
+    for (const [label, unassociatedError] of [
+      ['cross-backend authentic Core error', crossBackendError],
+      ['extracted rollbackError from authentic Core error', crossBackendError.rollbackError],
+    ]) {
       // eslint-disable-next-line no-await-in-loop
       await withImage(() => new LagrangeBackend({
         runtime: createSqliteApplicationRuntime(),
         ApplicationDatabaseError: contract.ApplicationDatabaseError,
         recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
       }), async ({backend, images, frontier, changes, before}) => {
-        const error = await withRejectionEnvelope(backend, makeError, () => withMutatingCalls(
+        const error = await withRejectionEnvelope(backend, () => unassociatedError, () => withMutatingCalls(
           backend, failingAt(3, 'before the call'),
           () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
         ));
         assert.equal(error?.name, 'RecordPublicationOutcomeUnknownError', `${label} must stay unknown`);
+        assert.equal(error.cause, unassociatedError);
         assert.deepEqual(await storedState(backend), before, label);
       });
     }
+
+    // Callback throwing a previously captured authentic Core error on a non-wrapping runtime.
+    await withImage(() => new LagrangeBackend({
+      runtime: createSqliteApplicationRuntime(),
+      ApplicationDatabaseError: contract.ApplicationDatabaseError,
+      recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+    }), async ({backend, images, frontier, changes, before}) => {
+      let calls = 0;
+      const error = await withMutatingCalls(backend, (name, call) => {
+        calls += 1;
+        if (calls !== 3) return call();
+        throw crossBackendError;
+      }, () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown));
+      assert.equal(error?.name, 'RecordPublicationOutcomeUnknownError');
+      assert.equal(error.cause, crossBackendError);
+      assert.deepEqual(await storedState(backend), before);
+    });
+
     // A backend that does not confirm anything (the mock) leaves even an authentic Core error unknown.
     await withImage(BACKENDS[0][1], async ({backend, images, frontier, changes}) => {
       const error = await withRejectionEnvelope(backend, () => authentic, () => withMutatingCalls(

@@ -528,15 +528,20 @@ instances are unbranded and forced to `unknown` / `unresolved` / `storageRetrySa
    `RecordPublicationNotCommittedError` carries a read-only `settlement` property validated against
    this closed vocabulary and fixed non-leaking text; `authorizedMergeBranches` preserves
    `settlement` while continuing to strip `cause`.
-3. **Authoritative Core `v0.4.4` classification in `LagrangeBackend`.** `LagrangeBackend` authenticates
-   an error exclusively through `error instanceof ApplicationDatabaseError`, `Object.isFrozen(error)`,
-   and `recoverApplicationCallbackError(error)` not refusing with `'not_core_error'`. It maps
-   authentic errors with `transactionOutcome === 'not_committed'`, `storageRetrySafe === true`, and
-   `provenance !== 'ambiguous_outcome'` as follows:
+3. **Authoritative Core `v0.4.4` classification and transaction association in `LagrangeBackend`.**
+   `LagrangeBackend` records authentic Core errors actually rejected by `this.transaction()` in a
+   per-instance private `WeakSet` (excluding any error thrown verbatim by the callback on a
+   non-wrapping runtime) and authenticates every error exclusively through
+   `error instanceof ApplicationDatabaseError`, `Object.isFrozen(error)`, and
+   `recoverApplicationCallbackError(error)` not refusing with `'not_core_error'`. It maps
+   transaction-associated authentic errors with `transactionOutcome === 'not_committed'`,
+   `storageRetrySafe === true`, and `provenance !== 'ambiguous_outcome'` as follows:
    - `transactionSettlement === 'rolled_back'` with `rollbackError === null` -> `'rolled-back'`;
    - `transactionSettlement === 'abort_decided_cleanup_pending'` -> `'cleanup-pending'`;
    - everything else (`not_started`, `unresolved`, `committed`, `TRANSACTION_OUTCOME_UNKNOWN`,
-     `TRANSACTION_COMMIT_DECIDED`, `ROLLBACK_FAILED`, forged plain objects, copied fields,
+     `TRANSACTION_COMMIT_DECIDED`, `ROLLBACK_FAILED`, cross-backend errors, autocommit `query()`
+     errors outside `transaction()`, extracted `outerErr.rollbackError`, previously captured errors
+     rethrown by a callback on a non-wrapping runtime, forged plain objects, copied fields,
      prototype-manipulated objects, proxies, caller-constructed `new ApplicationDatabaseError(...)`,
      or unwired adapters) -> `null` (`RecordPublicationOutcomeUnknownError`).
 4. **Callback conflict recovery.** `LagrangeBackend.transaction()` recovers its exact callback
@@ -545,13 +550,25 @@ instances are unbranded and forced to `unknown` / `unresolved` / `storageRetrySa
    `abort_decided_cleanup_pending` is NOT unwrapped; it surfaces from `publishRecordChangesAtFrontier`
    as `RecordPublicationNotCommittedError` with `settlement: 'cleanup-pending'`. There is no
    automatic callback replay.
-5. **Qualification witnesses.** `test/lagrange-backend.test.js`, `test/record-publication.test.js`,
-   `test/branch-merge-atomicity.test.js`, `test/branch-history-authority.test.js`,
-   `test/backend-selection.test.js`, `fixtures/real-lagrange-backend-scenarios.js`,
-   `fixtures/record-publication-overlap-scenario.js`, and `test/lagrange-backend-real.test.js`
-   prove completed-rollback conflict recovery, genuine durable abort with cleanup pending (durable
-   `ROLLBACK` decision + participant abort tombstones refusing delayed `PREPARE`/`COMMIT` + recovery
-   cleanup), unresolved rollback / commit-decided / ambiguous commit, lost commit acknowledgement,
-   overlapping publications with v0.4.4 outcome telemetry, and all forged/copied/prototype/proxy/
-   caller-constructed negative controls. Real 3-process Core `v0.4.4` qualification runs on CI's
-   `lagrange-backend-integration` lane against `dee0bcb7`.
+5. **Qualification witnesses (stand-in vs real 3-process Core kept distinct).**
+   - *In-process stand-in contract witnesses (ordinary suite, without `lagrange-server` installed)*:
+     `test/lagrange-backend.test.js`, `test/record-publication.test.js`,
+     `test/branch-merge-atomicity.test.js`, `test/branch-history-authority.test.js`,
+     `test/backend-selection.test.js`, and `test/support/backend-transaction-probe.js` exercise an
+     in-process Core `v0.4.4` vault-branded error contract and a 2-participant transactional
+     coordinator stand-in over SQLite rollback to prove completed-rollback conflict recovery,
+     `abort_decided_cleanup_pending` (durable `ROLLBACK` decision + participant abort tombstones
+     refusing delayed `PREPARE`/`COMMIT` + recovery cleanup), unresolved rollback / commit-decided /
+     ambiguous commit, lost commit acknowledgement, per-instance transaction association (rejecting
+     cross-backend, autocommit `query()`, extracted `rollbackError`, and rethrown-callback errors),
+     and all forged/copied/prototype/proxy/caller-constructed negative controls.
+   - *Real 3-process Core `dee0bcb7` integration witnesses (CI `lagrange-backend-integration` lane)*:
+     `fixtures/real-lagrange-backend-scenarios.js`, `fixtures/record-publication-overlap-scenario.js`,
+     `fixtures/real-lagrange-backend-process.js`, and `test/lagrange-backend-real.test.js` run
+     against a real 3-process Core `v0.4.4` (`dee0bcb7`) source checkout on one physical host,
+     proving completed-rollback conflict recovery (`VersionConflictError`,
+     `StreamRevisionConflictError`), colliding and disjoint overlapping conditional publications
+     with Core `v0.4.4` outcome telemetry, lost commit acknowledgement, and branding/forged-error
+     negative controls against real Core `ApplicationDatabaseError` instances. They do not inject
+     participant rollback failures to trigger `abort_decided_cleanup_pending` on the 3-process
+     cluster.
