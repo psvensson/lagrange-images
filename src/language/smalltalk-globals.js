@@ -320,6 +320,34 @@ async function publishGlobal({images, imageId, name, bindingId, value, namespace
   return objectRef(imageId, bindingId);
 }
 
+// Publication for an installer that decided from an earlier observation that `name` was unbound.
+// It creates and never adopts: a name that has since been bound is a conflict, and the binding
+// record is inserted (`expectedVersion: 0`), so a record another writer created under the same id
+// is a conflict at the backend rather than a value to overwrite. The mapping write is conditional
+// on the namespace version read here, as in `publishGlobal`. Returns the version of the binding
+// record it created, for `rebindGlobalAt`. A conflict after the binding record was inserted leaves
+// that record unmapped.
+async function publishNewGlobal({images, imageId, name, bindingId, value, namespaceId = NAMESPACE_OBJECT_ID}) {
+  requiredText(name, 'global name');
+  requiredText(bindingId, 'global binding id');
+  const namespace = await requireNamespace({images, imageId, namespaceId});
+  const mapped = namespace.entries.get(name);
+  if (mapped) {
+    throw new SmalltalkGlobalConflictError(name, `was bound to ${mapped.objectId} after it was observed unbound`);
+  }
+  const stored = await images.putObject(imageId, {
+    id: bindingId,
+    shape: objectRef(imageId, GLOBAL_BINDING_SHAPE_ID),
+    behavior: objectRef(imageId, GLOBAL_BINDING_CLASS_ID),
+    slots: {[GLOBAL_BINDING_VALUE_SLOT]: value},
+    metadata: {},
+  }, {expectedVersion: 0});
+  const entries = new Map(namespace.entries);
+  entries.set(name, objectRef(imageId, bindingId));
+  await writeMapping({images, imageId, namespace, entries});
+  return stored._version;
+}
+
 async function resolveGlobal({images, imageId, name, namespaceId = NAMESPACE_OBJECT_ID}) {
   const namespace = await findNamespace({images, imageId, namespaceId});
   return namespace?.entries.get(name) ?? null;
@@ -386,20 +414,31 @@ async function reexportGlobals({
 // Changes the value on a stable identity. Already-compiled code observes it because it holds the
 // binding, not the value.
 async function rebindGlobal({images, imageId, bindingId, value}) {
+  await rebindGlobalAt({images, imageId, bindingId, value});
+  return objectRef(imageId, bindingId);
+}
+
+// `rebindGlobal`, returning the binding record's version afterwards. With `expectedVersion`, the
+// record must still be at that version: the caller wrote it last and nobody has since. The write
+// itself is conditional on the version read here either way.
+async function rebindGlobalAt({images, imageId, bindingId, value, expectedVersion}) {
   requiredText(bindingId, 'global binding id');
   const record = await images.getObject(imageId, bindingId);
   if (!record) throw new TypeError(`no global binding ${imageId}/${bindingId}`);
   await assertIsBinding({images, imageId, name: bindingId, binding: objectRef(imageId, bindingId)});
+  if (expectedVersion !== undefined && record._version !== expectedVersion) {
+    throw new SmalltalkGlobalConflictError(bindingId, 'was written by another writer after this installer wrote it');
+  }
   const current = record.slots?.[GLOBAL_BINDING_VALUE_SLOT];
-  if (canonicalRecordJson(current) === canonicalRecordJson(value)) return objectRef(imageId, bindingId);
-  await images.putObject(imageId, {
+  if (canonicalRecordJson(current) === canonicalRecordJson(value)) return record._version;
+  const stored = await images.putObject(imageId, {
     id: bindingId,
     shape: record.shape,
     behavior: record.behavior,
     slots: {[GLOBAL_BINDING_VALUE_SLOT]: value},
     metadata: record.metadata,
   }, {expectedVersion: record._version});
-  return objectRef(imageId, bindingId);
+  return stored._version;
 }
 
 // The same binding under a new name: identity survives, so compiled code is unaffected. The caller
@@ -593,8 +632,10 @@ export {
   globalDeclarations,
   installSmalltalkGlobalNamespace,
   publishGlobal,
+  publishNewGlobal,
   publishSmalltalkClassGlobals,
   rebindGlobal,
+  rebindGlobalAt,
   reexportGlobal,
   reexportGlobals,
   removeGlobal,

@@ -21,6 +21,7 @@ import {
   readCommonLispStructDefinition,
   readCommonLispSystemDefinition,
   readCommonLispVariableDefinition,
+  refuseSystemDefinitionEvaluation,
 } from './common-lisp.js';
 import {
   COMMON_LISP_DEFINITION_KIND,
@@ -103,6 +104,13 @@ function assertInstallNamespace(namespaceId, label) {
   }
 }
 
+// The namespace is read to plan the install and written to apply it: both are demanded, read
+// first, before the namespace is read.
+function requireNamespace(require, imageId, namespaceId) {
+  require(readDemand(imageId, namespaceId));
+  require(writeDemand(imageId, namespaceId));
+}
+
 function compareText(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -135,6 +143,11 @@ function requireInstallPlan(require, imageId, namespaceId, plan) {
       operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
       resource: commonLispDefinitionResource(imageId, kind, name, {namespaceId}),
     });
+  }
+  // A new struct or class gets a backing Smalltalk class. The owner reads whether one exists
+  // under that id, and refuses if it does: the read is the caller's.
+  for (const objectId of [...plan.reads].sort(compareText)) {
+    require(readDemand(imageId, objectId));
   }
 }
 
@@ -447,7 +460,7 @@ async function authorizedInstallCommonLispProgram({
     throw new TypeError('authorizedInstallCommonLispProgram source must contain at least one Common Lisp form');
   }
 
-  require(writeDemand(imageId, namespaceId));
+  requireNamespace(require, imageId, namespaceId);
 
   const result = await installCommonLispProgram({
     images: images ?? runtime?.images,
@@ -494,13 +507,17 @@ async function authorizedInstallCommonLispSystem({
   requiredText(asdSource, 'authorizedInstallCommonLispSystem asdSource');
   assertRequire(require, 'authorizedInstallCommonLispSystem');
 
-  const sysDef = parseCommonLispDefsystem(asdSource, {systemName});
-
-  require(writeDemand(imageId, namespaceId));
-  require({
-    operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
-    resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, sysDef.name, {namespaceId}),
+  const sysDef = parseCommonLispDefsystem(asdSource, {
+    systemName,
+    evaluation: refuseSystemDefinitionEvaluation(),
   });
+  const requireSystem = (name) => require({
+    operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+    resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, name, {namespaceId}),
+  });
+
+  requireNamespace(require, imageId, namespaceId);
+  requireSystem(sysDef.name);
 
   const installed = await installCommonLispSystem({
     images: images ?? runtime?.images,
@@ -516,6 +533,8 @@ async function authorizedInstallCommonLispSystem({
     admit: {
       execution: programExecution(require, imageId, namespaceId),
       plan: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+      // A dependency system supplied with the call is written too, and demanded like the first.
+      system: requireSystem,
     },
   });
 
@@ -595,9 +614,10 @@ async function authorizedInstallCommonLispSystemFromArtifact({
       `Common Lisp system artifact ${systemArtifact.imageId}/${artifactId} does not belong to image ${imageId}`,
     );
   }
+  assertInstallNamespace(namespaceId, 'authorizedInstallCommonLispSystemFromArtifact');
   assertRequire(require, 'authorizedInstallCommonLispSystemFromArtifact');
 
-  require(writeDemand(imageId, namespaceId));
+  requireNamespace(require, imageId, namespaceId);
 
   const effectiveImages = images ?? runtime?.images;
   await authorizeSystemArtifactGraph({
@@ -615,6 +635,14 @@ async function authorizedInstallCommonLispSystemFromArtifact({
     imageId,
     systemArtifact: objectRef(imageId, artifactId),
     lane,
+    // The stored system is installed like a supplied one: each component artifact's content is one
+    // program, admitted on the exact text read from the artifact. The system positions were
+    // demanded above, with the read of each artifact.
+    admit: {
+      execution: programExecution(require, imageId, namespaceId),
+      plan: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+      system: () => {},
+    },
   });
 
   return Object.freeze({
@@ -655,11 +683,12 @@ async function authorizedReplaceCommonLispDefinition({
 
   const execution = programExecution(require, imageId, namespaceId);
   const admitExecution = () => execution(sourceText);
-  // One form read with the standard readtable: reading it evaluates nothing.
-  const forms = readCommonLispSource(sourceText);
+  // Every form of the text is read before the forms are counted, so a reader macro defined in
+  // one form is used while the next is read: the read asks the gate like any other.
+  const forms = readCommonLispSource(sourceText, {evaluation: commonLispEvaluationGate(admitExecution)});
   validateReplacementForm(forms, validKind, canonicalName);
 
-  require(writeDemand(imageId, namespaceId));
+  requireNamespace(require, imageId, namespaceId);
   require({
     operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
     resource: commonLispDefinitionResource(imageId, validKind, canonicalName, {namespaceId}),
