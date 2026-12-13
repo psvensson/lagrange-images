@@ -2,9 +2,16 @@ import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority
 import {objectResource} from '../authority/object-resource.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
-import {requireWellFormedText} from '../support/portable-bytes.js';
+import {
+  base64urlDecode,
+  base64urlEncode,
+  requireWellFormedText,
+  utf8DecodeStrict,
+  utf8EncodeStrict,
+} from '../support/portable-bytes.js';
 import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {isPinnedRef} from '../value/index.js';
+import {projectObjectId} from './working-state.js';
 
 // Demand one operation on several image objects, for an authorized Project seam that reads more
 // than one object (bead lagrange-images-8cc6).
@@ -253,12 +260,183 @@ function createCanonicalRecordAllocator({crypto, defaultCrypto, label = 'allocat
   });
 }
 
+// --- Bounded heterogeneous Project materialization authority (beads wnxa, 1q19; ADR 0110) ---
+//
+// Creating durable records during a Project materialization is an authority distinct from
+// identity allocation, destination `object/write`, graph-edge `object/edge-write`, and code
+// execution. `project/materialize` scopes creation authority to `(imageId, projectId, kind)` for
+// the closed vocabulary of durable record kinds — and to `(imageId, projectId, 'code-artifact',
+// representation)` for CodeArtifacts so callers explicitly admit each CodeArtifact representation
+// they allow to be materialized (without widening `object/write` on the Project or generalizing
+// class-scoped `object/create`, and without granting execution authority).
+//
+// Resource encoding uses dot-separated strict base64url parts over strict UTF-8 (ADR 0108):
+//   - 3 parts for `shape`, `object`, `lexical-environment`, `block`
+//   - 4 parts for `code-artifact` (fourth part is `representation`)
+// Because `imageResource` has 1 part and `objectResource` has 2 parts, and canonical base64url
+// excludes `.`, the resource spaces are strictly injective and pairwise disjoint.
+const PROJECT_MATERIALIZE_OPERATION = 'project/materialize';
+const PROJECT_MATERIALIZE_RESOURCE_V0 = 'project-materialize-resource/v0';
+const PROJECT_MATERIALIZE_RECORD_KINDS = Object.freeze([
+  'shape',
+  'object',
+  'code-artifact',
+  'lexical-environment',
+  'block',
+]);
+const PROJECT_MATERIALIZE_KIND_SET = new Set(PROJECT_MATERIALIZE_RECORD_KINDS);
+const MATERIALIZE_SEPARATOR = '.';
+
+function requireNonEmptyText(value, label) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TypeError(`${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function encodeMaterializePart(value, label) {
+  return base64urlEncode(utf8EncodeStrict(requireNonEmptyText(value, label), label));
+}
+
+function decodeMaterializePart(part, label) {
+  let text = null;
+  try {
+    const decoded = base64urlDecode(part);
+    if (base64urlEncode(decoded) === part) text = utf8DecodeStrict(decoded);
+  } catch {
+    text = null;
+  }
+  if (text === null || text.length === 0) throw new TypeError(`invalid ${label}`);
+  return text;
+}
+
+function assertMaterializeProjectId(projectId, label) {
+  requireNonEmptyText(projectId, label);
+  requireWellFormedText(projectId, label);
+  // Single owner for the `/member/` Project-id confinement rule (`working-state.js`, bead ij3q).
+  projectObjectId(projectId);
+  return projectId;
+}
+
+function assertMaterializeRecordKind(kind) {
+  if (typeof kind !== 'string' || !PROJECT_MATERIALIZE_KIND_SET.has(kind)) {
+    throw new TypeError(
+      `project materialize record kind must be one of ${PROJECT_MATERIALIZE_RECORD_KINDS.join(', ')}`,
+    );
+  }
+  return kind;
+}
+
+function projectMaterializeResource(imageId, projectId, kind, options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('project materialize resource options must be a plain object');
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== 'representation') {
+      throw new TypeError(`unknown project materialize resource option: ${key}`);
+    }
+  }
+  const encodedImage = encodeMaterializePart(imageId, 'project materialize resource imageId');
+  const encodedProject = encodeMaterializePart(
+    assertMaterializeProjectId(projectId, 'project materialize resource projectId'),
+    'project materialize resource projectId',
+  );
+  const validKind = assertMaterializeRecordKind(kind);
+  const encodedKind = encodeMaterializePart(validKind, 'project materialize resource kind');
+  if (validKind === 'code-artifact') {
+    const encodedRepresentation = encodeMaterializePart(
+      options.representation,
+      'project materialize resource code-artifact representation',
+    );
+    return encodedImage
+      + MATERIALIZE_SEPARATOR + encodedProject
+      + MATERIALIZE_SEPARATOR + encodedKind
+      + MATERIALIZE_SEPARATOR + encodedRepresentation;
+  }
+  if (options.representation !== undefined && options.representation !== null) {
+    throw new TypeError(`project materialize resource for kind ${validKind} must not specify representation`);
+  }
+  return encodedImage + MATERIALIZE_SEPARATOR + encodedProject + MATERIALIZE_SEPARATOR + encodedKind;
+}
+
+function parseProjectMaterializeResource(resource) {
+  const text = requireNonEmptyText(resource, 'project materialize resource');
+  const parts = text.split(MATERIALIZE_SEPARATOR);
+  if (parts.length !== 3 && parts.length !== 4) {
+    throw new TypeError(`invalid ${PROJECT_MATERIALIZE_RESOURCE_V0}: ${resource}`);
+  }
+  const imageId = decodeMaterializePart(parts[0], `${PROJECT_MATERIALIZE_RESOURCE_V0} imageId`);
+  const projectId = decodeMaterializePart(parts[1], `${PROJECT_MATERIALIZE_RESOURCE_V0} projectId`);
+  assertMaterializeProjectId(projectId, `${PROJECT_MATERIALIZE_RESOURCE_V0} projectId`);
+  const kind = decodeMaterializePart(parts[2], `${PROJECT_MATERIALIZE_RESOURCE_V0} kind`);
+  assertMaterializeRecordKind(kind);
+  if (kind === 'code-artifact') {
+    if (parts.length !== 4) {
+      throw new TypeError(`invalid ${PROJECT_MATERIALIZE_RESOURCE_V0}: code-artifact requires representation`);
+    }
+    const representation = decodeMaterializePart(parts[3], `${PROJECT_MATERIALIZE_RESOURCE_V0} representation`);
+    return Object.freeze({imageId, projectId, kind, representation});
+  }
+  if (parts.length !== 3) {
+    throw new TypeError(`invalid ${PROJECT_MATERIALIZE_RESOURCE_V0}: ${kind} must not include representation`);
+  }
+  return Object.freeze({imageId, projectId, kind, representation: null});
+}
+
+function requireProjectMaterializations(require, {imageId, projectId, entries} = {}) {
+  assertSynchronousRequire(require, 'project materialization authority check');
+  encodeMaterializePart(imageId, 'project materialize resource imageId');
+  assertMaterializeProjectId(projectId, 'project materialize resource projectId');
+  if (!Array.isArray(entries)) {
+    throw new TypeError('project materialization entries must be an array');
+  }
+  const seen = new TupleSet(2);
+  const distinct = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new TypeError('project materialization entry must be a plain object');
+    }
+    const kind = assertMaterializeRecordKind(entry.kind);
+    const representation = kind === 'code-artifact' ? entry.representation : null;
+    if (kind === 'code-artifact') {
+      encodeMaterializePart(representation, 'project materialize resource code-artifact representation');
+    } else if (entry.representation !== undefined && entry.representation !== null) {
+      throw new TypeError(`project materialize entry for kind ${kind} must not specify representation`);
+    }
+    const dedupeRep = representation ?? '';
+    if (seen.has([kind, dedupeRep])) continue;
+    seen.add([kind, dedupeRep]);
+    distinct.push({kind, representation});
+  }
+  distinct.sort((a, b) => compareText(a.kind, b.kind) || compareText(a.representation ?? '', b.representation ?? ''));
+  // Build every resource name before issuing the first demand so any invalid identity refuses
+  // the whole list with zero demands.
+  const demands = distinct.map(({kind, representation}) => ({
+    operation: PROJECT_MATERIALIZE_OPERATION,
+    resource: projectMaterializeResource(
+      imageId,
+      projectId,
+      kind,
+      kind === 'code-artifact' ? {representation} : {},
+    ),
+  }));
+  for (const demand of demands) {
+    invokeRequireSynchronously(require, demand, 'project materialization authority check');
+  }
+}
+
 export {
   OwnerAllocationCollisionError,
+  PROJECT_MATERIALIZE_OPERATION,
+  PROJECT_MATERIALIZE_RECORD_KINDS,
+  PROJECT_MATERIALIZE_RESOURCE_V0,
   assertUnreservedAllocatedRecordId,
   createCanonicalRecordAllocator,
   isReservedAllocatedRecordId,
   observeRecordsInDemandRounds,
+  parseProjectMaterializeResource,
+  projectMaterializeResource,
   requireObjectsInCanonicalOrder,
+  requireProjectMaterializations,
   translateOwnerAllocationCollision,
 };

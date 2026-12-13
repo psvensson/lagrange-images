@@ -11,3 +11,10 @@ export * from './branches.js';
 export * from './file-projection.js';
 export * from './conventions.js';
 export * from './local-library.js';
+export {
+  PROJECT_MATERIALIZE_OPERATION,
+  PROJECT_MATERIALIZE_RECORD_KINDS,
+  PROJECT_MATERIALIZE_RESOURCE_V0,
+  parseProjectMaterializeResource,
+  projectMaterializeResource,
+} from './object-demands.js';
