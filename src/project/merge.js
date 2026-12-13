@@ -1,3 +1,4 @@
+import {assertSynchronousRequire} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION} from '../authority/object-resource.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
 import {mergeImageFrontiers} from '../graph/merge.js';
@@ -709,9 +710,7 @@ async function authorizedMergeProjects({
   requiredText(leftProjectId, 'leftProjectId');
   requiredText(rightImageId, 'rightImageId');
   requiredText(rightProjectId, 'rightProjectId');
-  if (typeof require !== 'function') {
-    throw new TypeError('authorizedMergeProjects requires a require(demand) authority-check function');
-  }
+  assertSynchronousRequire(require, 'authorizedMergeProjects');
 
   requireObjectsInCanonicalOrder(require, OBJECT_READ_OPERATION, [
     {imageId: baseImageId, objectId: projectObjectId(baseProjectId)},

@@ -1,4 +1,5 @@
 import {TupleMap} from '../support/tuple-map.js';
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {
   FOREIGN_RUNTIME_CALL_OPERATION,
   foreignRuntimeCallResource,
@@ -131,14 +132,16 @@ function createForeignRuntimeCallableInterfaceV1Executor({
         || typeof code.metadata?.requiredOperation === 'string',
       );
       if (enforceCallAuthority) {
-        if (typeof require !== 'function') {
-          throw new TypeError('foreign runtime callable with requireCallAuthority requires a require(demand) function');
-        }
+        assertSynchronousRequire(require, 'foreign runtime callable with requireCallAuthority');
         const operation = typeof code.metadata?.requiredOperation === 'string' && code.metadata.requiredOperation.length > 0
           ? code.metadata.requiredOperation
           : FOREIGN_RUNTIME_CALL_OPERATION;
         const resource = foreignRuntimeCallResource(runtimeDefinition.imageId, runtimeDefinition.objectId, descriptor.interface);
-        require({operation, resource});
+        invokeRequireSynchronously(
+          require,
+          {operation, resource},
+          'foreign runtime callable with requireCallAuthority',
+        );
       }
 
       const instance = await cache.get({definition: runtimeDefinition, artifact: definitionArtifact});

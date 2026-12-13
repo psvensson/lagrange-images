@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
 import {canonicalizeValue, isObjectRef, objectRef} from '../value/index.js';
 import {arenaImagesView} from './lexical-cells.js';
 import {promoteClosure} from './closure-promotion.js';
@@ -472,7 +473,10 @@ class ActivationExecutor {
         require: whileActive('require', (demand) => {
           if (!this.authority) throw new TypeError('no authority service is configured; this execution has no capabilities');
           if (authority === null) throw new TypeError('no authority context was supplied; this execution has no capabilities');
-          return this.authority.require(authority, demand);
+          const authorityRequire = this.authority.require;
+          assertSynchronousRequire(authorityRequire, 'activation executor');
+          const result = authorityRequire.call(this.authority, authority, demand);
+          assertSynchronousRequireResult(result, 'activation executor');
         }),
         lookupBinding: whileActive('lookupBinding', async (bindingId) => {
           if (!activation.environment) throw new TypeError(`lexical binding not found: ${bindingId}`);

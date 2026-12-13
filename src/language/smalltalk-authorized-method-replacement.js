@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
 import {isObjectRef, objectRef} from '../value/index.js';
 import {
@@ -211,12 +212,11 @@ function assertServices(images, compilation) {
 }
 
 function assertRequire(require) {
-  if (typeof require !== 'function') {
-    throw new SmalltalkMethodReplacementInputError(
-      'authorizedReplaceSmalltalkMethod requires a require(demand) authority-check function',
-    );
-  }
-  return require;
+  return assertSynchronousRequire(
+    require,
+    'authorizedReplaceSmalltalkMethod',
+    {ErrorClass: SmalltalkMethodReplacementInputError},
+  );
 }
 
 // The current binding at this position, through the ONE representation-neutral current-binding
@@ -285,10 +285,15 @@ async function authorizedReplaceSmalltalkMethod({
   const parsed = parseSmalltalkMethodPositionToken(expectedVersionToken, {imageId, classRef, selector});
   const observed = objectRef(parsed.imageId, parsed.objectId);
 
-  require({
-    operation: OBJECT_WRITE_OPERATION,
-    resource: objectResource(imageId, classRef.objectId),
-  });
+  invokeRequireSynchronously(
+    require,
+    {
+      operation: OBJECT_WRITE_OPERATION,
+      resource: objectResource(imageId, classRef.objectId),
+    },
+    'authorizedReplaceSmalltalkMethod',
+    {ErrorClass: SmalltalkMethodReplacementInputError},
+  );
 
   const current = await currentBinding({images, imageId, classRef, selector});
   // An ABSENT selector is stale, not a fresh definition — the same rule C1 applies, for the same

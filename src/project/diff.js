@@ -1,3 +1,4 @@
+import {assertSynchronousRequire} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION} from '../authority/object-resource.js';
 import {diffImageFrontiers, reconstructImageRecordsAtFrontier} from '../graph/diff.js';
 import {isObjectRef} from '../value/index.js';
@@ -176,9 +177,7 @@ async function authorizedDiffProjects({
   requiredText(fromProjectId, 'fromProjectId');
   requiredText(toImageId, 'toImageId');
   requiredText(toProjectId, 'toProjectId');
-  if (typeof require !== 'function') {
-    throw new TypeError('authorizedDiffProjects requires a require(demand) authority-check function');
-  }
+  assertSynchronousRequire(require, 'authorizedDiffProjects');
 
   requireObjectsInCanonicalOrder(require, OBJECT_READ_OPERATION, [
     {imageId: fromImageId, objectId: projectObjectId(fromProjectId)},
