@@ -218,6 +218,13 @@ import {
   planImageShapeMigration,
 } from './object/migration.js';
 import {
+  PROJECT_MATERIALIZE_OPERATION,
+  PROJECT_MATERIALIZE_RECORD_KINDS,
+  PROJECT_MATERIALIZE_RESOURCE_V0,
+  parseProjectMaterializeResource,
+  projectMaterializeResource,
+} from './project/object-demands.js';
+import {
   addProjectMember,
   authorizedReadProject,
   authorizedReadProjectDescriptor,
@@ -606,6 +613,11 @@ export {
   createProject,
   addProjectMember,
   projectObjectId,
+  PROJECT_MATERIALIZE_OPERATION,
+  PROJECT_MATERIALIZE_RECORD_KINDS,
+  PROJECT_MATERIALIZE_RESOURCE_V0,
+  projectMaterializeResource,
+  parseProjectMaterializeResource,
   // The authorized native Smalltalk browsing seam (bead lagrange-images-jtz): the Object
   // Environment's production read for a native class and for one of its methods. Exact owner
   // functions from src/language/smalltalk-browse.js, never portable-runtime wrappers.

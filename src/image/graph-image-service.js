@@ -413,9 +413,11 @@ async function createRecordBatch(service, imageId, inputs, expectedFrontier = un
 
   // Phase 3 — relational validation via the overlay, reusing EXACTLY the
   // single-record semantic owners. Any failure -> ZERO records, ZERO history.
+  // Insert-only (`expectedVersion: 0` in Phase 4): pass `existing: null` (matching
+  // `putCodeArtifact`) so every record kind fails uniformly with `VersionConflictError` on
+  // pre-existing occupancy rather than pre-reading and surfacing kind/layout diagnostics.
   for (const candidate of candidates) {
-    const existing = await service.getRecord(imageId, candidate.id);
-    await validateCandidateRecord(candidate, {resolve: resolveOverlay, resolveKind, existing});
+    await validateCandidateRecord(candidate, {resolve: resolveOverlay, resolveKind, existing: null});
   }
 
   // Phase 4 — ONE backend transaction. Each candidate put insert-only
@@ -1071,4 +1073,34 @@ class ImageService {
   }
 }
 
-export {ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError};
+// Strip backend-derived `cause` when a publication failure crosses an authorized seam (ADR 0109 +
+// Core v0.4.4 amendment), preserving only closed fields (`imageId`, `expectedFrontier`,
+// `changeCount`, and closed `settlement` for non-commit). Matched by `error.name`.
+function sanitizePublicationFailureError(error) {
+  if (error?.name === 'RecordPublicationNotCommittedError') {
+    const settlement = VALID_NON_COMMIT_SETTLEMENTS.has(error.settlement)
+      ? error.settlement
+      : PUBLICATION_NON_COMMIT_SETTLEMENT.UNSPECIFIED;
+    return new RecordPublicationNotCommittedError({
+      imageId: error.imageId,
+      expectedFrontier: error.expectedFrontier,
+      changeCount: error.changeCount,
+      settlement,
+    });
+  }
+  if (error?.name === 'RecordPublicationOutcomeUnknownError') {
+    return new RecordPublicationOutcomeUnknownError({
+      imageId: error.imageId,
+      expectedFrontier: error.expectedFrontier,
+      changeCount: error.changeCount,
+    });
+  }
+  return error;
+}
+
+export {
+  ImageService,
+  RecordPublicationNotCommittedError,
+  RecordPublicationOutcomeUnknownError,
+  sanitizePublicationFailureError,
+};

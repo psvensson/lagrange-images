@@ -15,8 +15,7 @@ import {
   mergeBranches,
 } from '../graph/branches.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
-import {PUBLICATION_NON_COMMIT_SETTLEMENT} from '../backend/backend-contract.js';
-import {RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError} from '../image/graph-image-service.js';
+import {sanitizePublicationFailureError} from '../image/graph-image-service.js';
 import {parseObjectVersionToken} from '../object/version-token.js';
 import {isObjectRef, objectRef} from '../value/index.js';
 import {diffProjectDescriptors} from './diff.js';
@@ -437,11 +436,6 @@ async function authorizedDiffBranches({
   });
 }
 
-const PUBLICATION_FAILURES = new Map([
-  ['RecordPublicationNotCommittedError', RecordPublicationNotCommittedError],
-  ['RecordPublicationOutcomeUnknownError', RecordPublicationOutcomeUnknownError],
-]);
-
 async function authorizedMergeBranches({
   images,
   imageId,
@@ -509,26 +503,9 @@ async function authorizedMergeBranches({
       beforeApply: authorizeWrites,
     });
   } catch (error) {
-    // The publication's two failures that are not conflicts carry the backend's own failure as
-    // `cause` (ADR 0109). No backend-derived text reaches a caller restricted to its grants:
-    // the same class is raised with its closed fields (Image, frontier, change count, and closed
-    // settlement status for non-commit) and no cause. Matched by name (docs/domain-agent-rules.md).
-    const Sanitized = PUBLICATION_FAILURES.get(error?.name);
-    if (Sanitized) {
-      const fields = {
-        imageId: error.imageId,
-        expectedFrontier: error.expectedFrontier,
-        changeCount: error.changeCount,
-      };
-      if (Sanitized === RecordPublicationNotCommittedError) {
-        const validSettlements = Object.values(PUBLICATION_NON_COMMIT_SETTLEMENT);
-        fields.settlement = validSettlements.includes(error.settlement)
-          ? error.settlement
-          : PUBLICATION_NON_COMMIT_SETTLEMENT.UNSPECIFIED;
-      }
-      throw new Sanitized(fields);
-    }
-    throw error;
+    // Strip backend-derived `cause` across the authorized seam via the publication error owner
+    // (ADR 0109 + Core v0.4.4 amendment), preserving closed fields including `settlement`.
+    throw sanitizePublicationFailureError(error);
   }
 }
 

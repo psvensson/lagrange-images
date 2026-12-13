@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
+  PROJECT_MATERIALIZE_OPERATION,
+  PROJECT_MATERIALIZE_RECORD_KINDS,
   authorizedReadProjectDescriptor,
   authorizedRenameProject,
   authorizedReadProject,
@@ -15,6 +17,8 @@ import {
   objectVersionToken,
   parseImageResource,
   parseObjectResource,
+  parseProjectMaterializeResource,
+  projectMaterializeResource,
   projectObjectId,
   projectTestEntryResource,
   smalltalkMethodPositionResource,
@@ -26,7 +30,7 @@ import {pinnedRef} from '../src/value/scalars.js';
 import {createObjectRecord, createShapeRecord} from '../src/object/model.js';
 import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRecord} from '../src/execution/model.js';
 import {parseObjectVersionToken} from '../src/object/version-token.js';
-import {requireObjectsInCanonicalOrder} from '../src/project/object-demands.js';
+import {requireObjectsInCanonicalOrder, requireProjectMaterializations} from '../src/project/object-demands.js';
 import {parseSmalltalkMethodPositionToken, smalltalkMethodPositionToken} from '../src/language/smalltalk-method-position-token.js';
 import {commonLispDefinitionResource, commonLispProgramResource} from '../src/language/common-lisp-definition-resource.js';
 
@@ -184,6 +188,9 @@ const ENCODERS = {
   'imageResource (imageId)': (text) => imageResource(text),
   'objectResource (imageId)': (text) => objectResource(text, 'o'),
   'objectResource (objectId)': (text) => objectResource('i', text),
+  'projectMaterializeResource (imageId)': (text) => projectMaterializeResource(text, 'p', 'object'),
+  'projectMaterializeResource (projectId)': (text) => projectMaterializeResource('i', text, 'object'),
+  'projectMaterializeResource (code-artifact representation)': (text) => projectMaterializeResource('i', 'p', 'code-artifact', {representation: text}),
   'foreignRuntimeCallResource (imageId)': (text) => foreignRuntimeCallResource(text, 'd'),
   'foreignRuntimeCallResource (definitionId)': (text) => foreignRuntimeCallResource('i', text),
   'foreignRuntimeCallResource (string target)': (text) => foreignRuntimeCallResource('i', 'd', `t${text}`),
@@ -482,4 +489,109 @@ test('an authorized seam given an ill-formed id refuses before any demand and an
       recording.restore();
     }
   });
+});
+
+test('projectMaterializeResource and parseProjectMaterializeResource are strict injective inverses over the closed kind vocabulary', () => {
+  assert.equal(PROJECT_MATERIALIZE_OPERATION, 'project/materialize');
+  assert.deepEqual(PROJECT_MATERIALIZE_RECORD_KINDS, ['shape', 'object', 'code-artifact', 'lexical-environment', 'block']);
+  assert.ok(Object.isFrozen(PROJECT_MATERIALIZE_RECORD_KINDS));
+
+  const seen = new Set();
+  for (const imageId of ['img', 'a.b', 'a/b', 'i', '\uFEFFimg']) {
+    for (const projectId of ['app', 'a.b', 'org/app', 'p', '\uFEFFapp']) {
+      for (const kind of PROJECT_MATERIALIZE_RECORD_KINDS) {
+        if (kind === 'code-artifact') {
+          for (const representation of ['neutral-expression/v0', 'wasm-module/v2', 'rep.dot', 'rep']) {
+            const resource = projectMaterializeResource(imageId, projectId, kind, {representation});
+            assert.equal(resource.split('.').length, 4, `code-artifact resource must have 4 parts: ${resource}`);
+            assert.equal(seen.has(resource), false, `duplicate resource ${resource}`);
+            seen.add(resource);
+            assert.deepEqual(parseProjectMaterializeResource(resource), {imageId, projectId, kind, representation});
+            // Disjoint from imageResource (1 part) and objectResource (2 parts).
+            assert.throws(() => parseImageResource(resource), TypeError);
+            assert.throws(() => parseObjectResource(resource), TypeError);
+          }
+        } else {
+          const resource = projectMaterializeResource(imageId, projectId, kind);
+          assert.equal(resource.split('.').length, 3, `${kind} resource must have 3 parts: ${resource}`);
+          assert.equal(seen.has(resource), false, `duplicate resource ${resource}`);
+          seen.add(resource);
+          assert.deepEqual(parseProjectMaterializeResource(resource), {imageId, projectId, kind, representation: null});
+          assert.throws(() => parseImageResource(resource), TypeError);
+          assert.throws(() => parseObjectResource(resource), TypeError);
+        }
+      }
+    }
+  }
+
+  // Closed vocabulary, representation enforcement, `/member/` rejection, and unknown options.
+  assert.throws(() => projectMaterializeResource('i', 'p', 'unknown-kind'), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'p', ''), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'p', 'code-artifact'), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'p', 'code-artifact', {representation: ''}), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'p', 'object', {representation: 'unexpected'}), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'p', 'block', {representation: 'unexpected'}), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'p', 'shape', {extra: 'x'}), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'app/member/sub', 'object'), TypeError);
+  assert.throws(() => projectMaterializeResource('i', 'p', 'object', null), TypeError);
+
+  // parseProjectMaterializeResource rejects malformed, non-canonical, wrong-arity, or `/member/` encodings.
+  const b64 = (s) => Buffer.from(s, 'utf8').toString('base64url');
+  for (const invalid of [
+    '',
+    'YQ',
+    'YQ.YQ',
+    'YQ.YQ.YQ.YQ.YQ',
+    `${b64('i')}.${b64('p')}.${b64('code-artifact')}`,
+    `${b64('i')}.${b64('p')}.${b64('object')}.${b64('extra')}`,
+    `${b64('i')}.${b64('p')}.${b64('unknown')}`,
+    `${b64('i')}.${b64('a/member/b')}.${b64('object')}`,
+    `_w.${b64('p')}.${b64('object')}`,
+    `${b64('i')}._w.${b64('object')}`,
+    `YR.${b64('p')}.${b64('object')}`,
+    `${b64('i')}.${b64('p')}.${b64('object')}==`,
+  ]) {
+    assert.throws(() => parseProjectMaterializeResource(invalid), TypeError, `should reject ${invalid}`);
+  }
+});
+
+test('requireProjectMaterializations deduplicates, sorts canonically, builds all resources upfront, and enforces synchronous require', () => {
+  const demands = [];
+  requireProjectMaterializations((demand) => { demands.push(demand); }, {
+    imageId: 'img',
+    projectId: 'app',
+    entries: [
+      {kind: 'shape'},
+      {kind: 'code-artifact', representation: 'zeta/v1'},
+      {kind: 'object'},
+      {kind: 'code-artifact', representation: 'alpha/v1'},
+      {kind: 'shape'},
+      {kind: 'code-artifact', representation: 'zeta/v1'},
+      {kind: 'block'},
+    ],
+  });
+  assert.deepEqual(demands, [
+    {operation: PROJECT_MATERIALIZE_OPERATION, resource: projectMaterializeResource('img', 'app', 'block')},
+    {operation: PROJECT_MATERIALIZE_OPERATION, resource: projectMaterializeResource('img', 'app', 'code-artifact', {representation: 'alpha/v1'})},
+    {operation: PROJECT_MATERIALIZE_OPERATION, resource: projectMaterializeResource('img', 'app', 'code-artifact', {representation: 'zeta/v1'})},
+    {operation: PROJECT_MATERIALIZE_OPERATION, resource: projectMaterializeResource('img', 'app', 'object')},
+    {operation: PROJECT_MATERIALIZE_OPERATION, resource: projectMaterializeResource('img', 'app', 'shape')},
+  ]);
+
+  // One invalid entry refuses the entire list with zero demands.
+  const badDemands = [];
+  assert.throws(() => requireProjectMaterializations((demand) => { badDemands.push(demand); }, {
+    imageId: 'img',
+    projectId: 'app',
+    entries: [{kind: 'object'}, {kind: 'code-artifact', representation: `bad${LONE}`}],
+  }), TypeError);
+  assert.deepEqual(badDemands, []);
+
+  // Async or non-undefined-returning require is refused synchronously.
+  assert.throws(() => requireProjectMaterializations(async () => {}, {
+    imageId: 'img', projectId: 'app', entries: [{kind: 'object'}],
+  }), TypeError);
+  assert.throws(() => requireProjectMaterializations(() => true, {
+    imageId: 'img', projectId: 'app', entries: [{kind: 'object'}],
+  }), TypeError);
 });
