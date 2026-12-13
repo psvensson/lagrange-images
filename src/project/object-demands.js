@@ -76,39 +76,21 @@ async function observeRecordsInDemandRounds({images, targets, demandRead, refuse
 
 // --- Reserved-identity ownership & single canonical record allocator (beads 0pw6, 1q19) ---
 //
-// Dynamic record-id allocation (managed Project installation/upgrade, Project file-projection
-// import) MUST NEVER mint into an owner-derived reserved namespace. Each prefix below is owned by
-// its semantic subsystem; only that owner may derive ids under its prefix. Dynamic allocators
-// refuse them statically before any storage read or write.
+// Language-neutral structural namespace boundary: every owner-derived / reserved identity across
+// the platform (Projects, installations, branches, toolchains, runtime transient refs, and every
+// language subsystem) occupies a hierarchical `<owner>/<...>` namespace (containing `/`) or a
+// runtime-reserved `~...` prefix (starting with `~`). Dynamically allocated record ids MUST be
+// single opaque unnamespaced identifiers containing no `/` and not starting with `~`. Dynamic
+// allocators refuse reserved ids statically before any storage read or write, without knowing any
+// language or enumerating brittle prefix lists.
 //
 // ALLOCATION IS NOT CREATION AUTHORITY. `ownerAllocated: true` identifies trusted fresh identity
 // allocation from the host-installed default crypto provider (trusted composition, fresh within
 // the session, insert-only, safe static collision handling). Creation authority — whether the
 // caller is permitted to create records of a given kind or representation — remains a separate
 // admission check. Caller-supplied `crypto` NEVER acquires trusted allocator status.
-const RESERVED_ALLOCATION_ID_PREFIXES = Object.freeze([
-  'project/',
-  'lagrange-project/',
-  'lagrange-project-installation/',
-  'lagrange-branch/',
-  'lagrange-toolchain/',
-  'smalltalk/',
-  'smalltalk-kernel/',
-  'smalltalk-global-namespace/',
-  'smalltalk-block-protocol/',
-  'smalltalk-block-unwind-protocol/',
-  'common-lisp/',
-  'cuis-export/',
-  'cuis-package/',
-  'cuis-class/',
-  'cuis-method/',
-  'cuis-initializer/',
-  '~runtime/transient/',
-]);
-
 function isReservedAllocatedRecordId(id) {
-  if (typeof id !== 'string' || id.length === 0) return false;
-  return RESERVED_ALLOCATION_ID_PREFIXES.some((prefix) => id.startsWith(prefix));
+  return typeof id === 'string' && id.length > 0 && (id.includes('/') || id.startsWith('~'));
 }
 
 function assertUnreservedAllocatedRecordId(id, label = 'allocated record id') {
@@ -117,7 +99,9 @@ function assertUnreservedAllocatedRecordId(id, label = 'allocated record id') {
     throw new TypeError(`${label} must be a non-empty string`);
   }
   if (isReservedAllocatedRecordId(id)) {
-    throw new TypeError(`${label} must not allocate into a reserved owner-derived identity namespace`);
+    throw new TypeError(
+      `${label} must be an unnamespaced opaque identifier (must not contain "/" or start with "~")`,
+    );
   }
   return id;
 }
@@ -154,8 +138,8 @@ function translateOwnerAllocationCollision(error, allocator) {
 //    provider (`defaultCrypto ?? getDefaultCryptoProvider()`). Any caller-supplied `crypto` —
 //    even one wrapping or equal to the default provider — produces `ownerAllocated: false`
 //    (`callerSelected: true`).
-// 2. Well-formed & unreserved: every minted id is non-empty well-formed Unicode text and MUST NOT
-//    enter `RESERVED_ALLOCATION_ID_PREFIXES`.
+// 2. Well-formed & unreserved: every minted id is non-empty well-formed Unicode text and MUST be
+//    an unnamespaced opaque identifier (no `/` and no leading `~`).
 // 3. Freshness: duplicate ids within one allocator session are refused statically.
 // 4. Separate tracking: `allocatedIds`, `ownerAllocatedIds`, and `callerSelectedIds` record the
 //    exact ids minted, enabling insert-only publication and safe static collision translation via
@@ -240,7 +224,6 @@ function createCanonicalRecordAllocator({crypto, defaultCrypto, label = 'allocat
 
 export {
   OwnerAllocationCollisionError,
-  RESERVED_ALLOCATION_ID_PREFIXES,
   assertUnreservedAllocatedRecordId,
   createCanonicalRecordAllocator,
   isReservedAllocatedRecordId,

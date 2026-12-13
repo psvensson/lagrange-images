@@ -37,7 +37,6 @@ import {VersionConflictError} from '../src/backend/backend-contract.js';
 import {records as recordsCollection} from '../src/image/storage-layout.js';
 import {
   OwnerAllocationCollisionError,
-  RESERVED_ALLOCATION_ID_PREFIXES,
   assertUnreservedAllocatedRecordId,
   createCanonicalRecordAllocator,
   isReservedAllocatedRecordId,
@@ -562,6 +561,14 @@ const reservedUpgradePayloads = [
     name: 'transient runtime reserved id as bundle record id',
     ids: ['~runtime/transient/cell-1', 'safe-2', 'safe-3', 'safe-4'],
   },
+  {
+    name: 'tilde-prefixed runtime id without slash as bundle record id',
+    ids: ['~reserved', 'safe-2', 'safe-3', 'safe-4'],
+  },
+  {
+    name: 'arbitrary future language hierarchical id as snapshot id',
+    ids: ['safe-1', 'safe-2', 'safe-3', 'custom-language/singleton/v1'],
+  },
 ];
 
 for (const payload of reservedUpgradePayloads) {
@@ -755,30 +762,46 @@ test('1q19 freshness: duplicate ids within one allocator session or across bundl
   });
 });
 
-test('1q19 reserved namespaces & Unicode validity: every reserved prefix and ill-formed text is refused', () => {
-  assert.ok(RESERVED_ALLOCATION_ID_PREFIXES.length >= 17);
-  for (const specific of [
+test('1q19 reserved namespaces & Unicode validity: structural "/" and leading "~" namespaces and ill-formed text are refused', () => {
+  const reservedExamples = [
+    'project/other/member/k',
+    'lagrange-project/none/v1',
+    'lagrange-project-installation/other/head',
+    'lagrange-branch/head/abc',
+    'lagrange-toolchain/derivation-index/v1/deadbeef',
+    'smalltalk/class/Object',
+    'smalltalk-kernel/v1',
+    'smalltalk-global-namespace/v1',
     'smalltalk-block-protocol/v1',
+    'smalltalk-block-unwind-protocol/v1',
+    'common-lisp/namespace/v1',
     'cuis-export/package-shape/v1',
     'cuis-package/Cuis-Base',
     'cuis-class/Cuis-Base/Object',
     'cuis-method/Cuis-Base/Object/instance/yourself',
     'cuis-initializer/Demo/App/initialize',
-  ]) {
-    assert.equal(isReservedAllocatedRecordId(specific), true, `expected ${specific} to be reserved`);
-    assert.throws(() => assertUnreservedAllocatedRecordId(specific), TypeError);
-  }
-  for (const prefix of RESERVED_ALLOCATION_ID_PREFIXES) {
-    const candidate = `${prefix}probe`;
+    '~runtime/transient/cell-1',
+    '~reserved',
+    '~',
+    'custom-language/singleton/v1',
+    '/leading-slash',
+  ];
+  for (const candidate of reservedExamples) {
     assert.equal(isReservedAllocatedRecordId(candidate), true, `expected ${candidate} to be reserved`);
     assert.throws(() => assertUnreservedAllocatedRecordId(candidate), TypeError);
     const viaUuid = createCanonicalRecordAllocator({crypto: mintingCrypto([candidate])});
     assert.throws(() => viaUuid.mintUuid(), TypeError);
+  }
+  for (const prefix of ['lagrange-project-installation/', 'custom-language/', '~runtime/transient/', '~']) {
     const viaPrefix = createCanonicalRecordAllocator({crypto: mintingCrypto(['probe'])});
     assert.throws(() => viaPrefix.mint(prefix), TypeError);
   }
-  assert.equal(isReservedAllocatedRecordId('ordinary-uuid-1234'), false);
-  assert.equal(assertUnreservedAllocatedRecordId('ordinary-uuid-1234'), 'ordinary-uuid-1234');
+
+  // Unnamespaced opaque ids (no "/" and no leading "~") are accepted.
+  for (const allowed of ['ordinary-uuid-1234', 'caller-chosen-1', 'upg-42', '0195a3f0-1234-7abc-8def-0123456789ab']) {
+    assert.equal(isReservedAllocatedRecordId(allowed), false, `expected ${allowed} to be allowed`);
+    assert.equal(assertUnreservedAllocatedRecordId(allowed), allowed);
+  }
 
   // Empty and ill-formed Unicode (lone surrogate) are refused.
   assert.throws(() => assertUnreservedAllocatedRecordId(''), TypeError);
