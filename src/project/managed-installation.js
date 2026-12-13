@@ -1,16 +1,30 @@
 import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION} from '../authority/object-resource.js';
-import {VersionConflictError, assertAppendRevision} from '../backend/backend-contract.js';
+import {StreamRevisionConflictError, VersionConflictError, assertAppendRevision} from '../backend/backend-contract.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../callable/image-creation-binding.js';
+import {
+  createBlockRecord,
+  createCodeArtifactRecord,
+  createLexicalEnvironmentRecord,
+} from '../execution/model.js';
 import {
   exportGraphBundleWithSourceMap,
   extractSubBundleFromBundle,
   prepareGraphBundleImport,
 } from '../graph/bundle.js';
+import {addedReferencesOfRecord} from '../graph/references.js';
+import {
+  RecordPublicationNotCommittedError,
+  RecordPublicationOutcomeUnknownError,
+} from '../image/graph-image-service.js';
+import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {canonicalizeValue, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {TupleMap} from '../support/tuple-map.js';
 import {validateProjectReleaseMaterialForRelease} from './graph-release-materialization.js';
 import {
   PROJECT_INSTALLATION_HEAD_SHAPE_ID,
+  PROJECT_INSTALLATION_MEMBER_SHAPE_ID,
+  PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID,
   ensureInstallationShapes,
   installationHeadObjectId,
   listManagedProjectInstallations,
@@ -28,6 +42,7 @@ import {
   createCanonicalRecordAllocator,
   observeRecordsInDemandRounds,
   requireObjectsInCanonicalOrder,
+  requireProjectMaterializations,
   translateOwnerAllocationCollision,
 } from './object-demands.js';
 
@@ -471,13 +486,118 @@ async function installManagedProjectReleaseInternal({
   return installation;
 }
 
+const RECORD_MODEL = Object.freeze({
+  shape: createShapeRecord,
+  object: createObjectRecord,
+  'code-artifact': createCodeArtifactRecord,
+  'lexical-environment': createLexicalEnvironmentRecord,
+  block: createBlockRecord,
+});
+
+const PUBLICATION_FAILURES = new Map([
+  ['RecordPublicationNotCommittedError', RecordPublicationNotCommittedError],
+  ['RecordPublicationOutcomeUnknownError', RecordPublicationOutcomeUnknownError],
+]);
+
+const samePosition = (position, ...parts) =>
+  position.length === parts.length && parts.every((part, index) => position[index] === part);
+
+// Classify every reference target held by the freshly created records of an upgrade publication
+// using the single canonical owner (`addedReferencesOfRecord` over `positionedReferencesOfRecord`).
+// Exempt:
+//   1. Unpinned local references to records freshly created in THIS SAME atomic publication
+//      (independently admitted by `project/materialize`, ADR 0067);
+//   2. Fixed installation-representation Shapes in their exact `['shape']` position on
+//      installation member/snapshot records ONLY (unsteerable);
+//   3. A kept member key pointing to the EXACT same target it already held in the current
+//      installation, in `['slot', 'installation-member-target']` position ONLY.
+// Every other reference to an existing record requires `object/edge-write` (bead a3hj).
+function classifyUpgradeEdgeWriteTargets({
+  targetImageId,
+  planRecordInputs,
+  memberRecords,
+  snapshot,
+  existingInstallation,
+}) {
+  const freshlyCreatedIds = new Set([
+    ...planRecordInputs.map((record) => record.id),
+    ...memberRecords.map((record) => record.id),
+    snapshot.id,
+  ]);
+  const existingTargetByMemberKey = new Map(
+    existingInstallation.members.map((member) => [member.key, member.target]),
+  );
+
+  const targets = [];
+  const collect = (record, role) => {
+    const model = RECORD_MODEL[record.kind];
+    if (!model) {
+      throw new ManagedProjectInstallationError(`unsupported record kind in upgrade batch: ${record.kind}`);
+    }
+    // Strip metadata only for this pure reference walk; `publishRecordChangesAtFrontier` validates
+    // the real record metadata (forbidding embedded references) before any write.
+    const normalized = model({...record, imageId: targetImageId, metadata: {}});
+    for (const {position, reference} of addedReferencesOfRecord(null, normalized)) {
+      if (
+        reference.kind === 'ref'
+        && reference.imageId === targetImageId
+        && freshlyCreatedIds.has(reference.objectId)
+      ) {
+        continue;
+      }
+      if (
+        role === 'member'
+        && samePosition(position, 'shape')
+        && reference.kind === 'ref'
+        && reference.imageId === targetImageId
+        && reference.objectId === PROJECT_INSTALLATION_MEMBER_SHAPE_ID
+      ) {
+        continue;
+      }
+      if (
+        role === 'snapshot'
+        && samePosition(position, 'shape')
+        && reference.kind === 'ref'
+        && reference.imageId === targetImageId
+        && reference.objectId === PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID
+      ) {
+        continue;
+      }
+      if (
+        role === 'member'
+        && samePosition(position, 'slot', 'installation-member-target')
+        && reference.kind === 'ref'
+      ) {
+        const memberKey = record.slots?.['installation-member-key']?.value;
+        const previousTarget = existingTargetByMemberKey.get(memberKey);
+        if (
+          previousTarget
+          && previousTarget.kind === 'ref'
+          && previousTarget.imageId === reference.imageId
+          && previousTarget.objectId === reference.objectId
+        ) {
+          continue;
+        }
+      }
+      targets.push({imageId: reference.imageId, objectId: reference.objectId});
+    }
+  };
+
+  for (const record of planRecordInputs) collect(record, 'bundle');
+  for (const record of memberRecords) collect(record, 'member');
+  collect(snapshot, 'snapshot');
+  return targets;
+}
+
 async function upgradeManagedProjectRelease(options = {}) {
   return await upgradeManagedProjectReleaseInternal(options);
 }
 
 // The ONE upgrade implementation. `demands` is what the authorized seam adds to it (ADR 0113):
-// `demands.read(identities)` is told every record before it is read and
-// `demands.write(identities)` every record of the batch before it is written; either may throw.
+// `demands.read(identities)` is told every record before it is read, `demands.write(identities)`
+// every record of the batch before it is written, `demands.edgeWrite(identities)` every non-fresh
+// non-exempt target of a newly stored edge, and `demands.materialize(entries)` every distinct
+// `(kind, representation?)` created in the atomic publication; any of them may throw.
 // The trusted-host upgrade passes none and demands nothing.
 async function upgradeManagedProjectReleaseInternal({
   images,
@@ -491,8 +611,10 @@ async function upgradeManagedProjectReleaseInternal({
   crypto,
 } = {}, demands = null) {
   requireImages(images);
-  if (typeof images.putObject !== 'function') {
-    throw new ManagedProjectInstallationError('images must provide putObject for upgradeManagedProjectRelease');
+  if (typeof images.frontier !== 'function' || typeof images.publishRecordChangesAtFrontier !== 'function') {
+    throw new ManagedProjectInstallationError(
+      'images must provide frontier and publishRecordChangesAtFrontier for upgradeManagedProjectRelease',
+    );
   }
   requiredText(targetImageId, 'targetImageId');
   if (expectedReleaseId !== null && expectedReleaseId !== undefined) {
@@ -505,6 +627,12 @@ async function upgradeManagedProjectReleaseInternal({
     material,
     crypto,
   });
+
+  // Capture the target Image frontier BEFORE reading the installation or any reused closure
+  // record (ADR 0113 amendment, bead a3hj): any concurrent change to `targetImageId` (including a
+  // reused installed record or the installation head) before publication rejects atomically with
+  // zero writes.
+  const expectedFrontier = await images.frontier(targetImageId);
 
   // Under demands the head was demanded by the seam; the snapshot and the member records it
   // leads to are demanded here, each round before it is read.
@@ -680,41 +808,69 @@ async function upgradeManagedProjectReleaseInternal({
     crypto: allocator.crypto,
   });
 
-  // 1. Atomically publish any new graph records + the new installation member and snapshot records.
-  // Until the deterministic head is updated below, these records are unreachable from the head.
-  // Under demands every record of this batch is demanded before the batch, for reading and then
-  // for writing: `createRecords` reads the record at each candidate id before it inserts, and what
-  // it finds there (an occupant's version, kind or binding layout) decides its answer. The list
-  // demanded is the list written. Nothing has been written before this point.
+  // Atomically publish ALL new graph records, the new installation member and snapshot records,
+  // AND the installation head update in ONE `publishRecordChangesAtFrontier` transaction
+  // conditional on `expectedFrontier` and `existingState.headVersion` (ADR 0109, ADR 0113
+  // amendment, bead a3hj). Under demands, every batch read, batch write, non-exempt edge target,
+  // and created `(kind, representation?)` (`project/materialize`) is demanded before publication.
   const batch = [...plan.recordInputs, ...memberRecords, snapshot];
+  const headSpec = {
+    kind: 'object',
+    id: existingState.headId,
+    shape: objectRef(targetImageId, PROJECT_INSTALLATION_HEAD_SHAPE_ID),
+    behavior: null,
+    slots: {
+      'installation-project-id': textValue(normalizedRelease.projectId),
+      'installation-snapshot': snapshotRef,
+    },
+  };
+  const changes = [
+    ...batch.map((record) => ({insert: record})),
+    {update: headSpec, expectedVersion: existingState.headVersion},
+  ];
   if (demands) {
     const batchIdentities = batch.map((record) => ({imageId: targetImageId, objectId: record.id}));
     demands.read(batchIdentities);
     demands.write(batchIdentities);
-  }
-  try {
-    await images.createRecords(targetImageId, batch);
-  } catch (error) {
-    throw translateOwnerAllocationCollision(error, allocator);
-  }
-
-  // 2. Atomically advance the deterministic head via CAS at expectedVersion: existingState.headVersion.
-  try {
-    await images.putObject(
+    const edgeWriteTargets = classifyUpgradeEdgeWriteTargets({
       targetImageId,
-      {
-        id: existingState.headId,
-        shape: objectRef(targetImageId, PROJECT_INSTALLATION_HEAD_SHAPE_ID),
-        behavior: null,
-        slots: {
-          'installation-project-id': textValue(normalizedRelease.projectId),
-          'installation-snapshot': snapshotRef,
-        },
-      },
-      {expectedVersion: existingState.headVersion},
-    );
+      planRecordInputs: plan.recordInputs,
+      memberRecords,
+      snapshot,
+      existingInstallation: existingState.installation,
+    });
+    demands.edgeWrite(edgeWriteTargets);
+    const materializationEntries = batch.map((record) => (
+      record.kind === 'code-artifact'
+        ? {kind: record.kind, representation: record.representation}
+        : {kind: record.kind}
+    ));
+    demands.materialize(materializationEntries);
+  }
+  try {
+    await images.publishRecordChangesAtFrontier(targetImageId, changes, expectedFrontier);
   } catch (error) {
-    if (!(error instanceof VersionConflictError)) throw error;
+    if (error instanceof VersionConflictError && error.key !== existingState.headId) {
+      throw translateOwnerAllocationCollision(error, allocator);
+    }
+    const isConflict =
+      error instanceof VersionConflictError
+      || error?.name === 'VersionConflictError'
+      || error instanceof StreamRevisionConflictError
+      || error?.name === 'StreamRevisionConflictError';
+    if (!isConflict) {
+      if (demands) {
+        const Sanitized = PUBLICATION_FAILURES.get(error?.name);
+        if (Sanitized) {
+          throw new Sanitized({
+            imageId: error.imageId,
+            expectedFrontier: error.expectedFrontier,
+            changeCount: error.changeCount,
+          });
+        }
+      }
+      throw error;
+    }
     const winner = await readManagedProjectInstallationState({
       images,
       targetImageId,
@@ -733,9 +889,15 @@ async function upgradeManagedProjectReleaseInternal({
         importedMemberKeys,
         detachedMemberKeys,
         reusedRecordCount,
-        createdRecordCount,
+        createdRecordCount: 0,
         provenance: winner.provenance,
       });
+    }
+    if (winner && winner.headVersion === existingState.headVersion) {
+      throw new ManagedProjectInstallationError(
+        `target Image ${targetImageId} changed while preparing managed Project ${normalizedRelease.projectId} upgrade; nothing was written`,
+        {targetImageId, projectId: normalizedRelease.projectId},
+      );
     }
     throw new ManagedProjectInstallationConflictError({
       targetImageId,
@@ -776,8 +938,10 @@ async function authorizedUpgradeManagedProjectRelease({
   crypto,
 } = {}) {
   requireImages(images);
-  if (typeof images.putObject !== 'function') {
-    throw new ManagedProjectInstallationError('images must provide putObject for authorizedUpgradeManagedProjectRelease');
+  if (typeof images.frontier !== 'function' || typeof images.publishRecordChangesAtFrontier !== 'function') {
+    throw new ManagedProjectInstallationError(
+      'images must provide frontier and publishRecordChangesAtFrontier for authorizedUpgradeManagedProjectRelease',
+    );
   }
   requiredText(targetImageId, 'targetImageId');
   const normalizedRelease = normalizeProjectReleaseManifest(release);
@@ -826,6 +990,12 @@ async function authorizedUpgradeManagedProjectRelease({
   const demands = Object.freeze({
     read: (identities) => requireObjectsInCanonicalOrder(requireOne, OBJECT_READ_OPERATION, identities),
     write: (identities) => requireObjectsInCanonicalOrder(requireOne, OBJECT_WRITE_OPERATION, identities),
+    edgeWrite: (identities) => requireObjectsInCanonicalOrder(requireOne, OBJECT_EDGE_WRITE_OPERATION, identities),
+    materialize: (entries) => requireProjectMaterializations(requireOne, {
+      imageId: targetImageId,
+      projectId: normalizedRelease.projectId,
+      entries,
+    }),
   });
 
   // ADR 0113. The head is demanded for writing, then for reading, before any read: its record

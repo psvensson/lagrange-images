@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION, objectResource} from '../../src/authority/object-resource.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../../src/callable/image-creation-binding.js';
 import {exportGraphBundleWithSourceMap} from '../../src/graph/bundle.js';
 import {
   PROJECT_INSTALLATION_HEAD_SHAPE_ID,
@@ -8,6 +9,10 @@ import {
   installationHeadObjectId,
   readManagedProjectInstallationState,
 } from '../../src/project/installation-state.js';
+import {
+  PROJECT_MATERIALIZE_OPERATION,
+  projectMaterializeResource,
+} from '../../src/project/object-demands.js';
 
 // Test support for the authorized managed-Project upgrade (ADR 0113). The upgrade demands
 // `object/write` on every record it creates, and v0 grants are exact-match pairs, so a caller that
@@ -43,7 +48,14 @@ function mintingCrypto(ids) {
 // member target's reference closure; read and write on each id in `newRecordIds` (the Image
 // service reads the record at an id before it inserts there). `newRecordIds` may name more ids
 // than the upgrade mints.
-async function managedUpgradeGrants({images, targetImageId, projectId, newRecordIds = []}) {
+async function managedUpgradeGrants({
+  images,
+  targetImageId,
+  projectId,
+  newRecordIds = [],
+  edgeWriteIds = null,
+  materialize = [{kind: 'shape'}, {kind: 'object'}],
+}) {
   const state = await readManagedProjectInstallationState({images, targetImageId, projectId});
   const snapshot = await images.getRecord(targetImageId, state.snapshotId);
   const headId = installationHeadObjectId(projectId);
@@ -59,6 +71,15 @@ async function managedUpgradeGrants({images, targetImageId, projectId, newRecord
   const grants = [
     ...[headId, ...newRecordIds].map((id) => ({operation: OBJECT_WRITE_OPERATION, resource: objectResource(targetImageId, id)})),
     ...readIds.map((id) => ({operation: OBJECT_READ_OPERATION, resource: objectResource(targetImageId, id)})),
+    ...materialize.map((entry) => ({
+      operation: PROJECT_MATERIALIZE_OPERATION,
+      resource: projectMaterializeResource(
+        targetImageId,
+        projectId,
+        entry.kind,
+        entry.kind === 'code-artifact' ? {representation: entry.representation} : {},
+      ),
+    })),
   ];
   for (const member of state.installation.members) {
     // eslint-disable-next-line no-await-in-loop
@@ -67,6 +88,14 @@ async function managedUpgradeGrants({images, targetImageId, projectId, newRecord
     });
     for (const ref of Object.values(exported.localToSourceRef)) {
       grants.push({operation: OBJECT_READ_OPERATION, resource: objectResource(ref.imageId, ref.objectId)});
+      if (edgeWriteIds === null) {
+        grants.push({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(ref.imageId, ref.objectId)});
+      }
+    }
+  }
+  if (edgeWriteIds !== null) {
+    for (const id of edgeWriteIds) {
+      grants.push({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(targetImageId, id)});
     }
   }
   return grants;
