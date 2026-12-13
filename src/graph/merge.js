@@ -1,8 +1,10 @@
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 import {normalizeRecordForDiff, reconstructImageRecordsAtFrontier} from './diff.js';
+import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRecord} from '../execution/model.js';
+import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {isObjectRef, objectRef} from '../value/index.js';
 import {TupleSet} from '../support/tuple-map.js';
-import {resolvedReferencesOfRecord} from './references.js';
+import {addedReferencesOfRecord, resolvedReferencesOfRecord} from './references.js';
 
 const IMAGE_RECORD_MERGE_V1 = 'lagrange-image-record-merge/v1';
 
@@ -847,6 +849,57 @@ function mergePlanForeignReads(mergePlan, targetImageId) {
   return reads.sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
 }
 
+const MERGE_RECORD_MODEL = Object.freeze({
+  shape: createShapeRecord,
+  object: createObjectRecord,
+  'code-artifact': createCodeArtifactRecord,
+  'lexical-environment': createLexicalEnvironmentRecord,
+  block: createBlockRecord,
+});
+
+// Every reference target of a newly introduced or position-moved edge written by `mergePlan`
+// against `workingRecords` (bead lagrange-images-rm0h, ADR 0107 amendment). Uses the single
+// canonical owner `addedReferencesOfRecord` over `positionedReferencesOfRecord`. Targets freshly
+// inserted in this SAME atomic `publishRecordChangesAtFrontier` publication (absent from
+// `workingRecords`, unpinned local ref) are exempt (ADR 0067); every pre-existing or cross-Image
+// target is returned once in canonical `(imageId, objectId)` order.
+function mergePlanEdgeWriteTargets(mergePlan, targetImageId, workingRecords) {
+  const workingById = indexRecordsById(workingRecords, 'workingRecords', targetImageId, targetImageId);
+  const planned = mergePlanRecordsToWrite(mergePlan).map((record) => {
+    const rehomed = rehomeRecordToImage(record, record.imageId ?? null, targetImageId);
+    const spec = mergedRecordSpec(rehomed);
+    const model = MERGE_RECORD_MODEL[spec.kind];
+    if (!model) {
+      throw new TypeError(`unsupported record kind in mergePlanEdgeWriteTargets: ${spec.kind}`);
+    }
+    return model({...spec, imageId: targetImageId});
+  });
+
+  const freshlyCreatedIds = new Set(
+    planned.filter((record) => !workingById.has(record.id)).map((record) => record.id),
+  );
+
+  const seen = new TupleSet(2);
+  const targets = [];
+  for (const after of planned) {
+    const before = workingById.get(after.id) ?? null;
+    for (const {reference} of addedReferencesOfRecord(before, after)) {
+      if (typeof reference?.imageId !== 'string' || typeof reference?.objectId !== 'string') continue;
+      if (
+        reference.kind === 'ref'
+        && reference.imageId === targetImageId
+        && freshlyCreatedIds.has(reference.objectId)
+      ) {
+        continue;
+      }
+      if (seen.has([reference.imageId, reference.objectId])) continue;
+      seen.add([reference.imageId, reference.objectId]);
+      targets.push(Object.freeze({imageId: reference.imageId, objectId: reference.objectId}));
+    }
+  }
+  return targets.sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
+}
+
 // The plan actions in which only the TARGET branch changed the record since the base: the source
 // branch still holds the base content there.
 const TARGET_ONLY_ACTIONS = new Set(['added-left', 'modified-left', 'removed-left']);
@@ -998,6 +1051,7 @@ export {
   applyImageMerge,
   mergeImageFrontiers,
   mergeImageRecords,
+  mergePlanEdgeWriteTargets,
   mergePlanForeignReads,
   mergePlanRecordsToWrite,
   mergePlanWorkingDivergence,

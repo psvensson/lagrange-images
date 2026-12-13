@@ -8,7 +8,12 @@ import {
 import {ensureShape} from './ensure-records.js';
 import {diffImageRecords, reconstructImageRecordsAtFrontier} from './diff.js';
 import {
-  applyImageMerge, mergeImageRecords, mergePlanForeignReads, mergePlanRecordsToWrite, mergePlanWorkingDivergence,
+  applyImageMerge,
+  mergeImageRecords,
+  mergePlanEdgeWriteTargets,
+  mergePlanForeignReads,
+  mergePlanRecordsToWrite,
+  mergePlanWorkingDivergence,
   rehomeRecordToImage,
 } from './merge.js';
 
@@ -702,10 +707,11 @@ async function mergeBranches({
   // and their Shape are bookkeeping, left out on every side as they are left out of the plan:
   // branch movement alone is not divergence.
   const rawWorkingRecords = await reconstructImageRecordsAtFrontier({images, imageId, frontier: observedHead});
+  const workingRecords = rawWorkingRecords.filter(filterNonBranch);
   const divergedIds = mergePlanWorkingDivergence(mergePlan, {
     leftRecords: rawLeftRecords.filter(filterNonBranch),
     rightRecords: rawRightRecords.filter(filterNonBranch),
-    workingRecords: rawWorkingRecords.filter(filterNonBranch),
+    workingRecords,
   });
   if (divergedIds.length > 0) {
     throw new BranchDivergenceError(
@@ -726,11 +732,15 @@ async function mergeBranches({
   // (bead lagrange-images-36l5): a merged or resolved record may name its Shape, a dependency, a
   // parent, its code or its environment in a third Image.
   const foreignReads = mergePlanForeignReads(mergePlan, imageId);
+  // And every non-fresh target of a newly introduced or position-moved reference written by this
+  // merge against the observed working state (bead lagrange-images-rm0h).
+  const edgeWriteTargets = mergePlanEdgeWriteTargets(mergePlan, imageId, workingRecords);
   if (beforeApply !== null) {
     await beforeApply(Object.freeze({
       writeIds: Object.freeze([...writeIds]),
       removeIds: Object.freeze([...removeIds]),
       foreignReads: Object.freeze(foreignReads),
+      edgeWriteTargets: Object.freeze(edgeWriteTargets),
     }));
   }
 
