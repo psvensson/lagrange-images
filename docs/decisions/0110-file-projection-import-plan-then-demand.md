@@ -1,7 +1,7 @@
 # ADR 0110: The authorized file-projection import resolves a plan, and demands every record its files select before reading it and before the first write
 
 Status: implemented
-Proven by: test/file-projection-import-authority.test.js, test/project-file-projection.test.js
+Proven by: test/file-projection-import-authority.test.js, test/record-reference-positions.test.js, test/project-file-projection.test.js
 
 The numbers 0105, 0109, 0111 and 0112 are not on this branch.
 
@@ -77,7 +77,11 @@ nothing. It remains the trusted-host path.
 
 ### What the authorized seam demands, in order
 
-1. **Caller input is validated first**, the manifest included, as before.
+1. **Caller input is validated first**, the manifest included. `importableManifestFromFiles` also
+   refuses any manifest member key for which `projectMemberKeyIsUnambiguous(projectId, key)`
+   (`src/project/working-state.js`) is false — a key whose derived id `project/<projectId>/member/<key>`
+   splits into a Project id and a key in more than one way and could therefore be another Project's
+   member record id — before any authority check or storage read.
 2. **The Project object**: `object/read`, then `object/write`, before any read. A caller without
    either learns nothing, including whether the Project exists.
 3. **Every record the files select that RESOLVE or the Image service reads**: `object/read`,
@@ -94,8 +98,9 @@ nothing. It remains the trusted-host path.
    - A bundle without an id mapping reads nothing more.
    - A member key the existing Project does not link: the member record id that key names, alone,
      before the working-state owner reads it.
-   - With a supplied `crypto`: one round, at the end of RESOLVE, of every id minted from it. The
-     Image service reads the record at such an id when it inserts there, and RESOLVE reads it to
+   - With a supplied `crypto`: each id minted from it is demanded with `object/read` when it is
+     minted (`mint`), before the plan or the Image service inspects what is there. The Image
+     service reads the record at such an id when it inserts there, and RESOLVE reads it to
      compare the planned record's edges with what is stored.
 
    Within a round each distinct `(imageId, objectId)` is demanded once, in canonical order over the
@@ -112,9 +117,10 @@ nothing. It remains the trusted-host path.
    A record at an id minted in RESOLVE from the default crypto provider is not demanded. An id
    minted from a supplied `crypto` is caller-selected and is demanded (see the owner's decisions
    below).
-5. **Every new or changed edge to a record the import does not create**: `object/edge-write` on
-   the target, in canonical order, after the write demands and before the first write (see
-   "Edges").
+5. **Every new or changed edge to a record the import does not create, other than the four
+   fixed-position Project-representation edges**: `object/edge-write` on the target, in canonical
+   order, after the write demands and before the first write (see "Edges" and "Edges of the
+   Project representation").
 6. **APPLY.**
 
 One refused demand at any step refuses the import. Nothing has been written at that point and
@@ -134,7 +140,7 @@ conditional write. Step 3 covers each of these that a caller's files can select:
   reference, are refused by the graph-bundle owner before what they name is read, in this Image or
   another;
 - every id the plan writes at was read by RESOLVE under a demand, or, for an id minted from a
-  supplied `crypto`, demanded at the end of RESOLVE. The exceptions are the Project's own storage
+  supplied `crypto`, demanded when it was minted. The exceptions are the Project's own storage
   and the ids minted from the default provider (next sections).
 
 The import lists these references by hand. `resolvedReferencesOfRecord`
@@ -177,7 +183,9 @@ Project's own representation as a destination. Those are, for the Project being 
 
 Only the working-state owner writes these. A write the caller's files select at one of these ids
 is refused in RESOLVE, whatever grants the caller holds, with nothing written and nothing read that
-was not demanded. The ids that count as selected by the files are the ids a bundle maps its
+was not demanded. Two writes of one import selecting the same id are refused in RESOLVE by the same
+gate (`admitSelectedWrite`), so a later write cannot replace an earlier one in the plan's index and
+hide its edges. The ids that count as selected by the files are the ids a bundle maps its
 records to, the artifact ids, the revision ids, and the ids minted from either provider.
 
 The reason is the previous section. The import reads whatever the stored Project object's indexed
@@ -186,12 +194,15 @@ object could write that indexed part, naming a record the caller could read at t
 later import holding only the Project grants would then read it. A grant held once would have
 become a standing read.
 
-One case is not a write and is dropped: an object identical to the record already at the id. A
-member whose closure reaches the representation records carries such copies. A subproject member
-does: its target is another Project's object, whose closure holds the representation Shapes and
-the "none" marker, and the bundle maps them to their own ids. The import of such a member still
-works, writes nothing at those ids and needs no `object/write` on them. Before, it rewrote the
-marker with the same content.
+One case is not a write and is dropped: an object identical to the record already at the id (or
+already planned at the id by an earlier member whose closure shares it). A member whose closure
+reaches the representation records carries such copies. A subproject member does: its target is
+another Project's object, whose closure holds the representation Shapes and the "none" marker, and
+the bundle maps them to their own ids. The import of such a member still works, writes nothing at
+those ids and needs no `object/write` on them. Before, it rewrote the marker with the same content.
+The record at the id is compared only for an object write, only if the plan already holds it or
+`object/read` on the id has already been demanded, and never at an id the import minted; otherwise
+the refusal is decided from the id alone and nothing is read.
 
 The other Project's object and member records in such a closure are not this Project's
 representation. They are destinations like any other, under `object/read` and `object/write`.
@@ -205,15 +216,19 @@ owner-allocated id is left out of the demands only under four conditions:
 1. **Trusted composition.** The UUID comes from `getDefaultCryptoProvider()`, the provider the
    host installed. A `crypto` that is passed to the seam is the caller's, whatever object it is,
    the installed default provider's own object included. It never has allocator status: every id
-   minted from it is caller-selected, demanded with `object/read` in one round at the end of
-   RESOLVE and with `object/write` with the other writes.
+   minted from it is caller-selected, demanded with `object/read` when it is minted (before
+   anything inspects it) and with `object/write` with the other writes.
 2. **Fresh.** The UUID is drawn at RESOLVE time for this record. A file can put a prefix before
    it (`<id>@`), and cannot fix the UUID.
 3. **Insert-only.** The two minting sites store the record with `putCodeArtifact` and
    `createRecords`, which create and never update.
 4. **Safe collision handling.** RESOLVE reads the record at every owner-allocated id. If one is
    there the import is refused before any write, with a message that names neither the id nor
-   anything about the occupant.
+   anything about the occupant. If another writer takes an owner-allocated id between RESOLVE and
+   APPLY, `applyImportPlan` translates the backend `VersionConflictError` into a static refusal
+   naming neither the id nor the occupant's version (with no `cause`); because APPLY is not
+   atomic (bead `lagrange-images-7pe2`), writes made before the collision remain stored, and the
+   refusal says so.
 
 The managed upgrade (`src/project/managed-installation.js`) is not changed by this decision. On
 main it demands `object/read` and `object/write` on every id of its batch whatever provider minted
@@ -224,17 +239,19 @@ it. Reconciling the two seams to this one rule, through this helper, is bead
 
 A record the plan writes holds references: edges. Storing an edge to a record is an authority of
 its own, apart from writing the record that holds the edge and from reading its target (ADR 0062,
-ADR 0065, ADR 0067). At the end of RESOLVE the plan enumerates every reference of every record it
-will write with the canonical enumeration, `referencesOfRecord` (`src/graph/references.js`). Each
+ADR 0065, ADR 0067). At the end of RESOLVE the plan computes the added edges of every record it
+will write with `addedReferencesOfRecord` (`src/graph/references.js`), built on the single
+position-labelled traversal `positionedReferencesOfRecord` (`referencesOfRecord` delegates directly
+to it, so the two cannot differ; pinned by `test/record-reference-positions.test.js`). Each
 planned record is first normalized by its model owner (`createObjectRecord`, `createShapeRecord`,
 `createCodeArtifactRecord`, `createLexicalEnvironmentRecord`, `createBlockRecord`), so the import
-has no edge enumeration of its own. Each edge is classified against the record storage holds at
+has no edge enumeration of its own. Each reference is classified against the record storage holds at
 the same id:
 
 | classification | when | demand |
 | --- | --- | --- |
-| unchanged | the stored record holds the same reference at the same position of the enumeration | none |
-| infrastructure | the edge is one of the edges of the Project representation listed below | none |
+| unchanged | the stored record holds the same reference at the same structural position (matched as a multiset within multi-valued positions) | none |
+| infrastructure | the edge is one of the four fixed-position edges of the Project representation listed below | none |
 | created | the target is a record this import creates: the plan writes it, and RESOLVE found no record at its id | none (see "Edges to records the import creates") |
 | demanded | every other new or changed edge | `object/edge-write` on the target |
 
@@ -246,10 +263,22 @@ The target of an edge is not read to classify it, so the refusal is the same whe
 record is there. Where the import or the Image service also reads the target (step 3),
 `object/read` on it is demanded separately, as before.
 
-The position of a reference is its index in the enumeration. A reference added or removed earlier
-in a record shifts the later ones; they then count as changed and are demanded. The rule errs
-toward demanding. A record the import rewrites is not a record it creates: an edge to it is
-demanded.
+The eleven structural positions across all record kinds (`positionedReferencesOfRecord` in
+`src/graph/references.js`) are:
+
+- `object`: `['shape']`, `['behavior']`, `['slot', <slotId>]`, `['indexed']`
+- `code-artifact`: `['content']`, `['dependency', <role>]`, `['derivedFrom']`
+- `lexical-environment`: `['parent']`, `['binding', <bindingId>]`
+- `block`: `['code']`, `['environment']`
+
+Identity is by structural position, not flat index: moving the same target from a slot to
+`behavior` or to another slot is an added edge even if the flat reference list has the target at
+the same index. Within a multi-valued position (`['indexed']`, `['derivedFrom']`,
+`['dependency', <role>]`), matching is a multiset following ADR 0065
+(`src/callable/image-mutation-binding.js`): order does not matter, multiplicity does (reordering
+or removing elements adds no edges; adding another occurrence adds one). A pinned reference is
+distinct from an unpinned reference and from another revision, and another Image is another
+target. A record the import rewrites is not a record it creates: an edge to it is demanded.
 
 By kind of edge:
 
@@ -260,52 +289,59 @@ By kind of edge:
 | `derivedFrom` origin of a CodeArtifact | the manifest, or the bundle file | created or demanded by the same rule; the origin is not read |
 | content reference of a CodeArtifact; parent and bindings of a LexicalEnvironment; code and environment of a Block | the bundle file | created or demanded by the same rule |
 | target of a member record | the manifest (an artifact id) or the bundle (its root) | created if the import creates the target, otherwise demanded |
-| namespace of the Project object | the manifest | demanded, unless it names the "none" marker or a member record of this Project (below) |
-| the Project object to its Shape, to the "none" marker and to its member records; a member record to the member Shape | the working-state owner | infrastructure |
-| any reference the stored record already holds at the same position | nobody: it is kept | unchanged |
+| namespace of the Project object | the manifest | demanded, unless it names the "none" marker (`lagrange-project/none/v1`) |
+| the Project object to its Shape, to the "none" marker in its namespace slot, and to this Project's derived member record ids in its indexed part; such a member record to the member Shape | the working-state owner | infrastructure |
+| any reference the stored record already holds at the same structural position | nobody: it is kept | unchanged |
 
 ### Edges of the Project representation
 
 The working-state owner (`src/project/working-state.js`) writes the Project object and its member
 records, through the plan. A file cannot select one of them as a destination (see "Destinations a
-file cannot select"). These edges of those records, and no others, are exempt from
-`object/edge-write`. The list is `isInfrastructureEdge` in `src/project/file-projection.js`.
+file cannot select"). Exactly these four position-pinned edges, and no others, are exempt from
+`object/edge-write`. The list is `isInfrastructureEdge` in `src/project/file-projection.js`:
 
-| edge | why its owner contract justifies it | what the caller's input can do to it |
+| edge (source, position, target) | why its owner contract justifies it | what the caller's input can do to it |
 | --- | --- | --- |
-| the Project object to `lagrange-project/project/v1`, its Shape | the working-state owner gives every Project object this Shape | nothing. No input names the Shape of a Project. |
-| the Project object to a member record of this Project (its indexed part) | the indexed part is the Project's list of member records (ADR 0080). A member record sits at the id its key derives, and the import demands `object/read` and `object/write` on that id when the Project does not link it yet. | choose the key, and so an id of the form `project/<projectId>/member/<key>`. No input puts another id there. |
-| the Project object to `lagrange-project/none/v1` | the owner's marker for "no namespace" | the namespace slot is the manifest's choice. Any other record named there is demanded, with one exception: a member record of this Project, which the same Project object links in any case. |
-| a member record to `lagrange-project/member/v1`, its Shape | the working-state owner gives every member record this Shape | nothing. No input names the Shape of a member record. The member's target is the file's choice and is demanded. |
+| `(project, ['shape'], lagrange-project/project/v1)` | the working-state owner gives every Project object this Shape | nothing. No input names the Shape of a Project. |
+| `(project, ['slot', 'project-namespace'], lagrange-project/none/v1)` | the owner's marker for "no namespace" | the namespace slot is the manifest's choice. Only `lagrange-project/none/v1` is exempt; any other target — including a representation record or one of this Project's own member records — is demanded. |
+| `(project, ['indexed'], id)` where `id` is in `project.memberRecordIds` (derived for this Project's manifest keys) | the indexed part is the Project's list of member records (ADR 0080). Each manifest key passed `projectMemberKeyIsUnambiguous`, so its derived id can be no other Project's member record; if the Project does not link it yet, the import demands `object/read` and `object/write` on that id. | choose an unambiguous manifest key `key`, deriving `project/<projectId>/member/<key>` in the indexed position only. A record planted in the stored Project's indexed part by another seam (bead `lagrange-images-ij3q`) is not in `project.memberRecordIds` and earns no exemption. |
+| `(id, ['shape'], lagrange-project/member/v1)` where `id` is in `project.memberRecordIds` | the working-state owner gives every member record this Shape | nothing beyond the key rule above. No input names the Shape of a member record; the member's target slot is the file's choice and is demanded. An object a bundle maps onto a prefix-matching id (`project/<projectId>/member/forged`) is not in `project.memberRecordIds` and gets no exemption. |
 
 Witness ("the edges of the Project representation are not demanded, and a file cannot point one
-of them at another record"):
+of them at another record" and "a member key whose record id could be another Project's is not
+added, and a record planted in the indexed part earns no exemption"):
 
 - An import that adds a member demands no `object/edge-write`. Neither does an import that
   creates a Project in an Image that already holds the representation records: the new Project
   object names the existing Project Shape and the existing marker.
-- A namespace naming an arbitrary record, or the member Shape (a representation record that is
-  not on the Project object's list), is refused without `object/edge-write` on it and imports
-  with it. A namespace naming one of the Project's own member records is not demanded.
+- A namespace naming an arbitrary record, the member Shape, one of this Project's own member
+  records, or a record planted in the stored Project's indexed part by another seam is refused
+  without `object/edge-write` on it and imports with it.
 - A member whose target is an existing record outside the Project is refused without
   `object/edge-write` on it and imports with it.
 - A manifest that names a Shape, an indexed part or a member record id of its own changes
   nothing: after the import the Project object's links are the ids its keys derive, and the
   Shapes are the owner's.
-- A record that is not a member record of this Project gets no exemption for naming the member
-  Shape: another Project's member record, carried in a subproject member's bundle and mapped to
-  an id the caller chose, is refused without `object/edge-write` on the member Shape and imports
-  with it.
+- A record that is not a member record derived for a manifest key of this Project gets no
+  exemption for naming the member Shape: another Project's member record, carried in a subproject
+  member's bundle and mapped to an id spelled with this Project's prefix (`project/app/member/forged`),
+  is refused without `object/edge-write` on the member Shape and imports with it.
+- A manifest key whose derived id splits into `(projectId, key)` in more than one way (such as
+  `x/member/y` on Project `app`, which collides with Project `app/member/x`'s member `y`) is
+  refused from the manifest alone before any demand or read, whatever is stored and whatever
+  grants are held.
 
-The removal of a member shifts the links after it in the Project object's indexed part; those
-count as changed and fall under the exemption for links (the role, removal and namespace
-witness).
+Under the multiset rule for `['indexed']`, removing a member does not turn the remaining links
+into added edges.
 
-A member record id is a record the stored Project object links, or the id a manifest key derives.
-The first rests on the stored indexed part being what the working-state owner wrote (bead
-`lagrange-images-ij3q`, under "Not established"). The second can equal the id of another record,
-because the id scheme is not collision-free; the import demands `object/read` and `object/write`
-on such an id before it reads or writes there.
+For the `isInfrastructureEdge` exemption, "member record id" means ONLY `project.memberRecordIds`
+(the ids derived for this Project's unambiguous manifest keys), never what the stored Project's
+indexed part happens to hold. For the destination guard (`isProjectOwned`), both
+`project.memberRecordIds` and the stored Project's linked ids remain protected, so a file cannot
+overwrite a linked member record even when the manifest removes its key. Still, an unambiguous
+member record id `project/<projectId>/member/<key>` can equal the Project object id of a Project
+named `<projectId>/member/<key>`; the import demands `object/read` and `object/write` on such
+an id before it reads or writes there when this Project does not already link it.
 
 ### Edges to records the import creates
 
@@ -448,20 +484,30 @@ tap the storage backend, so they see the reads the Image service makes for itsel
   minted different ids.
 - A `crypto` that is passed never allocates for the owner, the installed default provider's own
   object included, on the bundle path and on the `<id>@<uuid>` fallback.
-- A default-allocated id that is already in use refuses the import before any write, with a
-  message that says nothing of the occupant.
-- A file cannot select the Project object, a representation record, a linked member record or a
-  derived member record id as a destination, with every grant held. An identical object at such
-  an id is not written, so a subproject member still imports.
-- A new or changed edge to a record the import does not create is demanded with
-  `object/edge-write` on its target before the first write: a dependency, a `derivedFrom` origin,
-  a namespace, a member's target, the Shape of a new object, a slot reference moved to another
-  record. Each is refused without the grant, with nothing written, and imports with it. The
-  `derivedFrom` origin and the namespace are not read.
-- An edge the stored record already holds at the same position is not demanded: a member whose
-  records are rewritten with the references they had demands no `object/edge-write`.
-- The edges of the Project representation are not demanded, and no manifest field points one of
-  them at another record.
+- A default-allocated id that is already in use refuses the import in RESOLVE before any write,
+  with a message that says nothing of the occupant; a collision that arises between RESOLVE and
+  APPLY is translated to a static refusal naming neither the id nor the occupant's version (with
+  no `cause`), while earlier writes of the non-atomic APPLY stay stored.
+- A file cannot select the Project object, a representation record, a linked member record
+  (including one whose key the manifest omits) or a derived member record id as a destination,
+  with every grant held; two non-identical writes of one import at the same id are likewise
+  refused in RESOLVE. An identical object at such an id is dropped only when the id was not
+  minted and `object/read` was demanded (or the plan holds it), so a subproject member and
+  shared-closure members still import, while a supplied-`crypto` id is demanded at mint time and
+  a Project-owned minted destination is refused from the id alone without reading storage.
+- A new or changed edge (by structural position, `addedReferencesOfRecord`) to a record the
+  import does not create is demanded with `object/edge-write` on its target before the first
+  write: a dependency, a `derivedFrom` origin, a namespace (including one naming a member record
+  or a planted indexed record), a member's target, the Shape of a new object, a slot reference
+  moved to another slot or to `behavior`, a Block's `code` and `environment`, and a
+  LexicalEnvironment's `parent` and `binding`. Each is refused without the grant, with nothing
+  written, and imports (or reaches the write) with it. The `derivedFrom` origin and the namespace
+  are not read.
+- An edge the stored record already holds at the same structural position is not demanded: a
+  member whose records are rewritten with the references they had demands no `object/edge-write`.
+- Exactly the four position-pinned edges of the Project representation are not demanded; no
+  manifest field, prefix-matching bundle destination, ambiguous manifest key, or record planted
+  in the stored Project's indexed part steers or widens that exemption.
 - The import evaluates no code: with a Block and its CodeArtifact in a member's closure, no
   method of the runtime's executing, invoking, compiling or dispatching services is called.
 - Each refusal of authority has a control in which the same files, with the grants added, reach
@@ -509,26 +555,34 @@ tap the storage backend, so they see the reads the Image service makes for itsel
   with no demand. A caller holding the grants on its own Project is asked for `object/write` on
   them only when they are missing, and gets a conflict if one differs from the module's.
 - **No creation authority.** See "What blocks leaving draft", item 1.
-- **Edge kinds no witness executes.** The classification is one rule over `referencesOfRecord`,
-  and the witnesses execute it for an object's Shape and slot references, a CodeArtifact's
-  dependency and `derivedFrom`, a Block's code, a member record's target and the Project
-  object's namespace and links. A behavior reference, an indexed reference of a bundle object, a
-  content reference, and a LexicalEnvironment's parent and bindings are covered by the rule and
-  were not executed.
+- **Edge kinds no witness executes.** The classification is one rule over
+  `positionedReferencesOfRecord` / `addedReferencesOfRecord` (`src/graph/references.js`), whose
+  equivalence with `referencesOfRecord` across all 11 structural positions and multiset rule are
+  proven by `test/record-reference-positions.test.js`. The end-to-end import witnesses in
+  `test/file-projection-import-authority.test.js` execute it for an object's Shape, behavior and
+  slot references, a CodeArtifact's dependency and `derivedFrom`, a Block's `code` and
+  `environment`, a LexicalEnvironment's `parent` and `binding`, a member record's target, and the
+  Project object's namespace and links. Only an `indexed` reference of a non-Project bundle object
+  and a `content` reference of a CodeArtifact are covered by the unit rule without an end-to-end
+  import witness.
 - **`creations` is not visible outside the module.** Its use for the `created` classification is
   witnessed. Its `kind` and `executable` fields have no consumer yet and no witness.
 - **A collision that arises after RESOLVE.** If another writer takes a default-allocated id
-  between RESOLVE's check and the insert, the insert fails as the storage conflict of that write,
-  which is not this import's message, and earlier writes of the plan stay applied.
+  between RESOLVE's check and the insert, `applyImportPlan` translates the backend
+  `VersionConflictError` into the static refusal naming neither the id nor the occupant's version
+  (with no `cause`), but earlier writes of the plan stay applied because APPLY is not atomic
+  (bead `lagrange-images-7pe2`).
 - **A Project that reaches itself.** If a member's closure holds this Project's own object or
   member records (two Projects that name each other as subprojects), an import of that member in
   place is refused unless those records are identical to what the plan holds.
 - **Member record ids are not collision-free.** `project/<projectId>/member/<key>` joins two ids
-  that may both contain `/`, so a member record id of one Project can equal a record id of another
-  (`project/a/member/k` is also the Project object of the Project `a/member/k`). The import now
-  demands `object/read` on such an id before reading it when the Project does not link it, and
-  `object/write` before writing it. The id scheme belongs to the Project working-state owner and
-  is unchanged.
+  that may both contain `/`, so a member record id of one Project can equal a record id of
+  another. `projectMemberKeyIsUnambiguous` (`src/project/working-state.js`) now causes the import
+  to refuse any manifest key whose derived id splits in more than one way (so it can never be
+  another Project's member record id). A derived id can still equal the Project object id of a
+  Project named `<projectId>/member/<key>`; the import demands `object/read` on such an id before
+  reading it when the Project does not link it, and `object/write` before writing it. The id
+  scheme itself belongs to the Project working-state owner and is unchanged.
 - **Not every demand is in a round.** A member record id of a new key and a revision id are
   demanded alone, where the import reaches them.
 - **A planned record is the write's input.** A later RESOLVE step sees a record the plan holds as
@@ -675,6 +729,32 @@ upgrade witness files (67 tests); the others on the import witness file.
 | the helper's reader refuses a record that was not observed (three files) | 1 | the managed upgrade file's witness of the reader |
 
 The diff of `src` and `test` was byte-identical before and after this round.
+
+### Fifth round, structural positions, unsteerable exemptions, mint-time demands and late collision (42 tests across two files)
+
+Run on the `test/file-projection-import-authority.test.js` (40 tests) and
+`test/record-reference-positions.test.js` (2 tests) files, backing up `src/project/file-projection.js`
+and `src/graph/references.js` to `/tmp/wnxa-mut/` and restoring with `git diff` SHA-256 verified
+identical before and after:
+
+| guard removed | red | witnesses that went red |
+| --- | --- | --- |
+| two writes at one id refused in RESOLVE (drop `!planned.has(key)`) | 1 | two writes of one import at one id |
+| structural-position check in `addedReferencesOfRecord` (drop `samePosition`) | 4 | representation edges; moved reference (slot swap); reference moved to another structural position (slot to behavior); `addedReferencesOfRecord` unit witness |
+| multiset multiplicity in `addedReferencesOfRecord` (drop `!used[index]`) | 1 | `addedReferencesOfRecord` unit witness |
+| Block `code` in `positionedReferencesOfRecord` | 4 | stores executable definitions and evaluates none; Block and LexicalEnvironment edges; both `record-reference-positions` witnesses |
+| Block `environment` in `positionedReferencesOfRecord` | 3 | Block and LexicalEnvironment edges; both `record-reference-positions` witnesses |
+| LexicalEnvironment `parent` in `positionedReferencesOfRecord` | 3 | Block and LexicalEnvironment edges; both `record-reference-positions` witnesses |
+| LexicalEnvironment `binding` in `positionedReferencesOfRecord` | 3 | Block and LexicalEnvironment edges; both `record-reference-positions` witnesses |
+| member-Shape exemption limited to `project.memberRecordIds` (matched by `project/<id>/member/` prefix) | 1 | representation edges (forged-member case) |
+| member-link exemption restricted to `['indexed']` position (allowed in namespace slot) | 1 | representation edges (namespace naming a member record) |
+| namespace slot exempts only `lagrange-project/none/v1` (also exempts `project.memberRecordIds`) | 1 | representation edges (namespace naming a member record) |
+| namespace slot exempts only `lagrange-project/none/v1` (also exempts stored `linked` ids) | 2 | representation edges; ambiguous key / planted indexed record |
+| ambiguous manifest member key refused (`projectMemberKeyIsUnambiguous`) | 2 | unlinked member record id demanded; ambiguous key / planted indexed record |
+| destination refusal for linked member whose key the manifest omits (drop `linked` from `isProjectOwned`) | 1 | destinations a file cannot select (`linkedMemberBeingRemoved`) |
+| minted destination refused from id alone without reading (drop `!minted.has(key)`) | 1 | supplied-`crypto` destination demanded at mint time and Project-owned refused from id alone |
+| supplied-`crypto` id demanded at mint time (drop `demandReadOnce` in `mint`) | 2 | id minted from supplied `crypto`; supplied-`crypto` destination demanded at mint time |
+| late APPLY collision on owner-allocated id translated (drop `VersionConflictError` catch in `applyImportPlan`) | 1 | default-allocated id taken between RESOLVE and APPLY |
 
 Not falsified by a witness: the plan's handling of versions between its own writes is exercised
 only by the imports that create a Project and add members (`test/project-file-projection.test.js`,
