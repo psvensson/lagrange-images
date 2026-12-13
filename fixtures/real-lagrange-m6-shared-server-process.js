@@ -17,7 +17,10 @@ const server = loaded.module.createEmbeddedLagrange({configuration: formation.ap
 
 await server.start();
 try {
-  await proveSharedLife(server, fixture);
+  await proveSharedLife(server, fixture, {
+    ApplicationDatabaseError: loaded.module.ApplicationDatabaseError,
+    recoverApplicationCallbackError: loaded.module.recoverApplicationCallbackError,
+  });
 } finally {
   try {
     await server.stop();

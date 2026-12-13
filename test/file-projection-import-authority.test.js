@@ -29,6 +29,7 @@ import {
   projectObjectId,
   textValue,
 } from '../src/runtime.js';
+import {PUBLICATION_NON_COMMIT_SETTLEMENT} from '../src/backend/backend-contract.js';
 import {OBJECT_EDGE_WRITE_OPERATION} from '../src/callable/image-creation-binding.js';
 import {getDefaultCryptoProvider, setDefaultCryptoProvider} from '../src/support/default-crypto.js';
 import {createNodeCryptoProvider} from '../src/support/node-crypto-provider.js';
@@ -2712,5 +2713,65 @@ test('authorizedImportProjectFileProjection enforces the strict synchronous unde
     });
     assert.deepEqual(ok.updatedMemberKeys, [CONFIG_MEMBER]);
     assert.ok(demands.length > 0);
+  });
+});
+
+test('authorizedImportProjectFileProjection strips backend cause on publication failures and preserves closed settlement', async () => {
+  await withFixture(async (runtime, exported) => {
+    const files = relabelledAt(exported, 'config');
+    const secretBackendText = 'SECRET_BACKEND_DIAGNOSTIC_ROW_TOKEN_98765';
+    const cases = [
+      {
+        label: 'not-committed cleanup-pending',
+        err: new RecordPublicationNotCommittedError(
+          {imageId: IMG, expectedFrontier: 9, changeCount: 2, settlement: PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING},
+          {cause: new Error(secretBackendText)},
+        ),
+        expectedClass: RecordPublicationNotCommittedError,
+        expectedSettlement: PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING,
+      },
+      {
+        label: 'not-committed rolled-back',
+        err: new RecordPublicationNotCommittedError(
+          {imageId: IMG, expectedFrontier: 9, changeCount: 2, settlement: PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK},
+          {cause: new Error(secretBackendText)},
+        ),
+        expectedClass: RecordPublicationNotCommittedError,
+        expectedSettlement: PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK,
+      },
+      {
+        label: 'outcome-unknown',
+        err: new RecordPublicationOutcomeUnknownError(
+          {imageId: IMG, expectedFrontier: 9, changeCount: 2},
+          {cause: new Error(secretBackendText)},
+        ),
+        expectedClass: RecordPublicationOutcomeUnknownError,
+        expectedSettlement: undefined,
+      },
+    ];
+    for (const c of cases) {
+      const wrappedImages = Object.create(runtime.images);
+      wrappedImages.publishRecordChangesAtFrontier = async () => { throw c.err; };
+      let caught = null;
+      try {
+        await authorizedImportProjectFileProjection({
+          images: wrappedImages,
+          imageId: IMG,
+          files,
+          require: () => {},
+        });
+      } catch (error) {
+        caught = error;
+      }
+      assert.ok(caught instanceof c.expectedClass, `${c.label}: expected ${c.expectedClass.name}`);
+      assert.equal(caught.cause, undefined, `${c.label}: cause must be stripped across authorized seam`);
+      assert.equal(caught.message.includes(secretBackendText), false, `${c.label}: message must not leak backend cause`);
+      assert.equal(caught.imageId, IMG);
+      assert.equal(caught.expectedFrontier, 9);
+      assert.equal(caught.changeCount, 2);
+      if (c.expectedSettlement !== undefined) {
+        assert.equal(caught.settlement, c.expectedSettlement);
+      }
+    }
   });
 });

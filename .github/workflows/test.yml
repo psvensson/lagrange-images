@@ -115,20 +115,21 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      # Integration proof pin: Lagrange main fdfeb23 (lagrange-server 0.4.4). The lane forms three
-      # Core processes on this one runner with its truthful host identity
+      # Integration proof pin: released Lagrange v0.4.4 at dee0bcb7 (lagrange-server 0.4.4). The
+      # lane forms three Core processes on this one runner with its truthful host identity
       # (fixtures/real-lagrange-core-peer.js): a seed and a joiner peer, observed ready through
       # Core's own two-node formation facts, then the application process joining last through the
       # unchanged public `createEmbeddedLagrange` -> `start` -> `openApplicationDatabase` ->
-      # `query`/`transaction` path. Proof scope: source-checkout integration, three processes on
-      # one physical host; not three physical hosts, not an installed package, not distributed
-      # recovery. Keep this pin exact so consumer evidence always names the Lagrange tree it proved:
-      # the report's topology.core.revision is read from this checkout (git rev-parse HEAD), not
-      # from the package version.
+      # `query`/`transaction` path, with public `ApplicationDatabaseError` and
+      # `recoverApplicationCallbackError` wired by `createBackend`. Proof scope: source-checkout
+      # integration, three processes on one physical host; not three physical hosts, not an
+      # installed package, not distributed recovery. Keep this pin exact so consumer evidence
+      # always names the Lagrange tree it proved: the report's topology.core.revision is read from
+      # this checkout (git rev-parse HEAD), not from the package version.
       - uses: actions/checkout@v7
         with:
           repository: psvensson/lagrange
-          ref: fdfeb23b98903271ab35e5939d6adada5156abbf
+          ref: dee0bcb700d79db489044571a6c3a0cd1120ff71
           path: .integration/lagrange
       - uses: actions/setup-node@v7
         with:

@@ -43,7 +43,8 @@ test('a loaded Lagrange module can provide the backend through a factory', async
   assert.equal(backend.kind, 'lagrange-test');
 });
 
-test('the public embedded Lagrange factory selects the durable SQL adapter', async () => {
+test('the public embedded Lagrange factory selects the durable SQL adapter and wires Core v0.4.4 error exports', async () => {
+  const fakeModule = await import(new URL('../fixtures/fake-embedded-lagrange.js', import.meta.url).href);
   const backend = await createBackend({
     mode: 'lagrange',
     lagrangeSpecifier: new URL('../fixtures/fake-embedded-lagrange.js', import.meta.url).href,
@@ -53,8 +54,23 @@ test('the public embedded Lagrange factory selects the durable SQL adapter', asy
   assert.equal(backend.kind, 'lagrange');
   assert.equal(backend.durable, true);
   assert.equal(backend.integration.namespace, 'image-tests');
+  assert.equal(backend.ApplicationDatabaseError, fakeModule.ApplicationDatabaseError);
+  assert.equal(backend.recoverApplicationCallbackError, fakeModule.recoverApplicationCallbackError);
   await backend.start();
   await backend.stop();
+});
+
+test('lagrange mode refuses an older lagrange-server module missing Core v0.4.4 public callback recovery exports', async () => {
+  const pre044 = `data:text/javascript,${encodeURIComponent(
+    'export const VERSION = "0.4.3"; export function createEmbeddedLagrange() { return { async start() {}, openApplicationDatabase() {}, async stop() {} }; }',
+  )}`;
+  await assert.rejects(
+    createBackend({
+      mode: 'lagrange',
+      lagrangeSpecifier: pre044,
+    }),
+    (error) => error instanceof LagrangeIntegrationError && /0\.4\.4/.test(error.message),
+  );
 });
 
 

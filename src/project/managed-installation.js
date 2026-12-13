@@ -13,10 +13,7 @@ import {
   prepareGraphBundleImport,
 } from '../graph/bundle.js';
 import {addedReferencesOfRecord} from '../graph/references.js';
-import {
-  RecordPublicationNotCommittedError,
-  RecordPublicationOutcomeUnknownError,
-} from '../image/graph-image-service.js';
+import {sanitizePublicationFailureError} from '../image/graph-image-service.js';
 import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {canonicalizeValue, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {TupleMap} from '../support/tuple-map.js';
@@ -496,11 +493,6 @@ const RECORD_MODEL = Object.freeze({
   block: createBlockRecord,
 });
 
-const PUBLICATION_FAILURES = new Map([
-  ['RecordPublicationNotCommittedError', RecordPublicationNotCommittedError],
-  ['RecordPublicationOutcomeUnknownError', RecordPublicationOutcomeUnknownError],
-]);
-
 const samePosition = (position, ...parts) =>
   position.length === parts.length && parts.every((part, index) => position[index] === part);
 
@@ -862,17 +854,7 @@ async function upgradeManagedProjectReleaseInternal({
       || error instanceof StreamRevisionConflictError
       || error?.name === 'StreamRevisionConflictError';
     if (!isConflict) {
-      if (demands) {
-        const Sanitized = PUBLICATION_FAILURES.get(error?.name);
-        if (Sanitized) {
-          throw new Sanitized({
-            imageId: error.imageId,
-            expectedFrontier: error.expectedFrontier,
-            changeCount: error.changeCount,
-          });
-        }
-      }
-      throw error;
+      throw demands ? sanitizePublicationFailureError(error) : error;
     }
     const winner = await readManagedProjectInstallationState({
       images,

@@ -4,6 +4,8 @@ import {
   PROJECT_INSTALLATION_HEAD_SHAPE_ID,
   PROJECT_INSTALLATION_MEMBER_SHAPE_ID,
   PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID,
+  RecordPublicationNotCommittedError,
+  RecordPublicationOutcomeUnknownError,
   VersionConflictError,
   addProjectMember,
   authorizedUpgradeManagedProjectRelease,
@@ -20,6 +22,7 @@ import {
   textValue,
   upgradeManagedProjectRelease,
 } from '../src/runtime.js';
+import {PUBLICATION_NON_COMMIT_SETTLEMENT} from '../src/backend/backend-contract.js';
 import {OBJECT_EDGE_WRITE_OPERATION} from '../src/callable/image-creation-binding.js';
 import {referencesOfRecord} from '../src/graph/references.js';
 import {history, records} from '../src/image/storage-layout.js';
@@ -850,6 +853,75 @@ test('witness & control: non-instanceof embedder VersionConflictError translates
     assert.equal(callerErr?.name, 'VersionConflictError', `got ${callerErr?.name}: ${callerErr?.message}`);
     assert.equal(callerErr?.key, 'caller-1');
     assert.equal(await rawState(backend), beforeState, 'zero writes on caller-selected conflict');
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('a3hj: authorizedUpgradeManagedProjectRelease strips backend cause and preserves closed settlement on publication failures', async () => {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images} = runtime;
+    for (const id of ['src-1', 'src-2', DST]) await images.createImage({id});
+    await putBase(images, 'src-1');
+    await putConfig(images, 'src-1', 'v1');
+    const first = await capture(images, 'src-1', [['app/config', 'cfg'], ['lib/base', 'base']]);
+    const next = await capture(images, 'src-2', await NEXT.unchanged(images, 'src-2'));
+    await installManagedProjectRelease({
+      images, targetImageId: DST, release: first.release, material: first.material, crypto: countingCrypto('installed'),
+    });
+
+    const secretBackendText = 'SECRET_UPGRADE_BACKEND_DIAGNOSTIC_TOKEN_44321';
+    const cases = [
+      {
+        label: 'not-committed cleanup-pending',
+        err: new RecordPublicationNotCommittedError(
+          {imageId: DST, expectedFrontier: 7, changeCount: 3, settlement: PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING},
+          {cause: new Error(secretBackendText)},
+        ),
+        expectedClass: RecordPublicationNotCommittedError,
+        expectedSettlement: PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING,
+      },
+      {
+        label: 'not-committed rolled-back',
+        err: new RecordPublicationNotCommittedError(
+          {imageId: DST, expectedFrontier: 7, changeCount: 3, settlement: PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK},
+          {cause: new Error(secretBackendText)},
+        ),
+        expectedClass: RecordPublicationNotCommittedError,
+        expectedSettlement: PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK,
+      },
+      {
+        label: 'outcome-unknown',
+        err: new RecordPublicationOutcomeUnknownError(
+          {imageId: DST, expectedFrontier: 7, changeCount: 3},
+          {cause: new Error(secretBackendText)},
+        ),
+        expectedClass: RecordPublicationOutcomeUnknownError,
+        expectedSettlement: undefined,
+      },
+    ];
+    for (const c of cases) {
+      const wrappedImages = Object.create(images);
+      wrappedImages.publishRecordChangesAtFrontier = async () => { throw c.err; };
+      const caught = await authorizedUpgradeManagedProjectRelease({
+        images: wrappedImages,
+        targetImageId: DST,
+        release: next.release,
+        material: next.material,
+        crypto: countingCrypto('sanitized'),
+        require: () => {},
+      }).then(() => null, (error) => error);
+      assert.ok(caught instanceof c.expectedClass, `${c.label}: expected ${c.expectedClass.name}`);
+      assert.equal(caught.cause, undefined, `${c.label}: cause must be stripped across authorized seam`);
+      assert.equal(caught.message.includes(secretBackendText), false, `${c.label}: must not leak backend cause`);
+      assert.equal(caught.imageId, DST);
+      assert.equal(caught.expectedFrontier, 7);
+      assert.equal(caught.changeCount, 3);
+      if (c.expectedSettlement !== undefined) {
+        assert.equal(caught.settlement, c.expectedSettlement);
+      }
+    }
   } finally {
     await runtime.close();
   }
