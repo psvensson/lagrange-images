@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {canonicalizeValue} from '../value/index.js';
 import {
   ForeignRuntimeProviderRegistry,
@@ -212,8 +213,8 @@ class ForeignRuntimeService {
 
   async call({runtimeId, interface: callableInterface, arguments: args = [], require = null} = {}) {
     const id = requiredText(runtimeId, 'foreign runtime id');
-    if (require !== null && require !== undefined && typeof require !== 'function') {
-      throw new TypeError('foreign runtime call require must be a function or null');
+    if (require !== null && require !== undefined) {
+      assertSynchronousRequire(require, 'foreign runtime call');
     }
     const state = this.instances.get(id);
     if (!state) throw new ForeignRuntimeInstanceNotFoundError(id);
@@ -233,7 +234,7 @@ class ForeignRuntimeService {
     const callRequire = typeof require === 'function'
       ? (demand) => {
         if (!callLifetime.active) throw new ExpiredForeignRuntimeCallAuthorityError();
-        return require(demand);
+        invokeRequireSynchronously(require, demand, 'foreign runtime call');
       }
       : null;
 

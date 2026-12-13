@@ -291,7 +291,8 @@ test('NO GENERIC LANE: rename is the only Project mutation seam; no slot id or s
     assert.deepEqual(exported, [
       'PROJECT_MEMBER_SHAPE_ID', 'PROJECT_SHAPE_ID', 'addProjectMember', 'authorizedReadProject',
       'authorizedReadProjectDescriptor', 'authorizedRenameProject', 'createProject',
-      'projectMemberKeyIsUnambiguous', 'projectMemberObjectId', 'projectObjectId', 'readProjectDescriptor',
+      'isProjectMemberObjectId', 'projectMemberKeyIsUnambiguous', 'projectMemberObjectId',
+      'projectObjectId', 'readProjectDescriptor',
     ]);
     assert.ok(!exported.some((name) => /slot|mutate|write|set[A-Z]/.test(name)), 'no generic slot/semantic-write export');
 

@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION} from '../authority/object-resource.js';
 import {OBJECT_EDGE_WRITE_OPERATION} from '../callable/image-creation-binding.js';
 import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRecord} from '../execution/model.js';
@@ -20,12 +21,20 @@ import {
   textValue,
 } from '../value/index.js';
 import {normalizeProjectDescriptor} from './model.js';
-import {allocateRecordId, observeRecordsInDemandRounds, requireObjectsInCanonicalOrder} from './object-demands.js';
+import {
+  OwnerAllocationCollisionError,
+  createCanonicalRecordAllocator,
+  isReservedAllocatedRecordId,
+  observeRecordsInDemandRounds,
+  requireObjectsInCanonicalOrder,
+  translateOwnerAllocationCollision,
+} from './object-demands.js';
 import {
   PROJECT_MEMBER_SHAPE_ID,
   PROJECT_SHAPE_ID,
   addProjectMember,
   createProject,
+  isProjectMemberObjectId,
   projectMemberKeyIsUnambiguous,
   projectMemberObjectId,
   projectObjectId,
@@ -660,7 +669,8 @@ async function importCodeArtifactMemberClosure({
           reusedArtifactIds.add(newId);
           continue;
         }
-        newId = mint(imageId, (uuid) => `${spec.id}@${uuid}`);
+        const prefix = `${spec.id}@`;
+        newId = mint(imageId, isReservedAllocatedRecordId(prefix) ? '' : prefix);
       }
       // eslint-disable-next-line no-await-in-loop
       await images.putCodeArtifact(imageId, {
@@ -912,6 +922,7 @@ class PlannedVersion {}
 // `object/write` with the other writes (the managed upgrade demands every batch id whatever the
 // provider, bead `lagrange-images-awai`).
 async function createImportPlan(images, {project, demandRead, crypto}) {
+  const allocator = createCanonicalRecordAllocator({crypto, label: 'file projection import record id'});
   const stored = new TupleMap(2);
   const planned = new TupleMap(2);
   const ownerMinted = new TupleMap(2);
@@ -949,7 +960,15 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     if (linked === null) {
       const record = await fromStorage(project.imageId, project.objectId);
       const indexed = record?.kind === 'object' && Array.isArray(record.indexed) ? record.indexed : [];
-      linked = new Set(indexed.map((reference) => reference?.objectId));
+      linked = new Set(
+        indexed
+          .filter((reference) => (
+            isObjectRef(reference)
+            && reference.imageId === project.imageId
+            && isProjectMemberObjectId(project.projectId, reference.objectId)
+          ))
+          .map((reference) => reference.objectId),
+      );
     }
     return linked.has(objectId);
   }
@@ -1001,10 +1020,10 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
       : `Project file projection import refused: two writes of this import select ${imageId}/${input.id}, `
         + 'and they are not one identical object');
   }
-  function mint(imageId, idOf) {
-    const {id, ownerAllocated} = allocateRecordId({crypto, idOf});
+  function mint(imageId, prefix = '') {
+    const id = allocator.mint(prefix);
     minted.add([imageId, id]);
-    if (ownerAllocated) ownerMinted.set([imageId, id], {imageId, objectId: id});
+    if (allocator.ownerAllocated) ownerMinted.set([imageId, id], {imageId, objectId: id});
     // An id from a supplied `crypto` is the caller's choice: demanded here, before the plan or
     // the Image service looks at what is there.
     else demandReadOnce([{imageId, objectId: id}]);
@@ -1058,7 +1077,7 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     for (const {imageId, objectId} of ownerMinted.values()) {
       // eslint-disable-next-line no-await-in-loop
       if (await fromStorage(imageId, objectId)) {
-        fail('Project file projection import refused: an id allocated for a new record is already in use; nothing was written');
+        throw new OwnerAllocationCollisionError();
       }
     }
   }
@@ -1124,6 +1143,7 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     observe: observer.observe,
     observeClosure: observer.observeClosure,
     mint,
+    allocator,
     isOwnerMinted: (imageId, objectId) => ownerMinted.has([imageId, objectId]),
     refuseOccupiedAllocations,
     classifyEdges,
@@ -1141,7 +1161,7 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
 // the insert-only write fails with the storage conflict, whose message names the id and the
 // occupant's version. That conflict is replaced by a refusal that names neither. The writes made
 // before it stay stored: APPLY is not atomic.
-async function applyImportPlan(images, writes, isOwnerMinted) {
+async function applyImportPlan(images, writes, allocator) {
   const storedVersions = new Map();
   for (const {method, imageId, args, records} of writes) {
     const [input, options] = args;
@@ -1153,13 +1173,7 @@ async function applyImportPlan(images, writes, isOwnerMinted) {
       // eslint-disable-next-line no-await-in-loop
       result = await images[method](imageId, ...call);
     } catch (error) {
-      if (error?.name === 'VersionConflictError' && typeof error.key === 'string' && isOwnerMinted(imageId, error.key)) {
-        fail(
-          'Project file projection import refused: an id allocated for a new record came into use '
-          + 'while the import was being applied; the writes made before that are stored',
-        );
-      }
-      throw error;
+      throw translateOwnerAllocationCollision(error, allocator);
     }
     const storedRecords = Array.isArray(result) ? result : [result];
     records.forEach((record, index) => storedVersions.set(record._version, storedRecords[index]?._version));
@@ -1174,6 +1188,7 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
   const plan = await createImportPlan(images, {
     project: {
       imageId,
+      projectId: manifest.projectId,
       objectId: projectObjectId(manifest.projectId),
       // The member record id the working-state owner derives for every manifest key. Each can
       // be no other Project's member record (`importableManifestFromFiles`). None is a
@@ -1369,6 +1384,7 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
     writes: plan.writes,
     edges,
     creations,
+    allocator: plan.allocator,
     isOwnerMinted: plan.isOwnerMinted,
     outcome: {
       projectRef,
@@ -1392,7 +1408,7 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
 async function importManifestIntoImage({
   images, imageId, files, manifest, crypto, demandRead, demandWrite, demandEdgeWrite, admitCreations,
 }) {
-  const {writes, edges, creations, isOwnerMinted, outcome} = await resolveProjectFileProjectionImport({
+  const {writes, edges, creations, allocator, isOwnerMinted, outcome} = await resolveProjectFileProjectionImport({
     images, imageId, files, manifest, crypto, demandRead,
   });
   demandWrite(
@@ -1406,7 +1422,7 @@ async function importManifestIntoImage({
   // Creation authority is not demanded yet (ADR 0110, what blocks leaving draft). `creations`
   // names every record the plan creates, its kind and whether it is executable material.
   admitCreations(creations);
-  await applyImportPlan(images, writes, isOwnerMinted);
+  await applyImportPlan(images, writes, allocator);
 
   const descriptor = await readProjectDescriptor({
     images,
@@ -1438,6 +1454,7 @@ async function importManifestIntoImage({
 // decided from the manifest alone, before any authority check and before anything is read.
 function importableManifestFromFiles(files, manifestPath) {
   const parsed = parseManifestFromFiles(files, manifestPath);
+  projectObjectId(parsed.manifest.projectId);
   for (const member of parsed.manifest.members) {
     if (!projectMemberKeyIsUnambiguous(parsed.manifest.projectId, member.key)) {
       fail(
@@ -1708,20 +1725,38 @@ async function readProjectFileProjectionFromDirectory({
 
 // --- Authorized Project File Projection Seams ---
 
-function invokeRequire(require, authority, authorityContext, operation, resource) {
+function assertRequireOrAuthority(require, authority, label) {
   if (typeof require === 'function') {
-    if (require.length >= 2) {
-      require(operation, resource);
-    } else {
-      require({operation, resource});
-    }
+    assertSynchronousRequire(require, label);
     return;
   }
   if (authority && typeof authority.require === 'function') {
-    authority.require(authorityContext, {operation, resource});
+    assertSynchronousRequire(authority.require, label);
     return;
   }
-  throw new TypeError('authorized file projection operation requires a require function or {authority, authorityContext}');
+  throw new TypeError(`${label} requires a require function or {authority, authorityContext}`);
+}
+
+function invokeRequire(require, authority, authorityContext, operation, resource) {
+  const label = 'authorized file projection operation';
+  if (typeof require === 'function') {
+    assertSynchronousRequire(require, label);
+    const result = require.length >= 2
+      ? require(operation, resource)
+      : require({operation, resource});
+    assertSynchronousRequireResult(result, label);
+    return;
+  }
+  if (authority) {
+    const authorityRequire = authority.require;
+    if (typeof authorityRequire === 'function') {
+      assertSynchronousRequire(authorityRequire, label);
+      const result = authorityRequire.call(authority, authorityContext, {operation, resource});
+      assertSynchronousRequireResult(result, label);
+      return;
+    }
+  }
+  throw new TypeError(`${label} requires a require function or {authority, authorityContext}`);
 }
 
 async function authorizedExportProjectFileProjection({
@@ -1742,6 +1777,7 @@ async function authorizedExportProjectFileProjection({
   requiredText(projectId, 'projectId');
   normalizeRelativeProjectionPath(manifestPath, 'manifestPath');
   normalizeGitDependencyList(gitDependencies);
+  assertRequireOrAuthority(require, authority, 'authorizedExportProjectFileProjection');
 
   // Demands go in rounds (ADR 0104's rule, bead lagrange-images-vhr2): reading a Project or a
   // record does not authorize reading what it references, even in the same Image.
@@ -1822,6 +1858,7 @@ async function authorizedImportProjectFileProjection({
   requiredText(imageId, 'imageId');
   // 1. Validate pure caller inputs and manifest BEFORE any authority check or storage read.
   const {manifest} = importableManifestFromFiles(files, manifestPath);
+  assertRequireOrAuthority(require, authority, 'authorizedImportProjectFileProjection');
 
   const demand = (operation) => (identities) => requireObjectsInCanonicalOrder(
     (demanded) => invokeRequire(require, authority, authorityContext, demanded.operation, demanded.resource),

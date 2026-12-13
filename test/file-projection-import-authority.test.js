@@ -1051,7 +1051,7 @@ test('the member record id of a key the Project does not link is demanded to rea
     const seen = observe(runtime, owner(read('mine'), write('mine')));
     const {outcome} = await attempt(seen, withArtifactMember(exported, 'mine', 'mine-src', [], {key, role}));
     assert.deepEqual(await runtime.images.listRecords(IMG), before);
-    return {outcome, refusedAt: demandsOf(seen).at(-1), read: seen.recordsRead().includes(memberRecord(key)), written: seen.recordsWritten()};
+    return {outcome, refusedAt: demandsOf(seen).at(-1), read: seen.recordsRead().includes(`project/${PROJECT}/member/${key}`), written: seen.recordsWritten()};
   });
   const refusedAt = (key) => ({outcome: 'AuthorityError', refusedAt: read(memberRecord(key)), read: false, written: []});
   const keyRefused = {
@@ -1062,11 +1062,16 @@ test('the member record id of a key the Project does not link is demanded to rea
     read: false,
     written: [],
   };
-  const otherProject = (images) => createProject({images, imageId: IMG, projectId: `${PROJECT}/member/k`, name: 'theirs'});
-  const otherMember = async (images) => {
-    await createProject({images, imageId: IMG, projectId: `${PROJECT}/member/x`, name: 'theirs'});
-    await addProjectMember({images, imageId: IMG, projectId: `${PROJECT}/member/x`, key: 'y', role: 'source', target: objectRef(IMG, 'secret')});
-  };
+  const otherProject = (images) => images.putObject(IMG, {
+    id: memberRecord('k'),
+    shape: objectRef(IMG, 'victim-shape'),
+    slots: {secret: textValue('theirs')},
+  });
+  const otherMember = (images) => images.putObject(IMG, {
+    id: `project/${PROJECT}/member/x/member/y`,
+    shape: objectRef(IMG, 'victim-shape'),
+    slots: {secret: textValue('theirs')},
+  });
   assert.deepEqual(
     {
       // Whether another Project's object sits at the id.
@@ -1239,6 +1244,11 @@ test("a file cannot select a record of the Project's own representation as a des
     written: [],
     writtenWithoutDemand: [],
   });
+  const reservedRefused = {
+    outcome: 'TypeError: file projection import record id must be an unnamespaced opaque identifier (must not contain "/" or start with "~")',
+    written: [],
+    writtenWithoutDemand: [],
+  };
   const mappedTo = (id) => (exported) => relabelledAt(exported, id);
   const NONE = 'lagrange-project/none/v1';
   assert.deepEqual(
@@ -1272,7 +1282,8 @@ test("a file cannot select a record of the Project's own representation as a des
       linkedMemberBeingRemoved: refused(memberRecord('code/root')),
       representation: refused(NONE),
       derivedMember: refused(memberRecord('k')),
-      supplied: refused(projectObjectId(PROJECT)),
+      // Under bead lagrange-images-0pw6, the canonical allocator refuses reserved `/` ids statically.
+      supplied: reservedRefused,
     },
   );
 });
@@ -1335,7 +1346,7 @@ test('a default-allocated id that is already in use refuses the import before an
       // Control: the stubbed provider's ids are where the import creates its records.
       free: {outcome: 'returned', written: sorted([...IDS, memberRecord(CONFIG_MEMBER)]), unchanged: false},
       occupied: {
-        outcome: 'ProjectFileProjectionError: Project file projection import refused: an id allocated for a new record is already in use; nothing was written',
+        outcome: 'OwnerAllocationCollisionError: owner-allocated record identity collided with an existing record',
         written: [],
         unchanged: true,
       },
@@ -1734,11 +1745,13 @@ test('a reference moved to another structural position of the same record is a n
 });
 
 test('a member key whose record id could be another Project\'s is not added, and a record planted in the indexed part earns no exemption', async () => {
-  // Another Project is named `app/member/x` and has the member `y`. Its member record id is also
-  // the id the caller's Project `app` derives for the key `x/member/y`.
+  // Another Project id containing `/member/` and an ambiguous key `x/member/y` are both refused
+  // by `working-state.js` (`ij3q`); a crafted manifest key `x/member/y` whose derived id would
+  // be `project/app/member/x/member/y` is refused from the manifest before any demand.
   const THEIRS = 'app/member/x';
-  const V = projectMemberObjectId(THEIRS, 'y');
-  assert.equal(V, memberRecord('x/member/y'));
+  const V = `project/${PROJECT}/member/x/member/y`;
+  assert.throws(() => projectObjectId(THEIRS), /must not contain "\/member\/"/);
+  assert.throws(() => projectMemberObjectId(THEIRS, 'y'), /must not be ambiguous around "\/member\/"/);
   // The working-state owner's predicate: the derived id splits into a Project id and a key in
   // exactly one way.
   assert.deepEqual(
@@ -1752,8 +1765,7 @@ test('a member key whose record id could be another Project\'s is not added, and
   const run = ({key = null, namespace = null, victim = true}, extra) => withFixture(async (runtime, exported) => {
     const {images} = runtime;
     if (victim) {
-      await createProject({images, imageId: IMG, projectId: THEIRS, name: 'theirs'});
-      await addProjectMember({images, imageId: IMG, projectId: THEIRS, key: 'y', role: 'source', target: objectRef(IMG, 'secret')});
+      await images.putObject(IMG, {id: V, shape: objectRef(IMG, 'victim-shape'), slots: {secret: textValue('theirs')}});
     }
     const before = await images.listRecords(IMG);
     const files = key ? withArtifactMember(exported, 'secret', 'content-of-secret', [], {key}) : {...exported.files};
@@ -1768,7 +1780,7 @@ test('a member key whose record id could be another Project\'s is not added, and
       demands: demandsOf(seen).length > 0,
       read: seen.recordsRead().includes(V),
       namespace: project.slots['project-namespace'].objectId,
-      linked: key ? project.indexed.some((reference) => reference.objectId === memberRecord(key)) : null,
+      linked: key ? project.indexed.some((reference) => reference.objectId === `project/${PROJECT}/member/${key}`) : null,
       unchanged: JSON.stringify(await images.listRecords(IMG)) === JSON.stringify(before),
     };
   });
@@ -1798,14 +1810,16 @@ test('a member key whose record id could be another Project\'s is not added, and
     },
   );
 
-  // The rule is about the key, not about what is stored: a Project that already links such a
-  // key (the working-state owner admits it) cannot be imported from its own export either.
-  await withFixture(async (runtime) => {
+  // `addProjectMember` itself refuses an ambiguous key under `ij3q`, and a crafted manifest
+  // carrying one is refused before any demand or read.
+  await withFixture(async (runtime, exported) => {
     const {images} = runtime;
-    await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'x/member/y', role: 'source', target: objectRef(IMG, 'config')});
-    const exported = await exportProjectFileProjection({images, imageId: IMG, projectId: PROJECT});
+    await assert.rejects(
+      addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'x/member/y', role: 'source', target: objectRef(IMG, 'config')}),
+      /must not be ambiguous around "\/member\/"/,
+    );
     const seen = observe(runtime, PROJECT_OWNER);
-    const {outcome} = await attempt(seen, {...exported.files});
+    const {outcome} = await attempt(seen, withArtifactMember(exported, 'mine', 'mine', [], {key: 'x/member/y'}));
     assert.deepEqual(
       {outcome, demands: demandsOf(seen).length, written: seen.recordsWritten()},
       {outcome: KEY_REFUSED, demands: 0, written: []},
@@ -1813,16 +1827,20 @@ test('a member key whose record id could be another Project\'s is not added, and
   });
 
   // A reference planted in the stored Project object's indexed part by another seam (bead
-  // `lagrange-images-ij3q`): the other Project's member record. The caller holds the Project
-  // grants only and names that record as the namespace.
+  // `lagrange-images-ij3q`): the other Project's member record. `working-state.js` confines
+  // indexed reads before reading the planted record, so the import refuses with zero reads of
+  // `PLANTED` and zero writes. On an uncorrupted Project, naming `PLANTED` as namespace still
+  // demands `object/edge-write`.
   const PLANTED = projectMemberObjectId(OTHER_PROJECT, 'code/secret');
-  const planted = (extra) => withFixture(async (runtime, exported) => {
+  const planted = (corruptIndexed, extra) => withFixture(async (runtime, exported) => {
     const {images} = runtime;
-    const project = await images.getObject(IMG, projectObjectId(PROJECT));
-    await images.putObject(IMG, {
-      id: project.id, shape: project.shape, behavior: null, slots: project.slots,
-      indexed: [...project.indexed, objectRef(IMG, PLANTED)], metadata: project.metadata,
-    }, {expectedVersion: project._version});
+    if (corruptIndexed) {
+      const project = await images.getObject(IMG, projectObjectId(PROJECT));
+      await images.putObject(IMG, {
+        id: project.id, shape: project.shape, behavior: null, slots: project.slots,
+        indexed: [...project.indexed, objectRef(IMG, PLANTED)], metadata: project.metadata,
+      }, {expectedVersion: project._version});
+    }
     const manifest = JSON.parse(exported.files[exported.manifestPath]);
     manifest.namespaceObjectId = PLANTED;
     const seen = observe(runtime, owner(...extra));
@@ -1830,15 +1848,27 @@ test('a member key whose record id could be another Project\'s is not added, and
     return {
       outcome,
       refusedAt: outcome === 'AuthorityError' ? demandsOf(seen).at(-1) : null,
+      readPlanted: seen.recordsRead().includes(PLANTED),
       written: seen.recordsWritten(),
       namespace: (await images.getObject(IMG, projectObjectId(PROJECT))).slots['project-namespace'].objectId,
     };
   });
   assert.deepEqual(
-    {without: await planted([]), granted: await planted([edge(PLANTED)])},
     {
-      without: {outcome: 'AuthorityError', refusedAt: edge(PLANTED), written: [], namespace: NONE},
-      granted: {outcome: 'returned', refusedAt: null, written: [projectObjectId(PROJECT)], namespace: PLANTED},
+      corruptedProject: await planted(true, [edge(PLANTED)]),
+      without: await planted(false, []),
+      granted: await planted(false, [edge(PLANTED)]),
+    },
+    {
+      corruptedProject: {
+        outcome: `TypeError: durable Project ${PROJECT} indexed linkage contains a non-member or foreign reference`,
+        refusedAt: null,
+        readPlanted: false,
+        written: [],
+        namespace: NONE,
+      },
+      without: {outcome: 'AuthorityError', refusedAt: edge(PLANTED), readPlanted: false, written: [], namespace: NONE},
+      granted: {outcome: 'returned', refusedAt: null, readPlanted: false, written: [projectObjectId(PROJECT)], namespace: PLANTED},
     },
   );
 
@@ -1874,18 +1904,17 @@ test('a destination id from a supplied crypto is demanded when it is minted, and
     Object.entries(variants).map(async ([name, seedOccupant]) => [name, await run(seedOccupant, extra)]),
   ));
   const each = (expected) => Object.fromEntries(Object.keys(variants).map((name) => [name, expected]));
-  assert.deepEqual(await outcomes([]), each({outcome: 'AuthorityError', refusedAt: read(ZZ), read: false, written: []}));
-  // With `object/read` on the id the caller may learn what is there. The import still decides
-  // from the id alone: it is a member record id of this Project, and is not read.
-  assert.deepEqual(
-    await outcomes([read(ZZ), read('config-shape')]),
-    each({
-      outcome: `ProjectFileProjectionError: Project file projection import refused: a file selects ${IMG}/${ZZ} as a destination, and that is a record of the Project's own representation`,
-      refusedAt: null,
-      read: false,
-      written: [],
-    }),
-  );
+  // Under bead lagrange-images-0pw6, the canonical allocator statically refuses any reserved `/`
+  // or `~` id (such as `project/app/member/zz`) BEFORE any demand or storage read, regardless of
+  // what sits at that id or what grants are held.
+  const reservedRefused = {
+    outcome: 'TypeError: file projection import record id must be an unnamespaced opaque identifier (must not contain "/" or start with "~")',
+    refusedAt: null,
+    read: false,
+    written: [],
+  };
+  assert.deepEqual(await outcomes([]), each(reservedRefused));
+  assert.deepEqual(await outcomes([read(ZZ), read('config-shape')]), each(reservedRefused));
 });
 
 test('a default-allocated id taken between RESOLVE and APPLY refuses the import without naming the id or the occupant', async () => {
@@ -1942,8 +1971,7 @@ test('a default-allocated id taken between RESOLVE and APPLY refuses the import 
         rootMemberTarget: revisionId,
       },
       raced: {
-        outcome: 'ProjectFileProjectionError: Project file projection import refused: an id allocated for a new record came into use '
-          + 'while the import was being applied; the writes made before that are stored',
+        outcome: 'OwnerAllocationCollisionError: owner-allocated record identity collided with an existing record',
         cause: null,
         // APPLY is a sequence of writes: the two made before the collision are stored (the
         // revision of `root`, and its member record, which now names it). The batch that
@@ -2105,8 +2133,7 @@ test('a default-allocated lexical-environment id taken between RESOLVE and APPLY
   });
 
   const expectedRefusal = {
-    outcome: 'ProjectFileProjectionError: Project file projection import refused: an id allocated for a new record came into use '
-      + 'while the import was being applied; the writes made before that are stored',
+    outcome: 'OwnerAllocationCollisionError: owner-allocated record identity collided with an existing record',
     cause: null,
     leaksId: false,
   };

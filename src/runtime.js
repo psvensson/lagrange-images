@@ -22,7 +22,9 @@ import {
   ForeignRuntimeProviderRegistry,
   ForeignRuntimeService,
 } from './foreign-runtime/index.js';
-import {ImageService} from './image/graph-image-service.js';
+import {
+  ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
+} from './image/graph-image-service.js';
 import {
   MethodDictionaryValidationCache,
   SYMMETRIC_SMALLTALK_ID,
@@ -283,6 +285,7 @@ export {
 export {
   BRANCH_HEAD_SHAPE_ID,
   BranchConflictError,
+  BranchDivergenceError,
   IMAGE_BRANCH_DESCRIPTOR_V1,
   advanceBranch,
   branchObjectId,
@@ -304,7 +307,7 @@ export {
   evaluateImagePartitioningAndIndexing,
   measureComputeNearObjectWorkload,
 } from './graph/workload-benchmark.js';
-export {ImageService};
+export {ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError};
 export * from './execution/executor.js';
 export * from './execution/model.js';
 export * from './language/index.js';

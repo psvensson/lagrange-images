@@ -17,20 +17,23 @@ import {
   forkImageFromBranch,
   getBranch,
   imageResource,
+  mergeBranches,
   objectRef,
   objectResource,
   parseImageResource,
   projectObjectId,
   textValue,
 } from '../src/runtime.js';
+import {inspect} from 'node:util';
+import {failingAt, withMutatingCalls, withTransaction} from './support/backend-transaction-probe.js';
 
 // A branch-head grant is authority over the branch descriptor only (bead lagrange-images-qxga,
 // ADR 0107). The branch diff and merge reconstruct whole Images from their event history, so
 // they need `image-history/read` on each Image they reconstruct, demanded before the history is
 // read. A merge that applies also needs `object/write` on every target record it may write or
 // remove and on the target branch head, all demanded before its first mutation, and it applies
-// the plan it was authorized for and no other. The apply itself is not atomic (bead
-// lagrange-images-7pe2).
+// the plan it was authorized for and no other. The apply is one publication (ADR 0109, bead
+// lagrange-images-7pe2): one mutating call on the ImageService, naming every record it changes.
 
 const MAIN = 'main-img';
 const FEATURE = 'feature-img';
@@ -83,7 +86,10 @@ async function withFixture(body) {
   }
 }
 
-const MUTATING = /^(put|create|sweep|set|delete|remove|append|write|fork)/;
+const MUTATING = /^(put|create|sweep|set|delete|remove|append|write|fork|publish)/;
+
+// The record a change of a publication names (`publishRecordChangesAtFrontier`).
+const changedId = (change) => change?.insert?.id ?? change?.update?.id ?? change?.remove ?? null;
 
 // One ordered log of demands and of every call made on the ImageService, so a test can tell which
 // came first. `onDemand` starts a concurrent writer after a demand was granted; it finishes
@@ -104,10 +110,12 @@ function observe(runtime, grants, {onDemand = null, onAccess = null} = {}) {
       return async (...args) => {
         // A concurrent writer started by an earlier demand finishes before the next access.
         await Promise.all(pending.splice(0));
-        // The record ids a call names: the second argument is an id, a record with an id, or a
-        // list of ids.
+        // The record ids a call names: the second argument is an id, a record with an id, a list
+        // of ids, or the change list of a publication.
         const named = args[1];
-        const ids = Array.isArray(named) ? named : [typeof named === 'string' ? named : named?.id ?? null];
+        const ids = Array.isArray(named)
+          ? named.map((item) => (typeof item === 'string' ? item : changedId(item)))
+          : [typeof named === 'string' ? named : named?.id ?? null];
         if (onAccess) {
           await onAccess({method: String(property), mutating: MUTATING.test(String(property)), imageId: args[0], ids});
         }
@@ -375,7 +383,11 @@ test('a granted merge demands every write before its first mutation and applies 
     assert.deepEqual(seen.demands(), [...MERGE_READS, write(MAIN, head('main')), ...MERGE_RECORD_WRITES]);
     seen.assertDemandsPrecede([OBJECT_READ_OPERATION, IMAGE_HISTORY_READ_OPERATION]);
     seen.assertDemandsPrecede([OBJECT_WRITE_OPERATION], {mutatingOnly: true});
-    assert.ok(seen.mutations().length > 0);
+    // One publication, naming the records it changes and the target branch head, each demanded.
+    assert.deepEqual(
+      seen.mutations().map(({method, ids}) => ({method, ids})),
+      [{method: 'publishRecordChangesAtFrontier', ids: ['change', 'fresh', 'drop', head('main')]}],
+    );
     seen.assertEveryMutationWasDemanded();
     const state = await targetState(runtime);
     assert.deepEqual(
@@ -553,14 +565,13 @@ test('a conflict resolved with a record of another id demands and writes that re
   });
 });
 
-test('a target branch advanced after the merge began writing is not overwritten by the merge', async () => {
+test('a target branch advanced just as the merge publishes refuses the merge with nothing written', async () => {
   await withFixture(async (runtime) => {
     const {images} = runtime;
     const base = (await getBranch({images, imageId: MAIN, name: 'base'})).descriptor.frontier;
-    // Another writer moves the target branch just as the merge makes its first write. The merge
-    // advances the branch only from the head version its plan was made for, so it fails instead
-    // of replacing that advance. Its record writes are not one atomic step with the advance
-    // (bead lagrange-images-7pe2), so they may have landed.
+    // Another writer moves the target branch after every check of the merge, just as it makes
+    // its one mutating call. The publication is conditional on the Image the plan was made for
+    // (ADR 0109), so it is refused whole: the advance stands and no record of the merge landed.
     let advanced = false;
     const seen = observe(runtime, MERGE_GRANTS, {
       onAccess: async ({mutating}) => {
@@ -569,8 +580,67 @@ test('a target branch advanced after the merge began writing is not overwritten 
         await advanceBranch({images, imageId: MAIN, name: 'main', toFrontier: base, allowNonFastForward: true});
       },
     });
-    await assert.rejects(() => merge(seen), {name: 'ObjectMutationConflictError'});
+    await assert.rejects(() => merge(seen), {name: 'BranchConflictError'});
     assert.equal(advanced, true);
-    assert.equal((await targetState(runtime)).branch, base.revision, 'the concurrent advance stands');
+    assert.equal(seen.mutations().length, 1, 'the refused publication was the only mutating call');
+    const state = await targetState(runtime);
+    assert.equal(state.branch, base.revision, 'the concurrent advance stands');
+    assert.deepEqual({change: state.change, fresh: state.fresh, drop: state.drop}, {change: 'base-change', fresh: null, drop: 'base-drop'});
   });
 });
+
+// The publication's failures other than a conflict carry the backend's own failure as `cause`
+// (ADR 0109). A caller restricted to its grants must not receive backend-derived text, so the
+// authorized seam raises the same class with the same closed fields and no cause, as it already
+// strips the backend's conflicts down to a BranchConflictError.
+for (const [label, {name, inject}] of Object.entries({
+  'an unknown outcome': {
+    name: 'RecordPublicationOutcomeUnknownError',
+    // The backend commits, and its answer is lost.
+    inject: (runtime, body) => withTransaction(runtime.backend, async (transact, work) => {
+      await transact(work);
+      throw new Error('backend detail: node 7 lost the reply for lagrange_images_records');
+    }, body),
+  },
+  'a confirmed non-commit': {
+    name: 'RecordPublicationNotCommittedError',
+    // The backend fails inside the transaction, rolls back, and confirms it.
+    inject: async (runtime, body) => {
+      runtime.backend.confirmsNoCommit = () => true;
+      try {
+        return await withMutatingCalls(runtime.backend, async (operation, call) => {
+          await call();
+          throw new Error('backend detail: node 7 refused lagrange_images_records');
+        }, body);
+      } finally {
+        delete runtime.backend.confirmsNoCommit;
+      }
+    },
+  },
+})) {
+  test(`${label} reaches the authorized caller without the backend's failure`, async () => {
+    const leaks = (error) => /backend detail|node 7|lagrange_images_records/.test(`${inspect(error, {depth: 6})} ${error.stack}`);
+    // Control: the trusted merge raises the class with the backend's failure attached.
+    await withFixture(async (runtime) => {
+      const error = await inject(runtime, () => mergeBranches({
+        images: runtime.images, imageId: MAIN, baseBranch: 'base', sourceBranch: 'feature', sourceImageId: FEATURE, targetBranch: 'main',
+      }).then(() => null, (thrown) => thrown));
+      assert.equal(error?.name, name);
+      assert.match(error.cause.message, /backend detail/);
+      assert.equal(leaks(error), true);
+    });
+    await withFixture(async (runtime) => {
+      const seen = observe(runtime, MERGE_GRANTS);
+      const error = await inject(runtime, () => merge(seen).then(() => null, (thrown) => thrown));
+      assert.equal(error?.name, name);
+      assert.equal(error.cause, undefined);
+      assert.equal(Object.hasOwn(error, 'cause'), false);
+      assert.equal(leaks(error), false, inspect(error, {depth: 6}));
+      // The closed fields stay: which Image, at which frontier, how many changes.
+      assert.equal(error.imageId, MAIN);
+      assert.equal(Number.isSafeInteger(error.expectedFrontier), true);
+      assert.equal(error.changeCount, 4);
+      assert.equal(seen.mutations().length, 1, 'the publication was reached');
+    });
+  });
+}

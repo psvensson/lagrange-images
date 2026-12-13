@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
 import {
   IMAGE_HISTORY_READ_OPERATION,
   OBJECT_READ_OPERATION,
@@ -14,14 +15,21 @@ import {
   mergeBranches,
 } from '../graph/branches.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
-import {rehomeRecordToImage} from '../graph/merge.js';
+import {RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError} from '../image/graph-image-service.js';
 import {parseObjectVersionToken} from '../object/version-token.js';
-import {isObjectRef} from '../value/index.js';
+import {isObjectRef, objectRef} from '../value/index.js';
 import {diffProjectDescriptors} from './diff.js';
 import {mergeProjectDescriptors} from './merge.js';
 import {normalizeProjectDescriptor} from './model.js';
 import {requireObjectsInCanonicalOrder} from './object-demands.js';
-import {PROJECT_SHAPE_ID, projectObjectId} from './working-state.js';
+import {
+  PROJECT_MEMBER_SHAPE_ID,
+  PROJECT_SHAPE_ID,
+  isProjectMemberObjectId,
+  projectMemberKeyIsUnambiguous,
+  projectMemberObjectId,
+  projectObjectId,
+} from './working-state.js';
 
 const PROJECT_NONE_ID = 'lagrange-project/none/v1';
 
@@ -37,17 +45,15 @@ function compareText(a, b) {
 }
 
 function requireAuthorityCallback(require) {
-  if (typeof require !== 'function') {
-    throw new TypeError('require must be an authority check function');
-  }
-  return require;
+  return assertSynchronousRequire(require, 'authorized branch operation');
 }
 
 function invokeRequire(require, operation, resource) {
-  if (require.length >= 2) {
-    return require(operation, resource);
-  }
-  return require({operation, resource});
+  assertSynchronousRequire(require, 'authorized branch operation');
+  const result = require.length >= 2
+    ? require(operation, resource)
+    : require({operation, resource});
+  assertSynchronousRequireResult(result, 'authorized branch operation');
 }
 
 // Each distinct (imageId, objectId) once, in canonical order, through the one structured-demand
@@ -101,26 +107,52 @@ function assembleProjectDescriptorFromRecords(records, projectId) {
     throw new TypeError(`durable Project not found at requested frontier: ${idRef}`);
   }
   const memberRefs = Array.isArray(project.indexed) ? project.indexed : [];
+  for (const ref of memberRefs) {
+    if (
+      !isObjectRef(ref)
+      || (typeof project.imageId === 'string' && ref.imageId !== project.imageId)
+      || !isProjectMemberObjectId(projectId, ref.objectId)
+    ) {
+      throw new TypeError(`durable Project ${projectId} indexed linkage contains a non-member or foreign reference`);
+    }
+  }
   const members = [];
+  const memberEntries = [];
   for (const ref of memberRefs) {
     const member = byId.get(ref.objectId);
     if (!member) {
       throw new TypeError(`durable Project member not found at requested frontier: ${ref.objectId}`);
     }
+    if (
+      !isObjectRef(member.shape)
+      || member.shape.objectId !== PROJECT_MEMBER_SHAPE_ID
+      || member.slots?.['project-member-key']?.kind !== 'text'
+      || member.slots?.['project-member-role']?.kind !== 'text'
+    ) {
+      throw new TypeError(`durable Project member ${ref.objectId} is not the expected Project member representation`);
+    }
+    const key = member.slots['project-member-key'].value;
     members.push({
-      key: member.slots['project-member-key'].value,
+      key,
       role: member.slots['project-member-role'].value,
       target: member.slots['project-member-target'],
     });
+    memberEntries.push({ref, key});
   }
   const namespace = project.slots['project-namespace'];
-  return normalizeProjectDescriptor({
+  const descriptor = normalizeProjectDescriptor({
     format: 'lagrange-project/v1',
     projectId: project.slots['project-id'].value,
     name: project.slots['project-name'].value,
     namespace: isObjectRef(namespace) && namespace.objectId !== PROJECT_NONE_ID ? namespace : null,
     members,
   });
+  for (const {ref, key} of memberEntries) {
+    if (!projectMemberKeyIsUnambiguous(projectId, key) || projectMemberObjectId(projectId, key) !== ref.objectId) {
+      throw new TypeError(`durable Project member ${ref.objectId} key does not match its derived member object id`);
+    }
+  }
+  return descriptor;
 }
 
 async function authorizedCreateBranch({
@@ -216,6 +248,26 @@ async function authorizedAdvanceBranch({
   });
 }
 
+function rehomeProjectDescriptorToImage(descriptor, fromImageId, targetImageId) {
+  if (!fromImageId || !targetImageId || fromImageId === targetImageId) {
+    return descriptor;
+  }
+  const rehomeRef = (ref) => (
+    isObjectRef(ref) && ref.imageId === fromImageId ? objectRef(targetImageId, ref.objectId) : ref
+  );
+  return normalizeProjectDescriptor({
+    format: descriptor.format,
+    projectId: descriptor.projectId,
+    name: descriptor.name,
+    namespace: descriptor.namespace ? rehomeRef(descriptor.namespace) : null,
+    members: descriptor.members.map((member) => ({
+      key: member.key,
+      role: member.role,
+      target: rehomeRef(member.target),
+    })),
+  });
+}
+
 async function diffProjectBranches({
   images,
   imageId,
@@ -252,13 +304,14 @@ async function diffProjectBranches({
     }),
   ]);
 
-  const rightRecords =
-    rightImageId !== imageId
-      ? rawRightRecords.map((rec) => rehomeRecordToImage(rec, rightImageId, imageId))
-      : rawRightRecords;
-
   const leftDescriptor = assembleProjectDescriptorFromRecords(leftRecords, projectId);
-  const rightDescriptor = assembleProjectDescriptorFromRecords(rightRecords, projectId);
+  // Assemble BEFORE rehoming so a planted cross-Image member ref in `rightImageId`
+  // is refused against `rightImageId` rather than masked by rehoming to `imageId`.
+  const assembledRightDescriptor = assembleProjectDescriptorFromRecords(rawRightRecords, projectId);
+  const rightDescriptor =
+    rightImageId !== imageId
+      ? rehomeProjectDescriptorToImage(assembledRightDescriptor, rightImageId, imageId)
+      : assembledRightDescriptor;
   const diff = diffProjectDescriptors(leftDescriptor, rightDescriptor);
 
   const memberChanges = [
@@ -383,6 +436,11 @@ async function authorizedDiffBranches({
   });
 }
 
+const PUBLICATION_FAILURES = new Map([
+  ['RecordPublicationNotCommittedError', RecordPublicationNotCommittedError],
+  ['RecordPublicationOutcomeUnknownError', RecordPublicationOutcomeUnknownError],
+]);
+
 async function authorizedMergeBranches({
   images,
   imageId,
@@ -435,19 +493,33 @@ async function authorizedMergeBranches({
     );
   };
 
-  return await mergeBranches({
-    images,
-    imageId,
-    baseFrontier,
-    baseBranch,
-    sourceBranch,
-    sourceImageId,
-    targetBranch,
-    resolutions,
-    allowConflicts,
-    apply,
-    beforeApply: authorizeWrites,
-  });
+  try {
+    return await mergeBranches({
+      images,
+      imageId,
+      baseFrontier,
+      baseBranch,
+      sourceBranch,
+      sourceImageId,
+      targetBranch,
+      resolutions,
+      allowConflicts,
+      apply,
+      beforeApply: authorizeWrites,
+    });
+  } catch (error) {
+    // The publication's two failures that are not conflicts carry the backend's own failure as
+    // `cause` (ADR 0109). No backend-derived text reaches a caller restricted to its grants:
+    // the same class is raised with its closed fields (Image, frontier, change count) and no
+    // cause. Matched by name (docs/domain-agent-rules.md).
+    const Sanitized = PUBLICATION_FAILURES.get(error?.name);
+    if (Sanitized) {
+      throw new Sanitized({
+        imageId: error.imageId, expectedFrontier: error.expectedFrontier, changeCount: error.changeCount,
+      });
+    }
+    throw error;
+  }
 }
 
 async function authorizedDiffProjectBranches({

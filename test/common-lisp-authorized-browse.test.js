@@ -623,6 +623,7 @@ test('authorizedInstallCommonLispProgram, authorizedInstallCommonLispSystem, and
 
       // 3. Lisp-2 write isolation: variable write grant for *RISK-FLOOR* cannot replace function *RISK-FLOOR* (and vice versa)
       const fnScoreWriteGrant = requireFor(runtime, [
+        namespaceReadGrant('app'),
         namespaceWriteGrant('app'),
         definitionWriteGrant('app', COMMON_LISP_DEFINITION_KIND.FUNCTION, '*risk-floor*'),
       ]);
@@ -650,7 +651,8 @@ test('authorizedInstallCommonLispProgram, authorizedInstallCommonLispSystem, and
         (defparameter *bonus-scale* 3)
         (defun apply-bonus (x) (* x *bonus-scale*))
       `,
-      require: requireFor(runtime, [namespaceWriteGrant('app')]),
+      // The seam reads the namespace to plan the install: it demands the read as well as the write.
+      require: requireFor(runtime, [namespaceReadGrant('app'), namespaceWriteGrant('app')]),
     });
     assert.equal(installReceipt.installed, true);
     assert.deepEqual(installReceipt.functions, ['APPLY-BONUS']);
@@ -665,6 +667,7 @@ test('authorizedInstallCommonLispProgram, authorizedInstallCommonLispSystem, and
       name: 'apply-bonus',
       source: '(defun apply-bonus (x) (+ (* x *bonus-scale*) 100))',
       require: requireFor(runtime, [
+        namespaceReadGrant('app'),
         namespaceWriteGrant('app'),
         definitionWriteGrant('app', COMMON_LISP_DEFINITION_KIND.FUNCTION, 'apply-bonus'),
       ]),
@@ -695,6 +698,7 @@ test('authorizedInstallCommonLispProgram, authorizedInstallCommonLispSystem, and
         name: 'missing-target',
         source: '(defun missing-target (x) x)',
         require: requireFor(runtime, [
+          namespaceReadGrant('app'),
           namespaceWriteGrant('app'),
           definitionWriteGrant('app', COMMON_LISP_DEFINITION_KIND.FUNCTION, 'missing-target'),
         ]),
@@ -720,6 +724,7 @@ test('authorizedInstallCommonLispProgram, authorizedInstallCommonLispSystem, and
         'summary.lisp': '(defun summarize-entry (amt) (format nil "total=~D" (make-entry amt)))',
       },
       require: requireFor(runtime, [
+        namespaceReadGrant('app'),
         namespaceWriteGrant('app'),
         definitionWriteGrant('app', COMMON_LISP_DEFINITION_KIND.SYSTEM, 'mini-ledger'),
       ]),
@@ -800,7 +805,7 @@ test('authorizedInstallCommonLispProgram, authorizedInstallCommonLispSystem, and
           runtime,
           imageId: 'target-cl',
           systemArtifact: targetSysRef,
-          require: requireFor(runtime, [namespaceWriteGrant('target-cl')]),
+          require: requireFor(runtime, [namespaceReadGrant('target-cl'), namespaceWriteGrant('target-cl')]),
         }),
         {name: 'AuthorityError'},
       );
@@ -810,6 +815,7 @@ test('authorizedInstallCommonLispProgram, authorizedInstallCommonLispSystem, and
     }
 
     const artifactGrants = [
+      namespaceReadGrant('target-cl'),
       namespaceWriteGrant('target-cl'),
       {operation: OBJECT_READ_OPERATION, resource: objectResource('target-cl', targetSysRef.objectId)},
       ...targetSysRecord.dependencies.map((d) => ({

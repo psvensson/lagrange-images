@@ -398,6 +398,43 @@ guarantee across existing, missing, and dangling definitions), and delegates sem
 locator to the backing native Smalltalk class, which the caller can browse through
 `authorizedDescribeSmalltalkClass` under that class's own grant.
 
+The same module holds the authorized install and replace seams (ADR 0111): program, system,
+stored system and replace. They accept only `common-lisp/namespace/v1`. The installer plans the
+whole program before its first write, expanding every body while it plans, and each demand below
+precedes the first write of the program, component or replacement it admits:
+
+```text
+every seam        object/read, then object/write, on the namespace object, before any read
+install program   common-lisp-definition/write on every definition the install would overwrite or
+                  take the calls of (a macro over a function, a function over a macro), in
+                  canonical (kind, name) order; object/read on the Smalltalk class a new struct or
+                  class would create, which must not exist
+install system    common-lisp-definition/write on the system and on each dependency system
+                  supplied with the call, then the program demands for each component before it
+                  is installed; a system definition is read as data, and a reader macro in one is
+                  refused
+stored system     object/read on the system artifact and each component artifact and
+                  common-lisp-definition/write on each system, then the program demands for each
+                  component, on the text read from its artifact
+replace           common-lisp-definition/write on the named position; the source must define
+                  exactly that definition after package resolution
+evaluation        common-lisp-program/execute on commonLispProgramResource(imageId, source), which
+                  names the Image, the namespace and the SHA-256 of the exact program text (each
+                  component's text for a system); asked before the first evaluation of the
+                  program's code (a reader-macro handler, a macro or long-form defsetf body, an
+                  init form, a slot default, a component top-level expression) and before any
+                  write; implied by no read or write grant, and implying none. It authorizes that
+                  text, with whatever installed macros it reaches; it is not a closure
+                  authorization
+no resource       a change to an existing reader macro, setf expander or package, a Smalltalk class
+                  no struct or class owns, and a name whose binding is another spelling's are
+                  refused under authority
+apply             binds against the namespace the plan observed: a name the plan saw unbound is
+                  created and never adopted, so a definition another writer makes after admission
+                  is a conflict, not an overwrite. The apply is a sequence of conditional writes;
+                  a conflict stops it and leaves what was written (ADR 0111 lists it)
+```
+
 ## Authorized native Smalltalk method replacement
 
 `src/language/smalltalk-authorized-method-replacement.js` (ADR 0088, bead lagrange-images-qax slice C2,
@@ -543,6 +580,32 @@ class's method group, never inside an owner's write. Outcomes by `error.name`:
 Nothing rolls back; a corrected or repeated import converges (exact replay is write-free) and reports
 the already-landed declarations as admitted again. Published by name from `src/runtime.js`, never
 through the language barrel.
+
+## Synchronous authority checks
+
+Every authorized seam, callable image binding, host-import provider, foreign-runtime transport and
+`ActivationExecutor` routes its `require` validation and invocation through the single owner in
+`src/authority/authority-service.js` (`assertSynchronousRequire`, `assertSynchronousRequireResult`,
+`invokeRequireSynchronously`, bead `lagrange-images-kgip`):
+
+- `require` must be a synchronous, non-generator, void-returning function:
+  - Normal return of `undefined` (`result === undefined`) means admitted.
+  - A synchronous throw means refused.
+  - Any other return value (`result !== undefined`) is invalid and refused synchronously (fail
+    closed) with `TypeError` (or the seam's `TypeError` input-error subclass, such as
+    `SmalltalkMethodReplacementInputError` or `SmalltalkImportInputError`).
+- Non-functions and `AsyncFunction`, `GeneratorFunction`, and `AsyncGeneratorFunction` callbacks
+  (checked via `Object.prototype.toString.call`) are rejected upfront even when a call has zero
+  demands.
+- Returning any non-`undefined` value — including a Promise, sync or async generator/iterator,
+  custom thenable, boolean, number, or object — is refused. Strict void-returning compatibility is
+  intentional: wrapper callbacks must use a block body (`(demand) => { log.push(demand); }`) rather
+  than returning a truthy or numeric expression value.
+- Rejection-suppression scope is bounded to unmodified genuine native `Promise` instances
+  (`Object.getPrototypeOf(result) === Promise.prototype` with no own `then` or `constructor`),
+  where `Promise.prototype.then.call(result, () => {}, () => {})` prevents `UnhandledPromiseRejection`.
+  Arbitrary custom thenables or Promise subclasses are refused without ever invoking user-defined
+  `.then` methods.
 
 ## ABI and contract identifiers
 

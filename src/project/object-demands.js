@@ -1,6 +1,8 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {objectResource} from '../authority/object-resource.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
+import {requireWellFormedText} from '../support/portable-bytes.js';
 import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {isPinnedRef} from '../value/index.js';
 
@@ -20,6 +22,7 @@ function compareText(a, b) {
 }
 
 function requireObjectsInCanonicalOrder(require, operation, identities) {
+  assertSynchronousRequire(require, 'object authority check');
   const seen = new TupleSet(2);
   const distinct = [];
   for (const {imageId, objectId} of identities) {
@@ -31,7 +34,7 @@ function requireObjectsInCanonicalOrder(require, operation, identities) {
   // Every name is built before the first demand, so an identity that cannot be named (ADR 0108)
   // refuses the whole list before anything is demanded.
   const demands = distinct.map(({imageId, objectId}) => ({operation, resource: objectResource(imageId, objectId)}));
-  for (const demand of demands) require(demand);
+  for (const demand of demands) invokeRequireSynchronously(require, demand, 'object authority check');
 }
 
 // Read records in demand rounds: the rule of ADR 0104 and ADR 0106, and the one helper the
@@ -102,29 +105,160 @@ async function observeRecordsInDemandRounds({
   });
 }
 
-// Allocate the id of a record an authorized seam is about to create, and say who selected it
-// (ADR 0110). This is the one place that decides "owner-allocated or caller-selected".
+// --- Reserved-identity ownership & single canonical record allocator (beads 0pw6, 1q19) ---
 //
-// `ownerAllocated` is true only for an id made from a UUID of the installed default provider, with
-// no `crypto` passed. A `crypto` the seam was given is its caller's, whatever object it is, the
-// default provider's own object included: its `uuid()` returns what that caller wants, so an id
-// made from it is caller-selected and is demanded like an id the caller wrote in its input.
+// Language-neutral structural namespace boundary: every owner-derived / reserved identity across
+// the platform (Projects, installations, branches, toolchains, runtime transient refs, and every
+// language subsystem) occupies a hierarchical `<owner>/<...>` namespace (containing `/`) or a
+// runtime-reserved `~...` prefix (starting with `~`). Dynamically allocated record ids MUST be
+// single opaque unnamespaced identifiers containing no `/` and not starting with `~`. Dynamic
+// allocators refuse reserved ids statically before any storage read or write, without knowing any
+// language or enumerating brittle prefix lists.
 //
-// A seam may leave an owner-allocated id out of its demands only if all four hold:
-//   (a) trusted composition: the UUID came from `getDefaultCryptoProvider()`, the provider the
-//       host installed. Decided here.
-//   (b) fresh: the UUID is drawn now, for this record. `idOf` may put seam text around it (a
-//       prefix from the caller's input, say); nothing the caller passes fixes the UUID itself.
-//       Decided here.
-//   (c) insert-only: the seam creates the record at the id and never updates a record there.
-//   (d) safe collision handling: if a record already sits at the id, the seam fails closed,
-//       overwrites nothing and says nothing about the occupant.
-// (c) and (d) are the seam's to keep.
-function allocateRecordId({crypto, idOf = (uuid) => uuid} = {}) {
-  if (crypto === undefined || crypto === null) {
-    return Object.freeze({id: idOf(getDefaultCryptoProvider().uuid()), ownerAllocated: true});
-  }
-  return Object.freeze({id: idOf(crypto.uuid()), ownerAllocated: false});
+// ALLOCATION IS NOT CREATION AUTHORITY. `ownerAllocated: true` identifies trusted fresh identity
+// allocation from the host-installed default crypto provider (trusted composition, fresh within
+// the session, insert-only, safe static collision handling). Creation authority — whether the
+// caller is permitted to create records of a given kind or representation — remains a separate
+// admission check. Caller-supplied `crypto` NEVER acquires trusted allocator status.
+function isReservedAllocatedRecordId(id) {
+  return typeof id === 'string' && id.length > 0 && (id.includes('/') || id.startsWith('~'));
 }
 
-export {allocateRecordId, observeRecordsInDemandRounds, requireObjectsInCanonicalOrder};
+function assertUnreservedAllocatedRecordId(id, label = 'allocated record id') {
+  requireWellFormedText(id, label);
+  if (id.length === 0) {
+    throw new TypeError(`${label} must be a non-empty string`);
+  }
+  if (isReservedAllocatedRecordId(id)) {
+    throw new TypeError(
+      `${label} must be an unnamespaced opaque identifier (must not contain "/" or start with "~")`,
+    );
+  }
+  return id;
+}
+
+// Safe static collision refusal for owner-allocated record ids (bead lagrange-images-1q19).
+// Deliberately carries NO colliding id, NO collection, NO expected/actual version, and NO `cause`,
+// so a collision on an owner-allocated id discloses nothing about any existing occupant.
+class OwnerAllocationCollisionError extends Error {
+  constructor() {
+    super('owner-allocated record identity collided with an existing record');
+    this.name = 'OwnerAllocationCollisionError';
+  }
+}
+
+function translateOwnerAllocationCollision(error, allocator) {
+  if (
+    error?.name === 'VersionConflictError'
+    && allocator
+    && allocator.ownerAllocated === true
+    && typeof error.key === 'string'
+    && allocator.ownerAllocatedIds?.has(error.key)
+  ) {
+    return new OwnerAllocationCollisionError();
+  }
+  return error;
+}
+
+// THE single canonical record-id allocator for Project materialization and managed installation
+// (beads lagrange-images-0pw6 and lagrange-images-1q19).
+//
+// Rules enforced by construction:
+// 1. Trusted composition: `ownerAllocated` is true ONLY when the caller passed NO `crypto`
+//    (`crypto === undefined || crypto === null`), resolving the host-installed default crypto
+//    provider (`defaultCrypto ?? getDefaultCryptoProvider()`). Any caller-supplied `crypto` —
+//    even one wrapping or equal to the default provider — produces `ownerAllocated: false`
+//    (`callerSelected: true`).
+// 2. Well-formed & unreserved: every minted id is non-empty well-formed Unicode text and MUST be
+//    an unnamespaced opaque identifier (no `/` and no leading `~`).
+// 3. Freshness: duplicate ids within one allocator session are refused statically.
+// 4. Separate tracking: `allocatedIds`, `ownerAllocatedIds`, and `callerSelectedIds` record the
+//    exact ids minted, enabling insert-only publication and safe static collision translation via
+//    `translateOwnerAllocationCollision`.
+// 5. Allocation alone is NOT creation authority; callers must enforce creation/write admission
+//    separately.
+function createCanonicalRecordAllocator({crypto, defaultCrypto, label = 'allocated record id'} = {}) {
+  const callerSelected = crypto !== undefined && crypto !== null;
+  const ownerAllocated = !callerSelected;
+  const provider = callerSelected ? crypto : (defaultCrypto ?? getDefaultCryptoProvider());
+  if (
+    !provider
+    || typeof provider !== 'object'
+    || (typeof provider.uuid !== 'function' && typeof provider.randomUUID !== 'function')
+  ) {
+    throw new TypeError('crypto must provide uuid');
+  }
+  const rawUuid = typeof provider.uuid === 'function'
+    ? () => provider.uuid()
+    : () => provider.randomUUID();
+
+  const allocatedIds = new Set();
+  const ownerAllocatedIds = new Set();
+  const callerSelectedIds = new Set();
+
+  function mint(prefix = '') {
+    if (typeof prefix !== 'string') {
+      throw new TypeError(`${label} prefix must be a string`);
+    }
+    requireWellFormedText(prefix, `${label} prefix`);
+    const raw = rawUuid();
+    if (typeof raw !== 'string' || raw.length === 0) {
+      throw new TypeError(`${label} must be a non-empty string`);
+    }
+    requireWellFormedText(raw, label);
+    const id = `${prefix}${raw}`;
+    assertUnreservedAllocatedRecordId(id, label);
+    if (allocatedIds.has(id)) {
+      throw new TypeError(`${label} must be fresh: duplicate allocated record id`);
+    }
+    allocatedIds.add(id);
+    if (ownerAllocated) {
+      ownerAllocatedIds.add(id);
+    } else {
+      callerSelectedIds.add(id);
+    }
+    return id;
+  }
+
+  function mintUuid() {
+    return mint('');
+  }
+
+  const wrappedCrypto = Object.freeze({
+    uuid: () => mint(''),
+    randomUUID: () => mint(''),
+    ...(typeof provider.sha256 === 'function' ? {sha256: (bytes) => provider.sha256(bytes)} : {}),
+    ...(typeof provider.secureRandomBytes === 'function'
+      ? {secureRandomBytes: (length) => provider.secureRandomBytes(length)}
+      : {}),
+    ...(typeof provider.aes256gcmEncrypt === 'function'
+      ? {aes256gcmEncrypt: (input) => provider.aes256gcmEncrypt(input)}
+      : {}),
+    ...(typeof provider.aes256gcmDecrypt === 'function'
+      ? {aes256gcmDecrypt: (input) => provider.aes256gcmDecrypt(input)}
+      : {}),
+  });
+
+  return Object.freeze({
+    ownerAllocated,
+    callerSelected,
+    allocatedIds,
+    ownerAllocatedIds,
+    callerSelectedIds,
+    ownsAllocatedId: (id) => ownerAllocated && ownerAllocatedIds.has(id),
+    mint,
+    mintUuid,
+    allocateRecordId: mint,
+    crypto: wrappedCrypto,
+  });
+}
+
+export {
+  OwnerAllocationCollisionError,
+  assertUnreservedAllocatedRecordId,
+  createCanonicalRecordAllocator,
+  isReservedAllocatedRecordId,
+  observeRecordsInDemandRounds,
+  requireObjectsInCanonicalOrder,
+  translateOwnerAllocationCollision,
+};

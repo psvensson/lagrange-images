@@ -4,6 +4,7 @@ import {createBackend} from '../src/backend/index.js';
 import {composeCoreFormation} from './real-lagrange-core-peer.js';
 import {assertKernelResult, assertTransactionResult, proveKernel, proveTransaction} from './real-lagrange-backend-scenarios.js';
 import {loadSharedLifeFixture, proveSharedLife} from './real-lagrange-m6-scenario.js';
+import {proveLostAnswerIsUnknown, proveOverlappingPublications} from './record-publication-overlap-scenario.js';
 import {
   REAL_LAGRANGE_BUDGETS,
   REAL_LAGRANGE_REPORT_PREFIX,
@@ -60,8 +61,28 @@ async function stopAll(failure, ...steps) {
 // warm mode shares only the running backend, never installed image contents.
 const lifeFixture = proof === 'life' ? await loadSharedLifeFixture() : null;
 let kernelSnapshot = null;
+// ADR 0109: two mixed publications at one expected frontier in two transactions that are open at
+// the same time on real Core, once colliding on a record and once disjoint (only the conditional
+// append at the frontier can decide), each requiring that the loser is TOLD nothing was
+// committed; then a committed publication whose answer is lost, which must stay unknown. They
+// run inside the transaction phase, within that phase's budget, and their observations go into
+// the report, which test/lagrange-backend-real.test.js reads: a report without them proved
+// nothing.
+let publicationOverlap = null;
+let publicationOverlapDisjoint = null;
+let publicationLostAnswer = null;
 const cases = {
-  transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: proveTransaction},
+  transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: async (backend) => {
+    await proveTransaction(backend);
+    publicationOverlap = await proveOverlappingPublications(backend, {requireOverlap: true, requireConfirmedLoser: true});
+    mark('publication-overlap', publicationOverlap);
+    publicationOverlapDisjoint = await proveOverlappingPublications(backend, {
+      disjoint: true, requireOverlap: true, requireConfirmedLoser: true,
+    });
+    mark('publication-overlap-disjoint', publicationOverlapDisjoint);
+    publicationLostAnswer = await proveLostAnswerIsUnknown(backend);
+    mark('publication-lost-answer', publicationLostAnswer);
+  }},
   kernel: {name: 'kernel', timeoutMs: REAL_LAGRANGE_BUDGETS.kernel, run: async (backend) => {
     kernelSnapshot = await proveKernel(backend, mark);
     if (proof === 'warm') {
@@ -79,4 +100,6 @@ const report = await runRealLagrangeSuite({
   scenarios: (proof === 'warm' ? ['transaction', 'kernel'] : [proof]).map((name) => cases[name]),
   observe: (record) => mark('phase', record),
 });
-console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({...report, topology: formation.topology}));
+console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({
+  ...report, topology: formation.topology, publicationOverlap, publicationOverlapDisjoint, publicationLostAnswer,
+}));

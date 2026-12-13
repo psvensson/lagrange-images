@@ -1,5 +1,5 @@
 import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
-import {ensureObject as ensureRecordObject, ensureObjects, ensureShape as ensureRecordShape} from '../graph/ensure-records.js';
+import {createObjects, ensureObject as ensureRecordObject, ensureObjects, ensureShape as ensureRecordShape} from '../graph/ensure-records.js';
 import {VALUE_KIND, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {
   METHOD_DICTIONARY_SHAPE_ID,
@@ -238,7 +238,7 @@ async function ensureEmptyMethodDictionary(service, imageId, id, metadata, nilRe
 // The fixed language-owned pair, in durable history order. Legacy recognition stays in the
 // same private request owner as the five-argument helper; exact admission stays in ensureObjects.
 // Only newly missing records share a transaction. An adopted dictionary is never rewritten.
-async function ensureEmptyMethodDictionaryAndBehavior(service, imageId, {behavior, nilRef} = {}) {
+async function ensureEmptyMethodDictionaryAndBehavior(service, imageId, {behavior, nilRef, mustCreate = false} = {}) {
   requiredText(imageId, 'image id');
   requiredText(behavior?.id, 'Behavior id');
   const dictionaryId = methodsId(behavior.id);
@@ -252,6 +252,13 @@ async function ensureEmptyMethodDictionaryAndBehavior(service, imageId, {behavio
   const {existing, desired} = await emptyMethodDictionaryRequest(
     service, imageId, dictionaryId, {owner: behavior.id}, nilRef,
   );
+  if (mustCreate) {
+    if (existing) throw new SmalltalkKernelConflictError('object', imageId, dictionaryId);
+    const stored = await createObjects(service, imageId, [desired, behavior], {
+      conflict: (kind, image, id) => new SmalltalkKernelConflictError(kind, image, id),
+    });
+    return Object.freeze({dictionary: stored[0], behavior: stored[1]});
+  }
   const stored = await ensureObjects(service, imageId, desired ? [desired, behavior] : [behavior], {
     conflict: (kind, image, id) => new SmalltalkKernelConflictError(kind, image, id),
   });
