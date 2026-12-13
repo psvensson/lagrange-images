@@ -2,7 +2,13 @@ import {channel} from 'node:diagnostics_channel';
 import {performance} from 'node:perf_hooks';
 import {createBackend} from '../src/backend/index.js';
 import {composeCoreFormation} from './real-lagrange-core-peer.js';
-import {assertKernelResult, assertTransactionResult, proveKernel, proveTransaction} from './real-lagrange-backend-scenarios.js';
+import {
+  assertKernelResult,
+  assertTransactionResult,
+  proveCoreOutcomeControls,
+  proveKernel,
+  proveTransaction,
+} from './real-lagrange-backend-scenarios.js';
 import {loadSharedLifeFixture, proveSharedLife} from './real-lagrange-m6-scenario.js';
 import {proveLostAnswerIsUnknown, proveOverlappingPublications} from './record-publication-overlap-scenario.js';
 import {
@@ -71,9 +77,12 @@ let kernelSnapshot = null;
 let publicationOverlap = null;
 let publicationOverlapDisjoint = null;
 let publicationLostAnswer = null;
+let coreOutcomeControls = null;
 const cases = {
   transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: async (backend) => {
     await proveTransaction(backend);
+    coreOutcomeControls = await proveCoreOutcomeControls(backend);
+    mark('core-outcome-controls', coreOutcomeControls);
     publicationOverlap = await proveOverlappingPublications(backend, {requireOverlap: true, requireConfirmedLoser: true});
     mark('publication-overlap', publicationOverlap);
     publicationOverlapDisjoint = await proveOverlappingPublications(backend, {
@@ -91,7 +100,10 @@ const cases = {
     }
   }},
   life: {name: 'life', timeoutMs: REAL_LAGRANGE_BUDGETS.kernel, run: async (backend) => {
-    await proveSharedLife(backend.runtime, lifeFixture);
+    await proveSharedLife(backend.runtime, lifeFixture, {
+      ApplicationDatabaseError: backend.ApplicationDatabaseError,
+      recoverApplicationCallbackError: backend.recoverApplicationCallbackError,
+    });
   }},
 };
 const report = await runRealLagrangeSuite({
@@ -101,5 +113,10 @@ const report = await runRealLagrangeSuite({
   observe: (record) => mark('phase', record),
 });
 console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({
-  ...report, topology: formation.topology, publicationOverlap, publicationOverlapDisjoint, publicationLostAnswer,
+  ...report,
+  topology: formation.topology,
+  coreOutcomeControls,
+  publicationOverlap,
+  publicationOverlapDisjoint,
+  publicationLostAnswer,
 }));

@@ -37,6 +37,7 @@
 
 import {getDefaultCryptoProvider, setDefaultCryptoProvider} from './support/default-crypto.js';
 import {createBackend} from './backend/create-backend.js';
+import {PUBLICATION_NON_COMMIT_SETTLEMENT} from './backend/backend-contract.js';
 import {
   ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
 } from './image/graph-image-service.js';
@@ -641,6 +642,7 @@ export {
   BranchDivergenceError,
   // What a merge's publication may fail with besides a conflict (ADR 0109): owned by the Image
   // service, raised to the callers of the merge functions below.
+  PUBLICATION_NON_COMMIT_SETTLEMENT,
   RecordPublicationNotCommittedError,
   RecordPublicationOutcomeUnknownError,
   IMAGE_BRANCH_DESCRIPTOR_V1,

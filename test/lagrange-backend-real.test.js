@@ -1,4 +1,5 @@
 import test from 'node:test';
+import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -33,6 +34,15 @@ test('warm real Lagrange commits atomic state/history, publishes exactly one of 
     // the Image as it was, the loser was told that nothing was committed, and a lost answer
     // stayed unknown (assertPublicationProofs).
     assertPublicationProofs(report);
+    assert.equal(
+      report.coreOutcomeControls?.verified,
+      true,
+      `Core v0.4.4 outcome & negative-control checks did not run: ${JSON.stringify(report.coreOutcomeControls)}`,
+    );
+    assert.ok(
+      report.coreOutcomeControls.negativeControlsRejected >= 5,
+      `expected all Core v0.4.4 negative controls to be rejected: ${JSON.stringify(report.coreOutcomeControls)}`,
+    );
   } catch (error) {
     const disposition = error.killed || error.code === 124 ? 'resource bound exhausted (inconclusive)' : 'proof failed';
     throw new Error(

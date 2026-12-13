@@ -117,3 +117,25 @@ conflict and each disposition (it replaces the conditional-append envelope test 
 (`fixtures/real-lagrange-backend-scenarios.js`) asserts the three version-conflict cases against
 real Core within its existing budgets. The adapter proof is error translation, not physical Core
 rollback.
+
+## Amendment (2026-12-13) — Core `v0.4.4` public `recoverApplicationCallbackError` contract
+
+With Core `v0.4.4` (`dee0bcb7`), callback failures carry `operation: 'transaction'` and are wrapped
+in a Core-branded, frozen `ApplicationDatabaseError`. `LagrangeBackend.transaction()` no longer
+infers callback conflict recovery from `operation === 'query'` and `error.cause === callbackConflict`
+(zero legacy fallback). Instead, `createBackend` wires Core's public `ApplicationDatabaseError` and
+`recoverApplicationCallbackError` exports into `LagrangeBackend`, and `LagrangeBackend` recovers its
+exact callback `VersionConflictError` or `StreamRevisionConflictError` exclusively when:
+
+1. `error` passes authentic Core branding (`error instanceof ApplicationDatabaseError`,
+   `Object.isFrozen(error)`, and `recoverApplicationCallbackError(error)` accepts it);
+2. `recoverApplicationCallbackError(error)` returns `{recovered: true, error}` (which Core permits
+   only for `provenance === 'application_callback'`, `rollbackError === null`,
+   `transactionOutcome === 'not_committed'`, and `transactionSettlement === 'rolled_back'`); and
+3. `recovered.error === callbackConflict` by exact object identity.
+
+Callback conflicts under `abort_decided_cleanup_pending`, unresolved rollback, commit-decided,
+ambiguous commit, earlier failed statements, forged/copied/prototype-manipulated/proxied/caller-
+constructed errors, or unwired adapters are never unwrapped, and callbacks are never replayed
+automatically. See ADR 0109 (2026-12-13 amendment) for `nonCommitSettlement` and
+`PUBLICATION_NON_COMMIT_SETTLEMENT`.

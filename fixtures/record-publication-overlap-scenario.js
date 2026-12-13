@@ -59,6 +59,10 @@ const failureOf = (error) => ({
   cause: error?.name ?? null,
   code: error?.code ?? null,
   operation: error?.operation ?? null,
+  provenance: error?.provenance ?? null,
+  transactionOutcome: error?.transactionOutcome ?? null,
+  transactionSettlement: error?.transactionSettlement ?? null,
+  storageRetrySafe: typeof error?.storageRetrySafe === 'boolean' ? error.storageRetrySafe : null,
   rollbackError: error?.rollbackError === undefined ? 'absent' : error.rollbackError === null ? null : 'present',
   message: String(error?.message ?? '').slice(0, 300),
 });
@@ -173,6 +177,7 @@ export async function proveOverlappingPublications(backend, {
 
   const outcomes = {};
   const failures = {};
+  const settlements = {};
   for (const [index, name] of ['a', 'b'].entries()) {
     const {status, reason} = settled[index];
     if (status === 'fulfilled') {
@@ -181,6 +186,7 @@ export async function proveOverlappingPublications(backend, {
       outcomes[name] = `refused: ${reason.name}`;
     } else if (reason?.name === 'RecordPublicationNotCommittedError') {
       outcomes[name] = NOT_COMMITTED;
+      settlements[name] = reason.settlement ?? null;
       failures[name] = failureOf(reason.cause);
     } else if (reason?.name === 'RecordPublicationOutcomeUnknownError') {
       outcomes[name] = UNKNOWN;
@@ -253,7 +259,7 @@ export async function proveOverlappingPublications(backend, {
   if (outcomes[winner] === UNKNOWN) outcomes[winner] = 'unknown, resolved by reading: committed';
   if (outcomes[loser] === UNKNOWN) outcomes[loser] = 'unknown, resolved by reading: not committed';
 
-  return {disjoint, overlapped, bodiesSettledBeforeRelease, outsideRead, winner, loser, outcomes, failures};
+  return {disjoint, overlapped, bodiesSettledBeforeRelease, outsideRead, winner, loser, outcomes, settlements, failures};
 }
 
 // A publication whose transaction commits and whose answer is then lost. Nothing confirms

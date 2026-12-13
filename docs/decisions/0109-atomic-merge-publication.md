@@ -508,3 +508,50 @@ environment was published. The check is back, with rows for those.
   failure that nothing confirms stays unknown.
 - **Widening the source-content allowance until every same-Image merge applies.** It would wave
   through working changes the source never made. The base is the defect, and it has its own Bead.
+
+## Amendment (2026-12-13) — Core `v0.4.4` authoritative outcome & settlement classification
+
+Core `v0.4.4` (`dee0bcb700d79db489044571a6c3a0cd1120ff71`) replaces ad-hoc envelope field matching
+with an authoritative, unforgeable public transaction-outcome contract exported from
+`lagrange-server`: `ApplicationDatabaseError` (Core-branded and frozen; caller-constructed
+instances are unbranded and forced to `unknown` / `unresolved` / `storageRetrySafe: false`),
+`recoverApplicationCallbackError`, `APPLICATION_DATABASE_FAILURE_PROVENANCE`,
+`APPLICATION_DATABASE_TRANSACTION_OUTCOME`, and `APPLICATION_DATABASE_TRANSACTION_SETTLEMENT`.
+
+1. **Pins and fail-closed wiring.** `package.json` raises `peerDependencies["lagrange-server"]` to
+   `">=0.4.4"`, `.github/workflows/test.yml` pins `lagrange-backend-integration` to `dee0bcb7`, and
+   `createBackend({mode: 'lagrange'})` requires both `ApplicationDatabaseError` and
+   `recoverApplicationCallbackError` from the public package (no legacy pre-0.4.4 fallback).
+2. **Closed non-commit settlement vocabulary.** `src/backend/backend-contract.js` adds
+   `PUBLICATION_NON_COMMIT_SETTLEMENT` (`'rolled-back'`, `'cleanup-pending'`, `'unspecified'`) and
+   the optional `nonCommitSettlement(error)` capability beside `confirmsNoCommit(error)`.
+   `RecordPublicationNotCommittedError` carries a read-only `settlement` property validated against
+   this closed vocabulary and fixed non-leaking text; `authorizedMergeBranches` preserves
+   `settlement` while continuing to strip `cause`.
+3. **Authoritative Core `v0.4.4` classification in `LagrangeBackend`.** `LagrangeBackend` authenticates
+   an error exclusively through `error instanceof ApplicationDatabaseError`, `Object.isFrozen(error)`,
+   and `recoverApplicationCallbackError(error)` not refusing with `'not_core_error'`. It maps
+   authentic errors with `transactionOutcome === 'not_committed'`, `storageRetrySafe === true`, and
+   `provenance !== 'ambiguous_outcome'` as follows:
+   - `transactionSettlement === 'rolled_back'` with `rollbackError === null` -> `'rolled-back'`;
+   - `transactionSettlement === 'abort_decided_cleanup_pending'` -> `'cleanup-pending'`;
+   - everything else (`not_started`, `unresolved`, `committed`, `TRANSACTION_OUTCOME_UNKNOWN`,
+     `TRANSACTION_COMMIT_DECIDED`, `ROLLBACK_FAILED`, forged plain objects, copied fields,
+     prototype-manipulated objects, proxies, caller-constructed `new ApplicationDatabaseError(...)`,
+     or unwired adapters) -> `null` (`RecordPublicationOutcomeUnknownError`).
+4. **Callback conflict recovery.** `LagrangeBackend.transaction()` recovers its exact callback
+   `VersionConflictError` or `StreamRevisionConflictError` exclusively through public
+   `recoverApplicationCallbackError(error)` (completed `rolled_back` only). A callback conflict in
+   `abort_decided_cleanup_pending` is NOT unwrapped; it surfaces from `publishRecordChangesAtFrontier`
+   as `RecordPublicationNotCommittedError` with `settlement: 'cleanup-pending'`. There is no
+   automatic callback replay.
+5. **Qualification witnesses.** `test/lagrange-backend.test.js`, `test/record-publication.test.js`,
+   `test/branch-merge-atomicity.test.js`, `test/branch-history-authority.test.js`,
+   `test/backend-selection.test.js`, `fixtures/real-lagrange-backend-scenarios.js`,
+   `fixtures/record-publication-overlap-scenario.js`, and `test/lagrange-backend-real.test.js`
+   prove completed-rollback conflict recovery, genuine durable abort with cleanup pending (durable
+   `ROLLBACK` decision + participant abort tombstones refusing delayed `PREPARE`/`COMMIT` + recovery
+   cleanup), unresolved rollback / commit-decided / ambiguous commit, lost commit acknowledgement,
+   overlapping publications with v0.4.4 outcome telemetry, and all forged/copied/prototype/proxy/
+   caller-constructed negative controls. Real 3-process Core `v0.4.4` qualification runs on CI's
+   `lagrange-backend-integration` lane against `dee0bcb7`.
