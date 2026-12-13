@@ -226,3 +226,34 @@ decides both:
 Everything this ADR decides about authority is unchanged: the demands, their order, and the
 `beforeApply` contract (`writeIds`, `removeIds`, `foreignReads`). The one mutating call the merge
 now makes names a subset of the announced records and the target branch head.
+
+## Amendment (2026-12-13, bead `lagrange-images-rm0h`): `object/edge-write` on newly introduced and position-moved edges
+
+Under the owner's edge-write rule (2026-12-12), every newly introduced or structurally moved edge
+to a record not freshly created in the same atomic publication requires `object/edge-write`
+(`OBJECT_EDGE_WRITE_OPERATION`) on its target before the first mutation.
+
+- **Single canonical edge enumeration.** `mergePlanEdgeWriteTargets` (`src/graph/merge.js`)
+  computes the exact added edges for every record in `mergePlanRecordsToWrite(mergePlan)` (rehomed
+  to `targetImageId` and normalized through the record-model owners) against the target Image's
+  observed working records at `observedHead`, using the single canonical owner
+  `addedReferencesOfRecord` over `positionedReferencesOfRecord` (`src/graph/references.js`).
+  - Moving a reference to a different structural position on the same record (e.g. slot A to slot B
+    or slot to `behavior`) is an added edge and requires `object/edge-write`.
+  - Unchanged references already stored at the same structural position in the target Image's
+    working state are not demanded.
+  - Unpinned local references to records freshly inserted in this SAME atomic
+    `publishRecordChangesAtFrontier` publication (absent from the observed working records) are
+    exempt (ADR 0067).
+  - The target branch head's unchanged reference to `BRANCH_HEAD_SHAPE_ID` is fixed infrastructure
+    and unsteerable by source content or resolutions.
+- **`beforeApply` and `authorizedMergeBranches`.** `mergeBranches` (`src/graph/branches.js`) now
+  passes canonical sorted unique `edgeWriteTargets` alongside `writeIds`, `removeIds`, and
+  `foreignReads` to `beforeApply`. `authorizedMergeBranches` (`src/project/branches.js`) demands
+  `object/edge-write` on `edgeWriteTargets` via `requireObjectsInCanonicalOrder` before the first
+  mutation, after `foreignReads` (`object/read`) and `writeIds`/`removeIds` (`object/write`). A
+  missing `object/edge-write` grant refuses the merge with `AuthorityError` naming the operation
+  and target with zero writes and unchanged target Image state.
+
+Proven by `test/merge-edge-authority.test.js`, `test/branch-history-authority.test.js`,
+`test/branch-merge-atomicity.test.js`, and `test/put-validation-authority.test.js`.
