@@ -7,6 +7,7 @@ import {VALUE_KIND, isObjectRef, objectRef} from '../value/index.js';
 import {
   COMMON_LISP_NAMESPACE_ID,
   COMMON_LISP_SYSTEM_V0,
+  commonLispEvaluationGate,
   installCommonLispProgram,
   installCommonLispSystem,
   installCommonLispSystemFromArtifact,
@@ -20,13 +21,16 @@ import {
   readCommonLispStructDefinition,
   readCommonLispSystemDefinition,
   readCommonLispVariableDefinition,
+  refuseSystemDefinitionEvaluation,
 } from './common-lisp.js';
 import {
   COMMON_LISP_DEFINITION_KIND,
   COMMON_LISP_DEFINITION_READ_OPERATION,
   COMMON_LISP_DEFINITION_WRITE_OPERATION,
+  COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
   assertCommonLispDefinitionKind,
   commonLispDefinitionResource,
+  commonLispProgramResource,
 } from './common-lisp-definition-resource.js';
 
 // The AUTHORIZED in-image Common Lisp browsing seam (ADR 0087, ADR 0099, bead lagrange-images-gn41).
@@ -86,6 +90,66 @@ const writeDemand = (imageId, objectId) => ({
   operation: OBJECT_WRITE_OPERATION,
   resource: objectResource(imageId, objectId),
 });
+
+// INSTALL AND REPLACE (ADR 0111). The Common Lisp owner writes every definition into the namespace
+// object COMMON_LISP_NAMESPACE_ID, so that is the only namespace these seams accept and demand
+// `object/write` on. A package namespace is a view of that namespace's `PKG::NAME` entries, not a
+// second place to install into: its definitions are named `PKG::NAME` in the Common Lisp namespace.
+function assertInstallNamespace(namespaceId, label) {
+  if (namespaceId !== COMMON_LISP_NAMESPACE_ID) {
+    throw new TypeError(
+      `${label} writes definitions into the Common Lisp namespace ${COMMON_LISP_NAMESPACE_ID}; `
+      + 'namespaceId must name that namespace',
+    );
+  }
+}
+
+// The namespace is read to plan the install and written to apply it: both are demanded, read
+// first, before the namespace is read.
+function requireNamespace(require, imageId, namespaceId) {
+  require(readDemand(imageId, namespaceId));
+  require(writeDemand(imageId, namespaceId));
+}
+
+function compareText(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// The execute demand of one seam call. The owner asks it, synchronously, before the first evaluation
+// of a program's code: while the source is read, while it is expanded, or before an init form or a
+// top-level expression runs. What is demanded is `common-lisp-program/execute` on the exact text
+// about to be evaluated, so a grant for one program admits no other. Nothing else supplies this
+// authority: not the namespace write, not a definition write, not a read. Forms that reached the
+// seam already read have no text to name: `commonLispProgramResource` refuses them, so they cannot
+// be admitted for evaluation.
+function programExecution(require, imageId, namespaceId) {
+  return (source) => require({
+    operation: COMMON_LISP_PROGRAM_EXECUTE_OPERATION,
+    resource: commonLispProgramResource(imageId, source, {namespaceId}),
+  });
+}
+
+// The write demands an install plan needs beyond the namespace write. The owner calls this with
+// its plan after it has expanded the whole program and before it writes anything, so a refusal here
+// leaves the image as it was. Every definition the install would overwrite needs the same
+// `common-lisp-definition/write` the replace seam demands, in canonical (kind, name) order. The
+// execute grant is no part of this: holding it admits no write.
+function requireInstallPlan(require, imageId, namespaceId, plan) {
+  const redefined = [...plan.redefines].sort(
+    (a, b) => compareText(String(a.kind), String(b.kind)) || compareText(a.name, b.name),
+  );
+  for (const {kind, name} of redefined) {
+    require({
+      operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+      resource: commonLispDefinitionResource(imageId, kind, name, {namespaceId}),
+    });
+  }
+  // A new struct or class gets a backing Smalltalk class. The owner reads whether one exists
+  // under that id, and refuses if it does: the read is the caller's.
+  for (const objectId of [...plan.reads].sort(compareText)) {
+    require(readDemand(imageId, objectId));
+  }
+}
 
 async function authorizedDescribeCommonLispNamespace({
   images,
@@ -380,9 +444,15 @@ async function authorizedInstallCommonLispProgram({
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(namespaceId, 'namespaceId');
+  assertInstallNamespace(namespaceId, 'authorizedInstallCommonLispProgram');
   assertRequire(require, 'authorizedInstallCommonLispProgram');
+  const execution = programExecution(require, imageId, namespaceId);
+  const admitExecution = () => execution(source);
   const parsedForms = typeof source === 'string'
-    ? readCommonLispSource(requiredText(source, 'authorizedInstallCommonLispProgram source'))
+    ? readCommonLispSource(
+      requiredText(source, 'authorizedInstallCommonLispProgram source'),
+      {evaluation: commonLispEvaluationGate(admitExecution)},
+    )
     : Array.isArray(source) && source.length > 0
       ? source
       : null;
@@ -390,7 +460,7 @@ async function authorizedInstallCommonLispProgram({
     throw new TypeError('authorizedInstallCommonLispProgram source must contain at least one Common Lisp form');
   }
 
-  require(writeDemand(imageId, namespaceId));
+  requireNamespace(require, imageId, namespaceId);
 
   const result = await installCommonLispProgram({
     images: images ?? runtime?.images,
@@ -399,6 +469,10 @@ async function authorizedInstallCommonLispProgram({
     imageId,
     source: parsedForms,
     lane,
+    admit: {
+      execution: admitExecution,
+      plan: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+    },
   });
 
   return Object.freeze({
@@ -429,16 +503,21 @@ async function authorizedInstallCommonLispSystem({
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(namespaceId, 'namespaceId');
+  assertInstallNamespace(namespaceId, 'authorizedInstallCommonLispSystem');
   requiredText(asdSource, 'authorizedInstallCommonLispSystem asdSource');
   assertRequire(require, 'authorizedInstallCommonLispSystem');
 
-  const sysDef = parseCommonLispDefsystem(asdSource, {systemName});
-
-  require(writeDemand(imageId, namespaceId));
-  require({
-    operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
-    resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, sysDef.name, {namespaceId}),
+  const sysDef = parseCommonLispDefsystem(asdSource, {
+    systemName,
+    evaluation: refuseSystemDefinitionEvaluation(),
   });
+  const requireSystem = (name) => require({
+    operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
+    resource: commonLispDefinitionResource(imageId, COMMON_LISP_DEFINITION_KIND.SYSTEM, name, {namespaceId}),
+  });
+
+  requireNamespace(require, imageId, namespaceId);
+  requireSystem(sysDef.name);
 
   const installed = await installCommonLispSystem({
     images: images ?? runtime?.images,
@@ -450,6 +529,13 @@ async function authorizedInstallCommonLispSystem({
     systems,
     systemName: sysDef.name,
     lane,
+    // Each component is one program: its own text is what is admitted for evaluation.
+    admit: {
+      execution: programExecution(require, imageId, namespaceId),
+      plan: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+      // A dependency system supplied with the call is written too, and demanded like the first.
+      system: requireSystem,
+    },
   });
 
   return Object.freeze({
@@ -528,9 +614,10 @@ async function authorizedInstallCommonLispSystemFromArtifact({
       `Common Lisp system artifact ${systemArtifact.imageId}/${artifactId} does not belong to image ${imageId}`,
     );
   }
+  assertInstallNamespace(namespaceId, 'authorizedInstallCommonLispSystemFromArtifact');
   assertRequire(require, 'authorizedInstallCommonLispSystemFromArtifact');
 
-  require(writeDemand(imageId, namespaceId));
+  requireNamespace(require, imageId, namespaceId);
 
   const effectiveImages = images ?? runtime?.images;
   await authorizeSystemArtifactGraph({
@@ -548,6 +635,14 @@ async function authorizedInstallCommonLispSystemFromArtifact({
     imageId,
     systemArtifact: objectRef(imageId, artifactId),
     lane,
+    // The stored system is installed like a supplied one: each component artifact's content is one
+    // program, admitted on the exact text read from the artifact. The system positions were
+    // demanded above, with the read of each artifact.
+    admit: {
+      execution: programExecution(require, imageId, namespaceId),
+      plan: (plan) => requireInstallPlan(require, imageId, namespaceId, plan),
+      system: () => {},
+    },
   });
 
   return Object.freeze({
@@ -574,6 +669,7 @@ async function authorizedReplaceCommonLispDefinition({
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(namespaceId, 'namespaceId');
+  assertInstallNamespace(namespaceId, 'authorizedReplaceCommonLispDefinition');
   const validKind = assertCommonLispDefinitionKind(
     kind,
     'authorizedReplaceCommonLispDefinition kind',
@@ -585,10 +681,14 @@ async function authorizedReplaceCommonLispDefinition({
   const sourceText = requiredText(source, 'authorizedReplaceCommonLispDefinition source');
   assertRequire(require, 'authorizedReplaceCommonLispDefinition');
 
-  const forms = readCommonLispSource(sourceText);
+  const execution = programExecution(require, imageId, namespaceId);
+  const admitExecution = () => execution(sourceText);
+  // Every form of the text is read before the forms are counted, so a reader macro defined in
+  // one form is used while the next is read: the read asks the gate like any other.
+  const forms = readCommonLispSource(sourceText, {evaluation: commonLispEvaluationGate(admitExecution)});
   validateReplacementForm(forms, validKind, canonicalName);
 
-  require(writeDemand(imageId, namespaceId));
+  requireNamespace(require, imageId, namespaceId);
   require({
     operation: COMMON_LISP_DEFINITION_WRITE_OPERATION,
     resource: commonLispDefinitionResource(imageId, validKind, canonicalName, {namespaceId}),
@@ -615,6 +715,24 @@ async function authorizedReplaceCommonLispDefinition({
     imageId,
     source: forms,
     lane,
+    admit: {execution: admitExecution, plan: (plan) => {
+      // The form must define the demanded definition and nothing else. The owner names what the
+      // source defines after package resolution, so `(defun vault::fee ...)` is VAULT::FEE, not FEE.
+      const [defined, ...others] = plan.definitions;
+      if (others.length > 0 || defined?.kind !== validKind || defined?.name !== canonicalName) {
+        throw new SyntaxError(
+          `Common Lisp ${validKind} replacement form defines `
+          + `${plan.definitions.map((d) => `${d.kind} ${d.name}`).join(', ') || 'nothing'}, `
+          + `expected ${validKind} ${canonicalName}`,
+        );
+      }
+      // That definition's write was demanded above, before the existence read. Anything else the
+      // form would overwrite (a generated function landing on another definition) is demanded here.
+      requireInstallPlan(require, imageId, namespaceId, {
+        ...plan,
+        redefines: plan.redefines.filter((d) => d.kind !== validKind || d.name !== canonicalName),
+      });
+    }},
   });
 
   return Object.freeze({

@@ -1504,6 +1504,7 @@ async function ensureClassFromDeclaration({
   defaultSlotValue = null,
   preserveRenamedSlotIds = false,
   cascadeSubclasses = true,
+  mustCreate = false,
 } = {}) {
   requiredText(name, 'class name');
   requiredText(imageId, 'image id');
@@ -1520,7 +1521,11 @@ async function ensureClassFromDeclaration({
   const superclass = superclassRef ?? kernel.objectClass;
   const classObjectId = `smalltalk/class/${name}`;
 
-  if (allowShapeEvolution) {
+  if (mustCreate) {
+    if (await images.getRecord(imageId, classObjectId)) {
+      throw new SmalltalkKernelConflictError('class', imageId, classObjectId);
+    }
+  } else if (allowShapeEvolution) {
     const existingClassRecord = await images.getObject(imageId, classObjectId);
     if (existingClassRecord) {
       return await evolveSmalltalkClassShape({
@@ -1584,6 +1589,7 @@ async function ensureClassFromDeclaration({
     instanceShapeRef,
     classVariables,
     provenance: normalizedProvenance,
+    mustCreate,
   });
 }
 
@@ -1804,7 +1810,7 @@ async function evolveSmalltalkClassShape({
 // change — names, the class/metaclass behavior edges, superclass, both instance Shapes — and
 // deliberately excludes the method dictionary, which is the mutable part with its own retry-safe
 // installer. Carrying the right instance Shape is not the same as being this class.
-async function ensureNamedClass({images, imageId, name, superclassRef = null, instanceShapeRef = null, metaclassInstanceShapeRef = null, classVariables = [], provenance = null} = {}) {
+async function ensureNamedClass({images, imageId, name, superclassRef = null, instanceShapeRef = null, metaclassInstanceShapeRef = null, classVariables = [], provenance = null, mustCreate = false} = {}) {
   requiredText(name, 'class name');
   if (!Array.isArray(classVariables) || classVariables.some((v) => typeof v !== 'string' || v.length === 0)) {
     throw new TypeError('classVariables must be an array of non-empty names');
@@ -1846,8 +1852,12 @@ async function ensureNamedClass({images, imageId, name, superclassRef = null, in
       metaclassInstanceShapeRef,
       classVariables,
       provenance: normalizedProvenance,
+      mustCreate,
     });
     return Object.freeze({classRef: defined.classRef, metaclassRef: defined.metaclassRef});
+  }
+  if (mustCreate) {
+    throw new SmalltalkKernelConflictError('class', imageId, classRef.objectId);
   }
 
   const conflict = () => new SmalltalkKernelConflictError('class', imageId, classRef.objectId);
@@ -2010,7 +2020,7 @@ async function requireInstanceShape({images, imageId, instanceShapeRef, supercla
   return instanceShapeRef;
 }
 
-async function defineClass({images, imageId, name, superclassRef = null, instanceShapeRef = null, metaclassInstanceShapeRef = null, classVariables = [], provenance = null} = {}) {
+async function defineClass({images, imageId, name, superclassRef = null, instanceShapeRef = null, metaclassInstanceShapeRef = null, classVariables = [], provenance = null, mustCreate = false} = {}) {
   requiredText(name, 'class name');
   requiredText(imageId, 'image id');
   if (!Array.isArray(classVariables) || classVariables.some((v) => typeof v !== 'string' || v.length === 0)) {
@@ -2069,6 +2079,7 @@ async function defineClass({images, imageId, name, superclassRef = null, instanc
   ]) {
     await ensureEmptyMethodDictionaryAndBehavior(images, imageId, {
       nilRef: kernel.nil,
+      mustCreate,
       behavior: {
         id,
         shape: ref(BEHAVIOR_SHAPE_ID),
