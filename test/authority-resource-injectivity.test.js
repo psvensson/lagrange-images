@@ -28,7 +28,7 @@ import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRec
 import {parseObjectVersionToken} from '../src/object/version-token.js';
 import {requireObjectsInCanonicalOrder} from '../src/project/object-demands.js';
 import {parseSmalltalkMethodPositionToken, smalltalkMethodPositionToken} from '../src/language/smalltalk-method-position-token.js';
-import {commonLispDefinitionResource} from '../src/language/common-lisp-definition-resource.js';
+import {commonLispDefinitionResource, commonLispProgramResource} from '../src/language/common-lisp-definition-resource.js';
 
 // An authority resource name must be injective over every identifier the system accepts (bead
 // lagrange-images-d9ga). A lone UTF-16 surrogate has no UTF-8 encoding; an encoder that replaces
@@ -190,6 +190,9 @@ const ENCODERS = {
   'smalltalkMethodPositionResource (class id)': (text) => smalltalkMethodPositionResource('i', handRef('i', text), 'sel'),
   'smalltalkMethodPositionResource (selector)': (text) => smalltalkMethodPositionResource('i', handRef('i', 'c'), text),
   'commonLispDefinitionResource (namespaceId)': (text) => commonLispDefinitionResource('i', 'function', 'F', {namespaceId: text}),
+  'commonLispProgramResource (imageId)': (text) => commonLispProgramResource(text, '(defun f () 1)'),
+  'commonLispProgramResource (namespaceId)': (text) => commonLispProgramResource('i', '(defun f () 1)', {namespaceId: text}),
+  'commonLispProgramResource (program text)': (text) => commonLispProgramResource('i', `(defun f () "${text}")`),
   'projectTestEntryResource (block id)': (text) => projectTestEntryResource({kind: 'block', block: handRef('i', text)}),
   'projectTestEntryResource (selector)': (text) => projectTestEntryResource({
     kind: 'send', receiver: handRef('i', 'r'), languageId: 'symmetric-smalltalk', selector: text,
