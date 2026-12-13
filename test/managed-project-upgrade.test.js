@@ -31,6 +31,7 @@ import {
 } from '../src/runtime.js';
 import {LagrangeBackend} from '../src/backend/lagrange-backend.js';
 import {ImageService} from '../src/image/graph-image-service.js';
+import {countedIds, countingCrypto, managedUpgradeGrants} from './support/managed-upgrade-grants.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 
 async function withRuntime(body) {
@@ -485,13 +486,42 @@ test('idempotent upgrade replay is write-free; stale expectedReleaseId refuses w
       /AuthorityError|not authorized/i,
     );
 
-    // Permitted write authority on the deterministic installation head upgrades cleanly
-    const writeCtx = runtime.authority.issue({
+    // Write authority on the installation head alone does not upgrade (ADR 0113): the head is
+    // also read, and that needs its own grant. Nothing is written.
+    const headWriteCtx = runtime.authority.issue({
       principal: 'deployer',
       grants: [{
         operation: OBJECT_WRITE_OPERATION,
         resource: objectResource('dst', installationHeadObjectId(projectId)),
       }],
+    });
+    const historyBeforeRefusal = (await runtime.images.history('dst')).length;
+    await assert.rejects(
+      authorizedUpgradeManagedProjectRelease({
+        authority: runtime.authority,
+        authorityContext: headWriteCtx,
+        images: runtime.images,
+        targetImageId: 'dst',
+        release: rel2.release,
+        material: rel2.material,
+        expectedReleaseId: rel1.release.releaseId,
+      }),
+      (err) => err.name === 'AuthorityError'
+        && err.operation === 'object/read'
+        && err.resource === objectResource('dst', installationHeadObjectId(projectId)),
+    );
+    assert.equal((await runtime.images.history('dst')).length, historyBeforeRefusal);
+
+    // A caller holding a grant for every record the upgrade reads and writes upgrades cleanly.
+    // It chooses the new record ids through the crypto provider, so its grants can name them.
+    const writeCtx = runtime.authority.issue({
+      principal: 'deployer',
+      grants: await managedUpgradeGrants({
+        images: runtime.images,
+        targetImageId: 'dst',
+        projectId,
+        newRecordIds: countedIds('upgraded', 16),
+      }),
     });
     const upgraded = await authorizedUpgradeManagedProjectRelease({
       authority: runtime.authority,
@@ -501,6 +531,7 @@ test('idempotent upgrade replay is write-free; stale expectedReleaseId refuses w
       release: rel2.release,
       material: rel2.material,
       expectedReleaseId: rel1.release.releaseId,
+      crypto: countingCrypto('upgraded'),
     });
     assert.equal(upgraded.upgraded, true);
     assert.equal(upgraded.installation.releaseId, rel2.release.releaseId);

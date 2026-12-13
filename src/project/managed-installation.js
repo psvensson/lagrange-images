@@ -1,4 +1,4 @@
-import {OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
+import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION} from '../authority/object-resource.js';
 import {VersionConflictError, assertAppendRevision} from '../backend/backend-contract.js';
 import {
   exportGraphBundleWithSourceMap,
@@ -23,6 +23,7 @@ import {
   normalizeProjectReleaseManifest,
   planProjectUpgrade,
 } from './model.js';
+import {observeRecordsInDemandRounds, requireObjectsInCanonicalOrder} from './object-demands.js';
 
 const PROJECT_INSTALLATION_PROVENANCE_V1 = 'lagrange-project-installation-provenance/v1';
 
@@ -81,6 +82,20 @@ function deepFreeze(value) {
     Object.freeze(value);
   }
   return value;
+}
+
+// An Image view for checking the installation Shapes under demands (ADR 0113): it reads, and
+// refuses to create one.
+function withoutShapeCreation(images) {
+  return Object.freeze({
+    getRecord: (imageId, objectId) => images.getRecord(imageId, objectId),
+    putShape: (imageId, shape) => {
+      throw new ManagedProjectInstallationError(
+        `managed Project installation Shape ${shape?.id} is missing in Image ${imageId}; an authorized upgrade does not create it`,
+        {targetImageId: imageId},
+      );
+    },
+  });
 }
 
 async function discoverReusableSubgraphBindings({
@@ -443,7 +458,15 @@ async function installManagedProjectReleaseInternal({
   return installation;
 }
 
-async function upgradeManagedProjectRelease({
+async function upgradeManagedProjectRelease(options = {}) {
+  return await upgradeManagedProjectReleaseInternal(options);
+}
+
+// The ONE upgrade implementation. `demands` is what the authorized seam adds to it (ADR 0113):
+// `demands.read(identities)` is told every record before it is read and
+// `demands.write(identities)` every record of the batch before it is written; either may throw.
+// The trusted-host upgrade passes none and demands nothing.
+async function upgradeManagedProjectReleaseInternal({
   images,
   targetImageId,
   release,
@@ -453,7 +476,7 @@ async function upgradeManagedProjectRelease({
   reuseAcrossInstallations = false,
   provenance = null,
   crypto,
-} = {}) {
+} = {}, demands = null) {
   requireImages(images);
   if (typeof images.putObject !== 'function') {
     throw new ManagedProjectInstallationError('images must provide putObject for upgradeManagedProjectRelease');
@@ -470,10 +493,14 @@ async function upgradeManagedProjectRelease({
     crypto,
   });
 
+  // Under demands the head was demanded by the seam; the snapshot and the member records it
+  // leads to are demanded here, each round before it is read.
+  const beforeReachedRead = demands ? demands.read : null;
   const existingState = await readManagedProjectInstallationState({
     images,
     targetImageId,
     projectId: normalizedRelease.projectId,
+    beforeReachedRead,
   });
   if (!existingState) {
     throw new ManagedProjectInstallationError(
@@ -518,13 +545,21 @@ async function upgradeManagedProjectRelease({
     });
   }
 
-  await ensureInstallationShapes({images, targetImageId});
+  // The three installation Shapes are read and compared with their fixed definitions. Under
+  // demands they are demanded first and never created: no write is authorized here, and an
+  // installation that could be read has its Shapes.
+  await ensureInstallationShapes({
+    images: demands ? withoutShapeCreation(images) : images,
+    targetImageId,
+    beforeRead: demands ? demands.read : null,
+  });
 
   let preboundLocalRefs = {};
   let reusedMemberKeys = [];
   let reusedInstallations = [];
+  let candidateMembers = [];
   if (reuseUnchangedMembers) {
-    const candidateMembers = existingState.installation.members.map((m) => ({
+    candidateMembers = existingState.installation.members.map((m) => ({
       ...m,
       sourceProjectId: existingState.installation.projectId,
       sourceReleaseId: existingState.installation.releaseId,
@@ -543,8 +578,26 @@ async function upgradeManagedProjectRelease({
         }
       }
     }
+  }
+
+  // The reuse discovery and the import preparation read the reference closure of the candidate
+  // member targets and nothing else. Under demands that closure is demanded and read in rounds
+  // first, and both then read the observed records only: a record outside it is refused, never
+  // fetched.
+  const closureImages = demands
+    ? await observeRecordsInDemandRounds({
+        images,
+        targets: candidateMembers.map((candidate) => candidate.target),
+        demandRead: demands.read,
+        refuse: () => {
+          throw new ManagedProjectInstallationError('authorized managed Project upgrade read a record it had not demanded');
+        },
+      })
+    : images;
+
+  if (reuseUnchangedMembers) {
     const discovered = await discoverReusableSubgraphBindings({
-      images,
+      images: closureImages,
       desiredRelease: normalizedRelease,
       desiredBundle: validatedMaterial.bundle,
       candidateMembers,
@@ -556,7 +609,7 @@ async function upgradeManagedProjectRelease({
   }
 
   const plan = await prepareGraphBundleImport({
-    images,
+    images: closureImages,
     targetImageId,
     bundle: validatedMaterial.bundle,
     expectedContentIdentity: validatedMaterial.contentIdentity,
@@ -612,7 +665,17 @@ async function upgradeManagedProjectRelease({
 
   // 1. Atomically publish any new graph records + the new installation member and snapshot records.
   // Until the deterministic head is updated below, these records are unreachable from the head.
-  await images.createRecords(targetImageId, [...plan.recordInputs, ...memberRecords, snapshot]);
+  // Under demands every record of this batch is demanded before the batch, for reading and then
+  // for writing: `createRecords` reads the record at each candidate id before it inserts, and what
+  // it finds there (an occupant's version, kind or binding layout) decides its answer. The list
+  // demanded is the list written. Nothing has been written before this point.
+  const batch = [...plan.recordInputs, ...memberRecords, snapshot];
+  if (demands) {
+    const batchIdentities = batch.map((record) => ({imageId: targetImageId, objectId: record.id}));
+    demands.read(batchIdentities);
+    demands.write(batchIdentities);
+  }
+  await images.createRecords(targetImageId, batch);
 
   // 2. Atomically advance the deterministic head via CAS at expectedVersion: existingState.headVersion.
   try {
@@ -635,6 +698,7 @@ async function upgradeManagedProjectRelease({
       images,
       targetImageId,
       projectId: normalizedRelease.projectId,
+      beforeReachedRead,
     });
     if (winner && winner.installation.releaseId === normalizedRelease.releaseId) {
       return deepFreeze({
@@ -702,35 +766,54 @@ async function authorizedUpgradeManagedProjectRelease({
     crypto,
   });
 
-  const headResource = objectResource(targetImageId, installationHeadObjectId(normalizedRelease.projectId));
-  if (typeof require === 'function') {
-    if (require.length >= 2) {
-      require(OBJECT_WRITE_OPERATION, headResource);
+  const requireOne = (demand) => {
+    if (typeof require === 'function') {
+      if (require.length >= 2) {
+        require(demand.operation, demand.resource);
+      } else {
+        require(demand);
+      }
+    } else if (authority && typeof authority.require === 'function') {
+      authority.require(authorityContext, demand);
     } else {
-      require({operation: OBJECT_WRITE_OPERATION, resource: headResource});
+      throw new TypeError(
+        'authorizedUpgradeManagedProjectRelease requires either a require function or {authority, authorityContext}',
+      );
     }
-  } else if (authority && typeof authority.require === 'function') {
-    authority.require(authorityContext, {
-      operation: OBJECT_WRITE_OPERATION,
-      resource: headResource,
-    });
-  } else {
+  };
+  const demands = Object.freeze({
+    read: (identities) => requireObjectsInCanonicalOrder(requireOne, OBJECT_READ_OPERATION, identities),
+    write: (identities) => requireObjectsInCanonicalOrder(requireOne, OBJECT_WRITE_OPERATION, identities),
+  });
+
+  // ADR 0113. The head is demanded for writing, then for reading, before any read: its record
+  // names the snapshot, and what the upgrade answers (a conflict naming the installed release,
+  // a replay returning the installation) is read through it. Every further record is demanded
+  // by the one upgrade implementation just before it is read or written.
+  const head = [{imageId: targetImageId, objectId: installationHeadObjectId(normalizedRelease.projectId)}];
+  demands.write(head);
+  demands.read(head);
+
+  // Reuse across installations finds its candidates by listing the whole Image and reading every
+  // other Project's installation. A caller's grants name records, not an Image, so this seam
+  // refuses the option before any read and never forwards it. The trusted-host upgrade keeps it.
+  if (reuseAcrossInstallations) {
     throw new TypeError(
-      'authorizedUpgradeManagedProjectRelease requires either a require function or {authority, authorityContext}',
+      'authorizedUpgradeManagedProjectRelease does not support reuseAcrossInstallations: '
+      + 'it would list the whole Image and read other installations under the caller\'s authority',
     );
   }
 
-  return await upgradeManagedProjectRelease({
+  return await upgradeManagedProjectReleaseInternal({
     images,
     targetImageId,
     release: normalizedRelease,
     material,
     expectedReleaseId,
     reuseUnchangedMembers,
-    reuseAcrossInstallations,
     provenance,
     crypto,
-  });
+  }, demands);
 }
 
 export {

@@ -1,6 +1,8 @@
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 import {normalizeRecordForDiff, reconstructImageRecordsAtFrontier} from './diff.js';
 import {isObjectRef, objectRef} from '../value/index.js';
+import {TupleSet} from '../support/tuple-map.js';
+import {resolvedReferencesOfRecord} from './references.js';
 
 const IMAGE_RECORD_MERGE_V1 = 'lagrange-image-record-merge/v1';
 
@@ -846,6 +848,25 @@ function mergePlanRecordsToWrite(mergePlan) {
     });
 }
 
+// The records OUTSIDE the target Image that applying a plan makes the Image service read: each
+// written record is validated against the record its Shape, dependencies, parent, code or
+// environment names, in whatever Image that is. Listed for the same records, rehomed the same
+// way, as `applyImageMerge` writes them, in canonical order.
+function mergePlanForeignReads(mergePlan, targetImageId) {
+  const seen = new TupleSet(2);
+  const reads = [];
+  for (const record of mergePlanRecordsToWrite(mergePlan)) {
+    const rehomed = rehomeRecordToImage(record, record.imageId ?? null, targetImageId);
+    for (const ref of resolvedReferencesOfRecord(rehomed)) {
+      if (typeof ref?.imageId !== 'string' || typeof ref?.objectId !== 'string') continue;
+      if (ref.imageId === targetImageId || seen.has([ref.imageId, ref.objectId])) continue;
+      seen.add([ref.imageId, ref.objectId]);
+      reads.push(Object.freeze({imageId: ref.imageId, objectId: ref.objectId}));
+    }
+  }
+  return reads.sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
+}
+
 async function applyImageMerge({
   images,
   targetImageId,
@@ -890,6 +911,7 @@ export {
   applyImageMerge,
   mergeImageFrontiers,
   mergeImageRecords,
+  mergePlanForeignReads,
   mergePlanRecordsToWrite,
   rehomeRecordToImage,
 };

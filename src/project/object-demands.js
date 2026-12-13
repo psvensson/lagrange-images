@@ -1,5 +1,7 @@
 import {objectResource} from '../authority/object-resource.js';
-import {TupleSet} from '../support/tuple-map.js';
+import {referencesOfRecord} from '../graph/references.js';
+import {TupleMap, TupleSet} from '../support/tuple-map.js';
+import {isPinnedRef} from '../value/index.js';
 
 // Demand one operation on several image objects, for an authorized Project seam that reads more
 // than one object (bead lagrange-images-8cc6).
@@ -31,4 +33,43 @@ function requireObjectsInCanonicalOrder(require, operation, identities) {
   for (const demand of demands) require(demand);
 }
 
-export {requireObjectsInCanonicalOrder};
+// Read, in demand rounds, every record reachable from `targets` through non-pinned references
+// (`referencesOfRecord`): the rule of ADR 0104 and ADR 0106. A round is every distinct
+// (imageId, objectId) the previous round named that has not been observed yet. `demandRead` gets
+// the whole round before any record of it is read. Each record is demanded once and read once.
+// The result serves the observed records and nothing else: `refuse` is called for any other read
+// and must throw, so a consumer reading through it cannot traverse a graph that differs from the
+// one that was authorized.
+async function observeRecordsInDemandRounds({images, targets, demandRead, refuse}) {
+  const observed = new TupleMap(2);
+  let frontier = targets;
+  while (frontier.length > 0) {
+    const round = [];
+    const inRound = new TupleSet(2);
+    for (const {imageId, objectId} of frontier) {
+      if (observed.has([imageId, objectId]) || inRound.has([imageId, objectId])) continue;
+      inRound.add([imageId, objectId]);
+      round.push({imageId, objectId});
+    }
+    demandRead(round);
+    frontier = [];
+    for (const {imageId, objectId} of round) {
+      // eslint-disable-next-line no-await-in-loop
+      const record = await images.getRecord(imageId, objectId);
+      observed.set([imageId, objectId], record ?? null);
+      if (record) {
+        for (const reference of referencesOfRecord(record)) {
+          if (!isPinnedRef(reference)) frontier.push(reference);
+        }
+      }
+    }
+  }
+  return Object.freeze({
+    async getRecord(imageId, objectId) {
+      if (!observed.has([imageId, objectId])) refuse(imageId, objectId);
+      return observed.get([imageId, objectId]);
+    },
+  });
+}
+
+export {observeRecordsInDemandRounds, requireObjectsInCanonicalOrder};
