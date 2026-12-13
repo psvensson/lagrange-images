@@ -473,8 +473,9 @@ class ActivationExecutor {
         require: whileActive('require', (demand) => {
           if (!this.authority) throw new TypeError('no authority service is configured; this execution has no capabilities');
           if (authority === null) throw new TypeError('no authority context was supplied; this execution has no capabilities');
-          assertSynchronousRequire(this.authority.require, 'activation executor');
-          const result = this.authority.require(authority, demand);
+          const authorityRequire = this.authority.require;
+          assertSynchronousRequire(authorityRequire, 'activation executor');
+          const result = authorityRequire.call(this.authority, authority, demand);
           assertSynchronousRequireResult(result, 'activation executor');
         }),
         lookupBinding: whileActive('lookupBinding', async (bindingId) => {

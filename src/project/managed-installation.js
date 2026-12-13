@@ -768,10 +768,18 @@ async function authorizedUpgradeManagedProjectRelease({
   });
 
   const label = 'authorizedUpgradeManagedProjectRelease';
+  let boundAuthorityRequire = null;
   if (typeof require === 'function') {
     assertSynchronousRequire(require, label);
-  } else if (authority && typeof authority.require === 'function') {
-    assertSynchronousRequire(authority.require, label);
+  } else if (authority) {
+    const authorityRequire = authority.require;
+    if (typeof authorityRequire !== 'function') {
+      throw new TypeError(
+        `${label} requires either a require function or {authority, authorityContext}`,
+      );
+    }
+    assertSynchronousRequire(authorityRequire, label);
+    boundAuthorityRequire = authorityRequire;
   } else {
     throw new TypeError(
       `${label} requires either a require function or {authority, authorityContext}`,
@@ -785,9 +793,9 @@ async function authorizedUpgradeManagedProjectRelease({
         ? require(demand.operation, demand.resource)
         : require(demand);
       assertSynchronousRequireResult(result, label);
-    } else if (authority && typeof authority.require === 'function') {
-      assertSynchronousRequire(authority.require, label);
-      const result = authority.require(authorityContext, demand);
+    } else if (boundAuthorityRequire !== null) {
+      assertSynchronousRequire(boundAuthorityRequire, label);
+      const result = boundAuthorityRequire.call(authority, authorityContext, demand);
       assertSynchronousRequireResult(result, label);
     } else {
       throw new TypeError(

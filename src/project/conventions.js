@@ -1233,11 +1233,14 @@ function invokeRequire(require, authority, authorityContext, operation, resource
     assertSynchronousRequireResult(result, label);
     return;
   }
-  if (authority && typeof authority.require === 'function') {
-    assertSynchronousRequire(authority.require, label);
-    const result = authority.require(authorityContext, {operation, resource});
-    assertSynchronousRequireResult(result, label);
-    return;
+  if (authority) {
+    const authorityRequire = authority.require;
+    if (typeof authorityRequire === 'function') {
+      assertSynchronousRequire(authorityRequire, label);
+      const result = authorityRequire.call(authority, authorityContext, {operation, resource});
+      assertSynchronousRequireResult(result, label);
+      return;
+    }
   }
   throw new TypeError(`${label} requires a require function or {authority, authorityContext}`);
 }
