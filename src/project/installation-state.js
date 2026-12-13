@@ -1,8 +1,8 @@
 import {ensureShape} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
-import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {canonicalizeValue, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {PROJECT_INSTALLATION_V1, normalizeProjectInstallation} from './model.js';
+import {assertUnreservedAllocatedRecordId, createCanonicalRecordAllocator} from './object-demands.js';
 
 // Durable ProjectInstallation/v1 storage translation (ADR 0076 Decisions 3, 4,
 // 9, 10 and 12). These are ordinary target-Image Shapes and Objects. The stable
@@ -80,8 +80,24 @@ function requireImages(images, methods) {
   return images;
 }
 
+const INSTALLATION_ID_PREFIX = 'lagrange-project-installation/';
+
 function installationHeadObjectId(projectId) {
-  return `lagrange-project-installation/${requiredText(projectId, 'projectId')}/head`;
+  return `${INSTALLATION_ID_PREFIX}${requiredText(projectId, 'projectId')}/head`;
+}
+
+// True iff `objectId` lies in the installation-owned reserved identity namespace
+// (`lagrange-project-installation/...`, covering deterministic heads and installation Shapes).
+function isInstallationOwnedObjectId(objectId) {
+  return typeof objectId === 'string' && objectId.startsWith(INSTALLATION_ID_PREFIX);
+}
+
+function assertAllocatedInstallationRecordId(id, label) {
+  assertUnreservedAllocatedRecordId(id, label);
+  if (isInstallationOwnedObjectId(id)) {
+    throw new TypeError(`${label} must not allocate into the installation-owned identity namespace`);
+  }
+  return id;
 }
 
 // Admission goes through the ONE Shape ensure owner (graph/ensure-records.js); this translator
@@ -128,14 +144,11 @@ function deepFreeze(value) {
 
 function materializeInstallationSnapshotRecords({installation, provenance = null, crypto} = {}) {
   const normalized = normalizeProjectInstallation(installation);
-  const activeCrypto = crypto ?? getDefaultCryptoProvider();
-  if (!activeCrypto || typeof activeCrypto.uuid !== 'function') {
-    throw new TypeError('crypto must provide uuid');
-  }
+  const allocator = createCanonicalRecordAllocator({crypto, label: 'installation record id'});
 
   const memberRecords = normalized.members.map((member) => ({
     kind: 'object',
-    id: requiredText(activeCrypto.uuid(), 'member record id'),
+    id: assertAllocatedInstallationRecordId(allocator.mintUuid(), 'member record id'),
     shape: objectRef(normalized.targetImageId, PROJECT_INSTALLATION_MEMBER_SHAPE_ID),
     slots: {
       [SLOT.memberKey]: textValue(member.key),
@@ -145,7 +158,7 @@ function materializeInstallationSnapshotRecords({installation, provenance = null
       [SLOT.target]: member.target,
     },
   }));
-  const snapshotId = requiredText(activeCrypto.uuid(), 'snapshot record id');
+  const snapshotId = assertAllocatedInstallationRecordId(allocator.mintUuid(), 'snapshot record id');
   const snapshot = {
     kind: 'object',
     id: snapshotId,
@@ -361,6 +374,7 @@ export {
   ProjectInstallationStateError,
   ensureInstallationShapes,
   installationHeadObjectId,
+  isInstallationOwnedObjectId,
   listManagedProjectInstallations,
   materializeInstallationRecords,
   materializeInstallationSnapshotRecords,

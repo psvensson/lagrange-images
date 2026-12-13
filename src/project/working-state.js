@@ -83,12 +83,54 @@ function requiredText(value, label) {
   return value;
 }
 
+const PROJECT_MEMBER_SEGMENT = '/member/';
+
 function projectObjectId(projectId) {
-  return `project/${requiredText(projectId, 'projectId')}`;
+  const validProjectId = requiredText(projectId, 'projectId');
+  if (validProjectId.includes(PROJECT_MEMBER_SEGMENT)) {
+    throw new TypeError('projectId must not contain "/member/"');
+  }
+  return `project/${validProjectId}`;
+}
+
+// True iff `projectId` and `key` are non-empty strings whose joined
+// `${projectId}/member/${key}` contains `/member/` exactly once, so the derived
+// member id `project/<projectId>/member/<key>` cannot parse as another
+// Project's member id.
+function projectMemberKeyIsUnambiguous(projectId, key) {
+  if (typeof projectId !== 'string' || projectId.length === 0) return false;
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const combined = `${projectId}${PROJECT_MEMBER_SEGMENT}${key}`;
+  const first = combined.indexOf(PROJECT_MEMBER_SEGMENT);
+  return first !== -1 && combined.indexOf(PROJECT_MEMBER_SEGMENT, first + 1) === -1;
+}
+
+// True iff `objectId` is a canonical, unambiguous member record id belonging
+// exclusively to `projectId` (`project/<projectId>/member/<key>` with non-empty
+// `key` and `/member/` occurring exactly once after `project/`).
+function isProjectMemberObjectId(projectId, objectId) {
+  if (
+    typeof projectId !== 'string'
+    || projectId.length === 0
+    || projectId.includes(PROJECT_MEMBER_SEGMENT)
+    || typeof objectId !== 'string'
+  ) {
+    return false;
+  }
+  const prefix = `project/${projectId}${PROJECT_MEMBER_SEGMENT}`;
+  if (!objectId.startsWith(prefix)) return false;
+  const key = objectId.slice(prefix.length);
+  if (key.length === 0) return false;
+  return projectMemberKeyIsUnambiguous(projectId, key);
 }
 
 function projectMemberObjectId(projectId, key) {
-  return `${projectObjectId(projectId)}/member/${requiredText(key, 'member key')}`;
+  const validProjectId = requiredText(projectId, 'projectId');
+  const validKey = requiredText(key, 'member key');
+  if (!projectMemberKeyIsUnambiguous(validProjectId, validKey)) {
+    throw new TypeError('Project member identity must not be ambiguous around "/member/"');
+  }
+  return `${projectObjectId(validProjectId)}${PROJECT_MEMBER_SEGMENT}${validKey}`;
 }
 
 const PROJECT_NONE_SHAPE_ID = 'lagrange-project/none-shape/v1';
@@ -141,9 +183,8 @@ async function createProject({images, imageId, projectId, name, namespace = null
   requiredText(projectId, 'projectId');
   requiredText(name, 'Project name');
   if (namespace !== null) requireUnpinnedRef(namespace, 'Project namespace');
-  const {projectShapeRef} = await ensureShapes(images, imageId);
-
   const id = projectObjectId(projectId);
+  const {projectShapeRef} = await ensureShapes(images, imageId);
   // REPLAY IDENTITY (ADR 0080 decision 4): `projectId` is the creation identity;
   // `name` and `namespace` are mutable Project state and therefore cannot also
   // be replay identity. A valid Project already at this stable id is returned
@@ -193,13 +234,13 @@ async function addProjectMember({images, imageId, projectId, key, role, target} 
   requiredText(key, 'member key');
   requiredText(role, 'member role');
   requireUnpinnedRef(target, 'member target');
+  const projectIdRef = projectObjectId(projectId);
+  const memberId = projectMemberObjectId(projectId, key);
   const {memberShapeRef} = await ensureShapes(images, imageId);
 
-  const projectIdRef = projectObjectId(projectId);
   const project = await images.getObject(imageId, projectIdRef);
   if (!project) throw new TypeError(`durable Project not found: ${projectIdRef}`);
 
-  const memberId = projectMemberObjectId(projectId, key);
   const existingMember = await images.getObject(imageId, memberId);
   const memberRef = objectRef(imageId, memberId);
   if (existingMember) {
@@ -284,27 +325,62 @@ function assertProjectRecord(record, projectId, idRef) {
 // Its scope is `idRef` — the very object id the caller was authorized for — so
 // authorization resource and token scope are identical by construction.
 async function projectStateFromRecord({images, imageId, idRef, project}) {
+  const projectId = project.slots[SLOT.projectId].value;
   const memberRefs = Array.isArray(project.indexed) ? project.indexed : [];
-  const members = [];
+  // Confine EVERY indexed entry to this Project's own local member-record id
+  // namespace BEFORE issuing any member-record read (bead lagrange-images-ij3q).
+  // A planted ref to another Project's member, an arbitrary object, another
+  // Image, a pinned ref, or an ambiguous `/member/` id is refused before any
+  // storage read occurs.
   for (const ref of memberRefs) {
+    if (!isObjectRef(ref) || ref.imageId !== imageId || !isProjectMemberObjectId(projectId, ref.objectId)) {
+      throw new TypeError(
+        `durable Project ${projectId} indexed linkage contains a non-member or foreign reference`,
+      );
+    }
+  }
+  const members = [];
+  const memberEntries = [];
+  for (const ref of memberRefs) {
+    // eslint-disable-next-line no-await-in-loop
     const record = await images.getObject(imageId, ref.objectId);
     if (!record) throw new TypeError(`durable Project member not found: ${ref.objectId}`);
+    if (
+      !isObjectRef(record.shape)
+      || record.shape.objectId !== PROJECT_MEMBER_SHAPE_ID
+      || record.slots?.[SLOT.memberKey]?.kind !== 'text'
+      || record.slots?.[SLOT.role]?.kind !== 'text'
+    ) {
+      throw new TypeError(`durable Project member ${ref.objectId} is not the expected Project member representation`);
+    }
+    const key = record.slots[SLOT.memberKey].value;
     members.push({
-      key: record.slots[SLOT.memberKey].value,
+      key,
       role: record.slots[SLOT.role].value,
       target: record.slots[SLOT.target],
     });
+    memberEntries.push({ref, key});
   }
 
   const namespace = project.slots[SLOT.namespace];
   const descriptor = normalizeProjectDescriptor({
     format: 'lagrange-project/v1',
-    projectId: project.slots[SLOT.projectId].value,
+    projectId,
     name: project.slots[SLOT.name].value,
     // The none-marker reads back as the model's `namespace: null`.
     namespace: isObjectRef(namespace) && namespace.objectId !== PROJECT_NONE_ID ? namespace : null,
     members,
   });
+  // Refuse a spoofed member record whose stored `project-member-key` disagrees
+  // with its derived member object id (checked after model normalization so
+  // duplicate-key model errors still surface through the model owner).
+  for (const {ref, key} of memberEntries) {
+    if (!projectMemberKeyIsUnambiguous(projectId, key) || projectMemberObjectId(projectId, key) !== ref.objectId) {
+      throw new TypeError(
+        `durable Project member ${ref.objectId} key does not match its derived member object id`,
+      );
+    }
+  }
   return Object.freeze({
     descriptor,
     versionToken: objectVersionToken(imageId, idRef, project._version),
@@ -455,6 +531,8 @@ export {
   authorizedReadProjectDescriptor,
   authorizedRenameProject,
   createProject,
+  isProjectMemberObjectId,
+  projectMemberKeyIsUnambiguous,
   projectMemberObjectId,
   projectObjectId,
   readProjectDescriptor,
