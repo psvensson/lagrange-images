@@ -440,9 +440,10 @@ Recorded on the same bead, later on 2026-12-12:
   resolved, or what the import exposes is narrowed to a subset shown to be safe.
 
 With the default provider, the import of a bundle without an id mapping, and the `<id>@<uuid>`
-fallback, work under authority. The records are created under the demands on the Project object
-and on the member record that will point at them, with no `object/create` demand, because a
-bundle record carries no class this seam could name.
+fallback, work under authority. Fresh records created by the import require `project/materialize`
+for each distinct `(kind, representation?)` created (alongside the Project object and member record
+demands), rather than `object/create`, because heterogeneous bundle records carry no class this
+seam could name.
 
 For the owner to confirm:
 
@@ -488,8 +489,9 @@ tap the storage backend, so they see the reads the Image service makes for itsel
   object included, on the bundle path and on the `<id>@<uuid>` fallback.
 - A default-allocated id that is already in use refuses the import in RESOLVE before any write,
   with a message that says nothing of the occupant; a collision that arises between RESOLVE and
-  APPLY is translated to a static refusal naming neither the id nor the occupant's version (with
-  no `cause`), while earlier writes of the non-atomic APPLY stay stored.
+  APPLY is translated to a static `OwnerAllocationCollisionError` naming neither the id nor the
+  occupant's version (with no `cause`), with zero partial writes under atomic
+  `publishRecordChangesAtFrontier`.
 - A file cannot select the Project object, a representation record, a linked member record
   (including one whose key the manifest omits) or a derived member record id as a destination,
   with every grant held; two non-identical writes of one import at the same id are likewise
@@ -542,14 +544,18 @@ All three prior draft blockers are resolved:
 
 - A principal that imported with `object/write` on the Project object alone is now refused. It
   needs `object/read` on the Project object, `object/read` on every record its files select
-  (dependencies and the member record ids of new keys included), and `object/write` on every
-  record the import creates or updates at an id its files select, its member records included.
+  (dependencies and the member record ids of new keys included), `object/write` on every
+  record the import creates or updates at an id its files select (its member records included),
+  and `project/materialize` on `(imageId, projectId, kind[, representation])` for every distinct
+  kind (and CodeArtifact representation) of fresh record created in the atomic publication.
 - It also needs `object/edge-write` on every existing record that a new or changed edge of the
   import names: a dependency, a `derivedFrom` origin, a namespace, a member's existing target,
   the Shape of a new object, a reference moved inside a member's records. An import that only
-  rewrites records with the references they had, or creates a closure of new records, needs none.
-- The first import into an Image that holds no Project yet also writes the Project
-  representation's four records, and needs `object/write` on each.
+  rewrites records with the references they had, or creates a closure of new records (under
+  `project/materialize` in the same atomic publication), needs none.
+- The first import into an Image that holds no Project yet also creates the Project
+  representation's four records, and needs `object/write` on each plus `project/materialize`
+  for `shape` and `object`.
 - `test/project-file-projection.test.js` asserted that `object/write` on the Project object was
   enough to import a whole Project into an empty Image. It now asserts that the Project grants
   alone are refused with nothing written, and that the import succeeds with the full grant set.
