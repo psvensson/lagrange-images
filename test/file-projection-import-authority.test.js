@@ -98,8 +98,8 @@ const READ_METHOD = /^(get|list|history|frontier|requireRecordKind)/;
 const idsOf = (arg) => (Array.isArray(arg) ? arg : [arg]).map((entry) => (typeof entry === 'string' ? entry : entry?.id));
 
 // The Image service validates a record it stores by reading others (`putObject` reads the Shape,
-// `putCodeArtifact` the dependencies, `createRecords` the record at each new id), through its own
-// `getRecord`. A wrapper around the service does not see those reads, so the backend object itself
+// `putCodeArtifact` the dependencies, `createRecords` any existing referenced Shape/parent/code),
+// through its own `getRecord`. A wrapper around the service does not see those reads, so the backend object itself
 // is tapped: the service, its locator and its remote resolution all hold that one object.
 // The tap records until `stop()`, so what a test reads afterwards to check the outcome is not
 // taken for a read of the import.
@@ -748,7 +748,7 @@ test('records a bundle without an id mapping creates are stored at ids the impor
     {
       written: sorted([...mintedIds, memberRecord(CONFIG_MEMBER)]),
       writtenWithoutDemand: mintedIds,
-      // The Project's own storage, and the minted ids: the Image service reads each to find it free.
+      // The Project's own storage, and the minted ids: RESOLVE reads each to find it free.
       readWithoutDemand: sorted([...SEEDED_STORAGE, ...mintedIds]),
     },
   );
@@ -982,8 +982,8 @@ test('every record of one batch is demanded to write: a bundle creating three ob
       undemanded: outcome === 'returned' ? {read: seen.readWithoutDemand(), written: seen.writtenWithoutDemand()} : null,
     };
   });
-  // With every grant the three objects are created by one call. The Image service reads the record
-  // at each new id, and each was demanded.
+  // With every grant the three objects are created by one call. RESOLVE read each new id under
+  // its demand, and the Image service resolves their Shapes under their demands.
   assert.deepEqual(await run(null), {
     outcome: 'returned',
     refusedAt: null,
@@ -2031,4 +2031,99 @@ test('the edges of a Block and of a LexicalEnvironment to existing records are d
       reachedTheWrite: false,
     }])),
   });
+});
+
+test('a default-allocated lexical-environment id taken between RESOLVE and APPLY by another kind or an incompatible environment refuses without leaking id or occupant', async () => {
+  // Build a bundle containing a Block, its CodeArtifact, its LexicalEnvironment (with a binding)
+  // and a holder Object, exported from a source Image.
+  const source = await createRuntime({backend: {mode: 'mock'}});
+  let exported;
+  try {
+    const {images} = source;
+    await images.createImage({id: IMG});
+    await images.putCodeArtifact(IMG, {
+      id: 'code',
+      representation: NEUTRAL_EXPRESSION_V0,
+      content: textValue(JSON.stringify({parameters: 0, body: {op: 'literal', value: integerValue(1)}})),
+    });
+    await images.putLexicalEnvironment(IMG, {id: 'env', bindings: {'b-x': {name: 'x', value: integerValue(1)}}});
+    await images.putBlock(IMG, {id: 'block', code: objectRef(IMG, 'code'), environment: objectRef(IMG, 'env')});
+    await images.putShape(IMG, {id: 'holder-shape', slots: [{id: 'run', name: 'run'}]});
+    await images.putObject(IMG, {id: 'holder', shape: objectRef(IMG, 'holder-shape'), slots: {run: objectRef(IMG, 'block')}});
+    await createProject({images, imageId: IMG, projectId: PROJECT, name: 'app'});
+    await addProjectMember({images, imageId: IMG, projectId: PROJECT, key: 'data/holder', role: 'source', target: objectRef(IMG, 'holder')});
+    exported = await exportProjectFileProjection({images, imageId: IMG, projectId: PROJECT});
+  } finally {
+    await source.close();
+  }
+  const sourceManifest = JSON.parse(exported.files[exported.manifestPath]);
+  const holder = sourceManifest.members.find((member) => member.key === 'data/holder');
+  const payload = JSON.parse(exported.files[holder.entryPath]);
+  const localIds = Object.keys(payload.bundle.records).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+  const allocatedIds = localIds.map((localId, index) => `00000000-0000-4000-8000-00000000010${index}`);
+  const envId = allocatedIds[localIds.findIndex((localId) => payload.localIdToObjectId[localId] === 'env')];
+  assert.ok(envId, 'allocated id for lexical-environment exists');
+
+  const installed = getDefaultCryptoProvider();
+  const run = (raceOccupant) => withFixture(async (runtime, own) => {
+    const files = withBundleMember(own.files, own.manifestPath, {
+      key: 'data/holder',
+      targetObjectId: 'holder',
+      entryPath: 'holder.json',
+      bundle: JSON.stringify({bundle: payload.bundle}),
+    });
+    const member = memberRecord('data/holder');
+    const seen = observe(runtime, owner(read(member), write(member)));
+    let raced = false;
+    const images = new Proxy(seen.images, {
+      get(target, property) {
+        if (property !== 'createRecords' || !raceOccupant) return target[property];
+        return async (...args) => {
+          if (!raced) {
+            raced = true;
+            await raceOccupant(runtime.images);
+          }
+          return await target.createRecords(...args);
+        };
+      },
+    });
+    let next = 0;
+    setDefaultCryptoProvider({...installed, uuid: () => allocatedIds[next++ % allocatedIds.length]});
+    let attempted;
+    try {
+      attempted = await attempt({...seen, images}, files);
+    } finally {
+      setDefaultCryptoProvider(installed);
+    }
+    const storedEnv = await runtime.images.getRecord(IMG, envId);
+    return {
+      outcome: attempted.outcome,
+      cause: attempted.error?.cause === undefined ? null : String(attempted.error.cause),
+      leaksId: attempted.outcome.includes(envId),
+      occupantKind: storedEnv?.kind ?? null,
+    };
+  });
+
+  const expectedRefusal = {
+    outcome: 'ProjectFileProjectionError: Project file projection import refused: an id allocated for a new record came into use '
+      + 'while the import was being applied; the writes made before that are stored',
+    cause: null,
+    leaksId: false,
+  };
+  assert.deepEqual(
+    {
+      control: await run(null),
+      occupiedByOtherKind: await run((images) => images.putObject(IMG, {
+        id: envId, shape: objectRef(IMG, 'victim-shape'), slots: {secret: textValue('occupant')},
+      })),
+      occupiedByIncompatibleEnv: await run((images) => images.putLexicalEnvironment(IMG, {
+        id: envId, bindings: {'other-binding': {name: 'secret-binding', value: integerValue(9)}},
+      })),
+    },
+    {
+      control: {outcome: 'returned', cause: null, leaksId: false, occupantKind: 'lexical-environment'},
+      occupiedByOtherKind: {...expectedRefusal, occupantKind: 'object'},
+      occupiedByIncompatibleEnv: {...expectedRefusal, occupantKind: 'lexical-environment'},
+    },
+  );
 });

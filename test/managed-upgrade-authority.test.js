@@ -450,8 +450,8 @@ function readsWithoutDemand(seen) {
 }
 
 // `observe` wraps the ImageService in a Proxy, so it sees the calls the upgrade makes and not the
-// reads the service makes on itself: `createRecords` reads the record at every candidate id and
-// every record a candidate references. Those reach the backend. This records, into the same
+// reads the service makes on itself: `createRecords` resolves every existing record a candidate's
+// validation references (such as an object's Shape). Those reach the backend. This records, into the same
 // ordered log, every `get` and `scan` of the records of `dst` that reaches the backend, whoever
 // makes it. The methods are replaced ON the backend object, because the service, its locator and
 // its remote resolution each hold their own reference to it. Returns a function that stops it.
@@ -521,17 +521,23 @@ function backendReadsWithoutDemand(seen) {
 
 test('control: the backend recorder sees a read the Image service makes on itself, which the ImageService observer does not', async () => {
   await withWideFixture(async (fixture) => {
+    await fixture.runtime.images.putShape(DST, {id: 'probe-shape', slots: [{id: 'x', name: 'x'}]});
     const seen = observe(fixture.runtime, []);
     const stop = recordBackendReads(fixture.runtime, seen.events);
     try {
-      await seen.images.createRecords(DST, [{kind: 'shape', id: 'probe-shape', slots: [{id: 'x', name: 'x'}]}]);
+      await seen.images.createRecords(DST, [{
+        kind: 'object',
+        id: 'probe-obj',
+        shape: objectRef(DST, 'probe-shape'),
+        slots: {x: textValue('v')},
+      }]);
     } finally {
       stop();
     }
     // The observer saw one call, and no read.
     assert.deepEqual(seen.events.filter((event) => event.kind === 'call').map((event) => event.method), ['createRecords']);
-    // The service read the record at the candidate id before it inserted there.
-    assert.ok(backendReadsOf(seen, 'probe-shape').length > 0, 'the read of the candidate id was not recorded');
+    // The service resolved the existing Shape internally to validate the batch object.
+    assert.ok(backendReadsOf(seen, 'probe-shape').length > 0, 'the internal read of the existing Shape was not recorded');
     // After stop() nothing more is recorded.
     const recorded = seen.events.length;
     await fixture.runtime.images.getRecord(DST, 'probe-shape');
@@ -557,8 +563,13 @@ test('a caller holding exactly the demanded grants upgrades: every record is dem
     assert.deepEqual(backendReadsWithoutDemand(seen), []);
     assert.deepEqual(seen.events.filter((event) => event.kind === 'backend' && event.method === 'scan'), []);
     assert.deepEqual([...seen.calls('listObjects'), ...seen.calls('listRecords')], []);
+    // Insert-only `createRecords` enforces occupancy at commit via `expectedVersion: 0` without
+    // pre-reading candidate ids; it resolves existing referenced Shapes under their earlier demands.
     for (const id of NEW_IDS) {
-      assert.ok(backendReadsOf(seen, id).length > 0, `the Image service read the record at batch id ${id}`);
+      assert.deepEqual(backendReadsOf(seen, id), [], `insert-only createRecords did not pre-read batch id ${id}`);
+    }
+    for (const shapeId of [PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID, PROJECT_INSTALLATION_MEMBER_SHAPE_ID]) {
+      assert.ok(backendReadsOf(seen, shapeId).length > 0, `the Image service resolved existing Shape ${shapeId}`);
     }
 
     // A round is demanded whole before any record of it is read, and the rounds that can hold
