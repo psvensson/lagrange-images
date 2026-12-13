@@ -86,8 +86,24 @@ function projectObjectId(projectId) {
   return `project/${requiredText(projectId, 'projectId')}`;
 }
 
+const MEMBER_SEPARATOR = '/member/';
+
 function projectMemberObjectId(projectId, key) {
-  return `${projectObjectId(projectId)}/member/${requiredText(key, 'member key')}`;
+  return `${projectObjectId(projectId)}${MEMBER_SEPARATOR}${requiredText(key, 'member key')}`;
+}
+
+// A member record id is `project/<projectId>/member/<key>`. A Project id and a key are arbitrary
+// text, so one id can split into the two in more than one way: `project/a/member/b/member/c` is
+// the member `b/member/c` of the Project `a` and also the member `c` of the Project `a/member/b`.
+// True when the id this Project derives for `key` splits in exactly one way, so that it is the
+// member record id of no other Project. A caller that is about to treat a derived id as this
+// Project's own, before the Project links it, asks this first. (Such an id is still the Project
+// object id of a Project named `<projectId>/member/<key>`; nothing here excludes that.)
+function projectMemberKeyIsUnambiguous(projectId, key) {
+  const text = `${requiredText(projectId, 'projectId')}${MEMBER_SEPARATOR}${requiredText(key, 'member key')}`;
+  let occurrences = 0;
+  for (let at = text.indexOf(MEMBER_SEPARATOR); at >= 0; at = text.indexOf(MEMBER_SEPARATOR, at + 1)) occurrences += 1;
+  return occurrences === 1;
 }
 
 const PROJECT_NONE_SHAPE_ID = 'lagrange-project/none-shape/v1';
@@ -449,6 +465,7 @@ export {
   authorizedReadProjectDescriptor,
   authorizedRenameProject,
   createProject,
+  projectMemberKeyIsUnambiguous,
   projectMemberObjectId,
   projectObjectId,
   readProjectDescriptor,
