@@ -1,4 +1,4 @@
-import {canonicalRecordJson} from '../graph/ensure-records.js';
+import {canonicalRecordJson, createObject} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
 import {VALUE_KIND, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {defineMethodsFromSource} from './smalltalk-instance-variables.js';
@@ -322,11 +322,11 @@ async function publishGlobal({images, imageId, name, bindingId, value, namespace
 
 // Publication for an installer that decided from an earlier observation that `name` was unbound.
 // It creates and never adopts: a name that has since been bound is a conflict, and the binding
-// record is inserted (`expectedVersion: 0`), so a record another writer created under the same id
-// is a conflict at the backend rather than a value to overwrite. The mapping write is conditional
-// on the namespace version read here, as in `publishGlobal`. Returns the version of the binding
-// record it created, for `rebindGlobalAt`. A conflict after the binding record was inserted leaves
-// that record unmapped.
+// record is inserted through the record-admission owner (`createObject` -> `expectedVersion: 0`),
+// so a record another writer created under the same id is a `SmalltalkGlobalConflictError` rather
+// than a value to adopt or overwrite. The mapping write is conditional on the namespace version
+// read here, as in `publishGlobal`. Returns the version of the binding record it created, for
+// `rebindGlobalAt`. A conflict after the binding record was inserted leaves that record unmapped.
 async function publishNewGlobal({images, imageId, name, bindingId, value, namespaceId = NAMESPACE_OBJECT_ID}) {
   requiredText(name, 'global name');
   requiredText(bindingId, 'global binding id');
@@ -335,13 +335,15 @@ async function publishNewGlobal({images, imageId, name, bindingId, value, namesp
   if (mapped) {
     throw new SmalltalkGlobalConflictError(name, `was bound to ${mapped.objectId} after it was observed unbound`);
   }
-  const stored = await images.putObject(imageId, {
+  const stored = await createObject(images, imageId, {
     id: bindingId,
     shape: objectRef(imageId, GLOBAL_BINDING_SHAPE_ID),
     behavior: objectRef(imageId, GLOBAL_BINDING_CLASS_ID),
     slots: {[GLOBAL_BINDING_VALUE_SLOT]: value},
     metadata: {},
-  }, {expectedVersion: 0});
+  }, {
+    conflict: () => new SmalltalkGlobalConflictError(name, `binding record ${bindingId} already exists`),
+  });
   const entries = new Map(namespace.entries);
   entries.set(name, objectRef(imageId, bindingId));
   await writeMapping({images, imageId, namespace, entries});

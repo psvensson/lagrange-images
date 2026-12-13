@@ -199,6 +199,18 @@ async function ensureLexicalEnvironment(images, imageId, desired, {conflict = de
   });
 }
 
+// Insert-only admission at a derived id that never adopts an existing record: absent -> insert
+// (`expectedVersion: 0`), already present or lost CAS -> conflict. Used when the caller planned
+// against an earlier observation where the record had to be new (ADR 0111 decision 6).
+async function createObject(images, imageId, desired, {conflict = defaultConflict} = {}) {
+  try {
+    return await images.putObject(imageId, desired, {expectedVersion: 0});
+  } catch (error) {
+    if (error?.name === 'VersionConflictError') throw conflict('object', imageId, desired.id);
+    throw error;
+  }
+}
+
 // ADR 0060. Object promotion writes at a derived id, so a retry after a lost acknowledgement
 // converges on the same durable object rather than minting a second identity for one transient one.
 async function ensureObject(images, imageId, desired, {conflict = defaultConflict, seed = false} = {}) {
@@ -266,6 +278,7 @@ export {
   blockProjection,
   canonicalRecordJson,
   codeArtifactProjection,
+  createObject,
   ensureBlock,
   ensureCodeArtifact,
   ensureCodeArtifacts,
