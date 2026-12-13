@@ -24,6 +24,7 @@ import {
   projectObjectId,
   textValue,
 } from '../src/runtime.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../src/callable/image-creation-binding.js';
 import {inspect} from 'node:util';
 import {failingAt, withMutatingCalls, withTransaction} from './support/backend-transaction-probe.js';
 
@@ -41,6 +42,7 @@ const PROJECT = 'app';
 
 const read = (imageId, objectId) => ({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)});
 const write = (imageId, objectId) => ({operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, objectId)});
+const edgeWrite = (imageId, objectId) => ({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, objectId)});
 const history = (imageId) => ({operation: IMAGE_HISTORY_READ_OPERATION, resource: imageResource(imageId)});
 const head = (name) => branchObjectId(name);
 const sameGrant = (a, b) => a.operation === b.operation && a.resource === b.resource;
@@ -225,7 +227,8 @@ const MERGE_READS = [
   history(MAIN),
 ];
 const MERGE_RECORD_WRITES = [write(MAIN, 'change'), write(MAIN, 'drop'), write(MAIN, 'fresh'), write(MAIN, 'local')];
-const MERGE_GRANTS = [...MERGE_READS, write(MAIN, head('main')), ...MERGE_RECORD_WRITES];
+const MERGE_EDGE_WRITES = [edgeWrite(MAIN, 'note-shape')];
+const MERGE_GRANTS = [...MERGE_READS, write(MAIN, head('main')), ...MERGE_RECORD_WRITES, ...MERGE_EDGE_WRITES];
 
 async function targetState(runtime) {
   const {images} = runtime;
@@ -380,9 +383,9 @@ test('a granted merge demands every write before its first mutation and applies 
     const seen = observe(runtime, MERGE_GRANTS);
     const result = await merge(seen);
     assert.equal(result.applied, true);
-    assert.deepEqual(seen.demands(), [...MERGE_READS, write(MAIN, head('main')), ...MERGE_RECORD_WRITES]);
+    assert.deepEqual(seen.demands(), [...MERGE_READS, write(MAIN, head('main')), ...MERGE_RECORD_WRITES, ...MERGE_EDGE_WRITES]);
     seen.assertDemandsPrecede([OBJECT_READ_OPERATION, IMAGE_HISTORY_READ_OPERATION]);
-    seen.assertDemandsPrecede([OBJECT_WRITE_OPERATION], {mutatingOnly: true});
+    seen.assertDemandsPrecede([OBJECT_WRITE_OPERATION, OBJECT_EDGE_WRITE_OPERATION], {mutatingOnly: true});
     // One publication, naming the records it changes and the target branch head, each demanded.
     assert.deepEqual(
       seen.mutations().map(({method, ids}) => ({method, ids})),
@@ -464,7 +467,7 @@ test('a source branch that advances during authorization does not broaden the me
     assert.equal(concurrent.fired, true, 'the source advanced after the plan was authorized');
     assert.equal(result.applied, true);
     assert.equal(await images.getObject(MAIN, 'late'), null, 'only the authorized plan was applied');
-    assert.deepEqual(seen.demands(), [...MERGE_READS, write(MAIN, head('main')), ...MERGE_RECORD_WRITES]);
+    assert.deepEqual(seen.demands(), [...MERGE_READS, write(MAIN, head('main')), ...MERGE_RECORD_WRITES, ...MERGE_EDGE_WRITES]);
   });
 });
 

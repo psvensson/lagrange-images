@@ -24,8 +24,14 @@ import {
   textValue,
   upgradeManagedProjectRelease,
 } from '../src/runtime.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../src/callable/image-creation-binding.js';
 import {records} from '../src/image/storage-layout.js';
-import {observeRecordsInDemandRounds} from '../src/project/object-demands.js';
+import {
+  PROJECT_MATERIALIZE_OPERATION,
+  observeRecordsInDemandRounds,
+  parseProjectMaterializeResource,
+  projectMaterializeResource,
+} from '../src/project/object-demands.js';
 import {countingCrypto, mintingCrypto} from './support/managed-upgrade-grants.js';
 
 // Witnesses for bead lagrange-images-awai (ADR 0113). Before the repair the authorized
@@ -46,6 +52,16 @@ const INSTALLER_NOTE = 'installer-note-for-a1';
 
 const write = (imageId, objectId) => ({operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, objectId)});
 const readOf = (imageId, objectId) => ({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)});
+const edgeWriteOf = (imageId, objectId) => ({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, objectId)});
+const materializeOf = (imageId, projectId, kind, representation = null) => ({
+  operation: PROJECT_MATERIALIZE_OPERATION,
+  resource: projectMaterializeResource(
+    imageId,
+    projectId,
+    kind,
+    kind === 'code-artifact' ? {representation} : {},
+  ),
+});
 const HEAD_A = installationHeadObjectId(A);
 const HEAD_B = installationHeadObjectId(B);
 
@@ -113,9 +129,13 @@ async function withFixture(body) {
       images, targetImageId: DST, release: a1.release, material: a1.material, provenance: {note: INSTALLER_NOTE},
     });
     await installManagedProjectRelease({images, targetImageId: DST, release: b1.release, material: b1.material});
+    const a = await installationRecords(images, A);
+    const cfgTargetId = a.state.installation.members.find((m) => m.key === 'app/config').target.objectId;
+    const cfgShapeId = (await images.getRecord(DST, cfgTargetId)).shape.objectId;
     const fixture = {
       runtime, a1, a2, b1,
-      a: await installationRecords(images, A),
+      a,
+      cfgShapeId,
       b: await installationRecords(images, B),
       historyLength: (await images.history(DST)).length,
     };
@@ -127,7 +147,9 @@ async function withFixture(body) {
 
 const idsOf = (arg) => {
   if (typeof arg === 'string') return [arg];
-  if (Array.isArray(arg)) return arg.map((entry) => entry?.id);
+  if (Array.isArray(arg)) {
+    return arg.map((entry) => entry?.id ?? entry?.insert?.id ?? entry?.update?.id ?? entry?.remove);
+  }
   return arg && typeof arg === 'object' ? [arg.id] : [];
 };
 const isMutation = (method) => !/^(get|list|history|frontier|requireRecordKind)/.test(method);
@@ -383,9 +405,13 @@ async function withWideFixture(body) {
       images, targetImageId: DST, release: a1.release, material: a1.material, provenance: {note: INSTALLER_NOTE},
     });
     await installManagedProjectRelease({images, targetImageId: DST, release: b1.release, material: b1.material});
+    const a = await installationRecords(images, A);
+    const cfgTargetId = a.state.installation.members.find((m) => m.key === 'app/config').target.objectId;
+    const cfgShapeId = (await images.getRecord(DST, cfgTargetId)).shape.objectId;
     const fixture = {
       runtime, a1, a2, b1,
-      a: await installationRecords(images, A),
+      a,
+      cfgShapeId,
       b: await installationRecords(images, B),
       historyLength: (await images.history(DST)).length,
     };
@@ -425,6 +451,15 @@ function roundsOfUpgrade(fixture, newIds = NEW_IDS) {
     {name: 'the records the targets reference', ids: referenced, demands: reads(referenced)},
     {name: 'the batch, for reading', ids: batch, demands: reads(batch)},
     {name: 'the batch, for writing', ids: batch, demands: batch.map((id) => write(DST, id))},
+    {name: 'the new edges onto reused existing records', ids: [fixture.cfgShapeId], demands: [edgeWriteOf(DST, fixture.cfgShapeId)]},
+    {
+      name: 'the freshly materialized record kinds',
+      ids: [],
+      demands: [
+        materializeOf(DST, A, 'code-artifact', 'common-lisp-source/v1'),
+        materializeOf(DST, A, 'object'),
+      ],
+    },
   ];
 }
 const demandsOfUpgrade = (fixture, newIds) => roundsOfUpgrade(fixture, newIds).flatMap((round) => round.demands);
@@ -563,10 +598,10 @@ test('a caller holding exactly the demanded grants upgrades: every record is dem
     assert.deepEqual(backendReadsWithoutDemand(seen), []);
     assert.deepEqual(seen.events.filter((event) => event.kind === 'backend' && event.method === 'scan'), []);
     assert.deepEqual([...seen.calls('listObjects'), ...seen.calls('listRecords')], []);
-    // Insert-only `createRecords` enforces occupancy at commit via `expectedVersion: 0` without
-    // pre-reading candidate ids; it resolves existing referenced Shapes under their earlier demands.
+    // `publishRecordChangesAtFrontier` reads each candidate batch id (and existing referenced
+    // Shapes) at the backend during staging, strictly AFTER their `object/read` demands above.
     for (const id of NEW_IDS) {
-      assert.deepEqual(backendReadsOf(seen, id), [], `insert-only createRecords did not pre-read batch id ${id}`);
+      assert.ok(backendReadsOf(seen, id).length > 0, `publishRecordChangesAtFrontier checked occupancy of batch id ${id}`);
     }
     for (const shapeId of [PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID, PROJECT_INSTALLATION_MEMBER_SHAPE_ID]) {
       assert.ok(backendReadsOf(seen, shapeId).length > 0, `the Image service resolved existing Shape ${shapeId}`);
@@ -583,9 +618,9 @@ test('a caller holding exactly the demanded grants upgrades: every record is dem
       assert.ok(lastDemand < firstRead, `${round.name}: every demand of the round precedes its first read`);
     }
     assert.deepEqual(
-      rounds.map((round) => round.ids.length),
-      [1, 1, 1, 2, 3, 2, 4, 6, 6],
-      'the member-record round, both closure rounds and the batch hold several records',
+      rounds.map((round) => round.demands.length),
+      [1, 1, 1, 2, 3, 2, 4, 6, 6, 1, 2],
+      'the member-record round, both closure rounds, the batch, edge-write, and materializations hold their exact demands',
     );
 
     // The reuse discovery and the import preparation read the observed closure, not the Image:
@@ -595,12 +630,11 @@ test('a caller holding exactly the demanded grants upgrades: every record is dem
       assert.equal(reads.length, 1, `closure record ${id} is read from the Image once`);
     }
 
-    // The writes are one batch and the head. The list demanded is the list written (the batch
-    // is in minting order, the demands in canonical order), and no demand comes after the first
-    // write.
-    assert.deepEqual(mutationsOf(seen), ['createRecords', 'putObject']);
-    assert.deepEqual(seen.calls('createRecords').map((call) => call.ids), [NEW_IDS]);
-    assert.deepEqual(seen.calls('putObject').map((call) => call.ids), [[HEAD_A]]);
+    // The writes are ONE atomic `publishRecordChangesAtFrontier` publication holding the batch
+    // AND the head update. The list demanded is the list written (the batch is in minting order,
+    // the demands in canonical order), and no demand comes after the first write.
+    assert.deepEqual(mutationsOf(seen), ['publishRecordChangesAtFrontier']);
+    assert.deepEqual(seen.calls('publishRecordChangesAtFrontier').map((call) => call.ids), [[...NEW_IDS, HEAD_A]]);
     const firstWrite = seen.events.findIndex((event) => event.kind === 'call' && isMutation(event.method));
     assert.deepEqual(seen.events.slice(firstWrite).filter((event) => event.kind === 'demand'), []);
 
@@ -615,8 +649,16 @@ test('one missing grant refuses the whole upgrade: the refused record is not rea
     await withWideFixture(async (fixture) => {
       const expected = demandsOfUpgrade(fixture);
       const refused = expected[missing];
-      const refusedId = parseObjectResource(refused.resource).objectId;
-      const label = `without ${refused.operation} on ${DST}/${refusedId} (demand ${missing + 1} of ${count})`;
+      const refusedTarget = refused.operation === PROJECT_MATERIALIZE_OPERATION
+        ? (() => {
+            const parsed = parseProjectMaterializeResource(refused.resource);
+            return `${parsed.imageId}/${parsed.projectId}/${parsed.kind}${parsed.representation ? `/${parsed.representation}` : ''}`;
+          })()
+        : `${DST}/${parseObjectResource(refused.resource).objectId}`;
+      const refusedId = refused.operation === PROJECT_MATERIALIZE_OPERATION
+        ? null
+        : parseObjectResource(refused.resource).objectId;
+      const label = `without ${refused.operation} on ${refusedTarget} (demand ${missing + 1} of ${count})`;
       const seen = observe(fixture.runtime, expected.filter((demand, index) => index !== missing));
       const outcome = await upgradeRecorded(seen, fixture, {crypto: mintingCrypto(NEW_IDS)});
       assert.equal(outcome.error?.name, 'AuthorityError', label);
@@ -666,7 +708,7 @@ test('a caller that may write an occupied id but not read it is refused before t
     const outcome = await upgradeRecorded(seen, fixture, {crypto: mintingCrypto(ids)});
     assert.equal(outcome.error?.name, 'VersionConflictError', `${outcome.error?.name}: ${outcome.error?.message}`);
     assert.deepEqual(backendReadsWithoutDemand(seen), []);
-    assert.deepEqual(mutationsOf(seen), ['createRecords']);
+    assert.deepEqual(mutationsOf(seen), ['publishRecordChangesAtFrontier']);
     assert.equal((await fixture.runtime.images.history(DST)).length, fixture.historyLength);
   });
 });
@@ -726,9 +768,9 @@ test('a missing installation Shape is refused, not created, by the authorized up
   });
 });
 
-// The upgrade publishes in two steps: one batch of new records, then the head. When another
-// upgrade moves the head in between, the batch has already been written (unreachable from the
-// head) and the seam reads the winner's installation to answer. That read is under demands too.
+// The upgrade publishes atomically in ONE `publishRecordChangesAtFrontier` call. When another
+// upgrade moves the head before publication, ZERO records of the losing batch are written, and
+// the seam re-reads the winner's installation under demands to answer.
 test('a head that moved during the upgrade is re-read under demands: the winner\'s snapshot is demanded before it is read', async () => {
   await withWideFixture(async (fixture) => {
     const expected = demandsOfUpgrade(fixture);
@@ -736,7 +778,7 @@ test('a head that moved during the upgrade is re-read under demands: the winner\
     let raced = false;
     const images = new Proxy(seen.images, {
       get(target, property) {
-        if (property !== 'putObject') return target[property];
+        if (property !== 'publishRecordChangesAtFrontier') return target[property];
         return async (...args) => {
           if (!raced) {
             raced = true;
@@ -748,7 +790,7 @@ test('a head that moved during the upgrade is re-read under demands: the winner\
               crypto: countingCrypto('winner'),
             });
           }
-          return await target.putObject(...args);
+          return await target.publishRecordChangesAtFrontier(...args);
         };
       },
     });
@@ -761,6 +803,10 @@ test('a head that moved during the upgrade is re-read under demands: the winner\
     assert.deepEqual(demandsOf(seen), [...expected, readOf(DST, winner.snapshotId)]);
     assert.deepEqual(seen.events.filter((event) => event.kind === 'call' && event.ids.includes(winner.snapshotId)), []);
     assert.ok(!told(outcome).includes(fixture.a2.release.releaseId));
+    // Atomicity: ZERO records of the losing batch landed in storage.
+    for (const id of NEW_IDS) {
+      assert.equal((await fixture.runtime.images.getRecord(DST, id)) ?? null, null, `losing batch record ${id} was not written`);
+    }
   });
 });
 

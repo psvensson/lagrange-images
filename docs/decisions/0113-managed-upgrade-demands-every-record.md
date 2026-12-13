@@ -227,3 +227,51 @@ to be known whole before it is demanded. A snapshot that is corrupt in two ways 
 member reference after a member record that is itself missing or malformed) is now reported as
 the malformed reference, where it was reported as the earlier member record. Both are
 `ProjectInstallationStateError`. A well-formed installation is read exactly as before.
+
+## Amendment (2026-12-13, bead `lagrange-images-a3hj`): `object/edge-write`, `project/materialize`, and single atomic `publishRecordChangesAtFrontier` publication
+
+This amendment closes the remaining edge-write, creation-admission, and atomicity gaps in
+`upgradeManagedProjectReleaseInternal` and `authorizedUpgradeManagedProjectRelease`
+(`src/project/managed-installation.js`):
+
+1. **Frontier observation before any read.** `upgradeManagedProjectReleaseInternal` captures
+   `expectedFrontier = await images.frontier(targetImageId)` BEFORE reading the installation head,
+   snapshot, member records, installation Shapes, or reused member target closures. Any concurrent
+   mutation to `targetImageId` (including a reused installed record or the installation head)
+   between observation and publication is refused atomically with zero records written.
+2. **`object/edge-write` on every non-fresh, non-exempt edge target (step 9).** After steps 1–8
+   and before APPLY, every reference held by the planned batch (`plan.recordInputs`, new member
+   records, and new snapshot) is enumerated through the single canonical owner
+   `addedReferencesOfRecord` / `positionedReferencesOfRecord` (`src/graph/references.js`) and
+   classified:
+   - unpinned local references to fresh records inserted in THIS SAME atomic publication -> exempt
+     (only when committed atomically in the same publication and independently admitted by
+     `project/materialize`);
+   - fixed installation-representation Shapes (`PROJECT_INSTALLATION_MEMBER_SHAPE_ID` and
+     `PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID` in their exact `['shape']` position on installation
+     records ONLY; the installation head keeps its existing `PROJECT_INSTALLATION_HEAD_SHAPE_ID`)
+     -> infrastructure exempt (unsteerable);
+   - a kept member key pointing to the EXACT same target it already held in the current
+     installation (`['slot', 'installation-member-target']` position ONLY) -> unchanged
+     relationship, exempt;
+   - every other reference to an existing record (including new imported records referencing reused
+     installed records in all 11 reference positions, a new member key pointing into a reused
+     closure, or a kept member key whose target changed) -> demands `object/edge-write`
+     (`OBJECT_EDGE_WRITE_OPERATION`) in canonical `(imageId, objectId)` order via
+     `requireObjectsInCanonicalOrder` before APPLY.
+3. **`project/materialize` on every freshly created record kind/representation (step 10).** Before
+   APPLY, every freshly created record in the batch (Shapes, Objects, CodeArtifacts with exact
+   `representation`, LexicalEnvironments, Blocks, plus new member and snapshot Objects) is
+   admitted via `requireProjectMaterializations` (`project/materialize` on
+   `(targetImageId, projectId, kind[, representation])`) in canonical order.
+4. **Single atomic publication.** Both `upgradeManagedProjectRelease` and
+   `authorizedUpgradeManagedProjectRelease` now publish ALL fresh batch records (`{insert}`) PLUS
+   the installation head update (`{update, expectedVersion: existingState.headVersion}`) in ONE
+   atomic `GraphImageService.publishRecordChangesAtFrontier(targetImageId, changes, expectedFrontier)`
+   call (ADR 0109). There is no second `putObject` transaction and no orphaned batch on head race,
+   stale reused record, or mid-transaction backend failure. For authorized callers, non-conflict
+   publication failures (`RecordPublicationNotCommittedError`,
+   `RecordPublicationOutcomeUnknownError`) are re-raised without backend `cause` text.
+
+Proven by `test/managed-upgrade-edge-authority.test.js`, `test/managed-upgrade-authority.test.js`,
+`test/managed-project-upgrade.test.js`, and `test/project-identity-allocation-authority.test.js`.

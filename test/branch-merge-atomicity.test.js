@@ -359,7 +359,12 @@ for (const [backendName, create] of BACKENDS) {
       const result = await run;
       assert.equal(result.applied, true);
       assert.equal(announced.length, 1, 'beforeApply was called once');
-      assert.deepEqual(plain(announced[0]), {writeIds: ['change', 'fresh', 'local'], removeIds: ['drop'], foreignReads: []});
+      assert.deepEqual(plain(announced[0]), {
+        writeIds: ['change', 'fresh', 'local'],
+        removeIds: ['drop'],
+        foreignReads: [],
+        edgeWriteTargets: [{imageId: MAIN, objectId: 'note-shape'}],
+      });
       assert.equal(seen.calls.length, 1, 'one publication');
       const [{imageId, changes, expectedFrontier}] = seen.calls;
       assert.equal(imageId, MAIN);

@@ -6,6 +6,7 @@ import {
   imageResource,
   objectResource,
 } from '../authority/object-resource.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../callable/image-creation-binding.js';
 import {
   advanceBranch,
   branchObjectId,
@@ -479,13 +480,17 @@ async function authorizedMergeBranches({
   // names its Shape, a dependency, a parent, its code or its environment in a THIRD Image makes
   // the write read that record too, so it is demanded first: one refusal, whatever that Image
   // holds, and nothing read from it (bead lagrange-images-36l5).
-  const authorizeWrites = ({writeIds, removeIds, foreignReads}) => {
+  // Every new or position-moved edge to a record not freshly created in this same atomic
+  // publication needs `object/edge-write` on its target before the first mutation (bead
+  // lagrange-images-rm0h).
+  const authorizeWrites = ({writeIds, removeIds, foreignReads, edgeWriteTargets}) => {
     requireObjects(require, OBJECT_READ_OPERATION, foreignReads);
     requireObjects(
       require,
       OBJECT_WRITE_OPERATION,
       [...writeIds, ...removeIds].map((objectId) => ({imageId, objectId})),
     );
+    requireObjects(require, OBJECT_EDGE_WRITE_OPERATION, edgeWriteTargets);
   };
 
   try {

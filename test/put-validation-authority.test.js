@@ -10,6 +10,7 @@ import {
   objectResource,
   textValue,
 } from '../src/runtime.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../src/callable/image-creation-binding.js';
 import {resolvedReferencesOfRecord} from '../src/graph/references.js';
 
 // Witness for bead lagrange-images-36l5. Record put validation resolves a record's Shape ref in
@@ -212,10 +213,11 @@ test('the refusal is an AuthorityError naming the foreign Shape, made before any
   assert.deepEqual(seen.foreignReads(), []);
 });
 
-test('a caller that also holds object/read on the foreign Shape has it demanded before it is read, and merges', async () => {
+test('a caller that also holds object/read and object/edge-write on the foreign Shape has it demanded before it is read, and merges', async () => {
   const grants = [
     ...await legitimateDemands(),
     {operation: 'object/read', resource: objectResource(FOREIGN, FOREIGN_SHAPE)},
+    {operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(FOREIGN, FOREIGN_SHAPE)},
   ];
   await withFixture(async (images) => {
     await images.createImage({id: FOREIGN});
