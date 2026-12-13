@@ -14,10 +14,9 @@ import {
   mergeBranches,
 } from '../graph/branches.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
-import {rehomeRecordToImage} from '../graph/merge.js';
 import {RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError} from '../image/graph-image-service.js';
 import {parseObjectVersionToken} from '../object/version-token.js';
-import {isObjectRef} from '../value/index.js';
+import {isObjectRef, objectRef} from '../value/index.js';
 import {diffProjectDescriptors} from './diff.js';
 import {mergeProjectDescriptors} from './merge.js';
 import {normalizeProjectDescriptor} from './model.js';
@@ -250,6 +249,26 @@ async function authorizedAdvanceBranch({
   });
 }
 
+function rehomeProjectDescriptorToImage(descriptor, fromImageId, targetImageId) {
+  if (!fromImageId || !targetImageId || fromImageId === targetImageId) {
+    return descriptor;
+  }
+  const rehomeRef = (ref) => (
+    isObjectRef(ref) && ref.imageId === fromImageId ? objectRef(targetImageId, ref.objectId) : ref
+  );
+  return normalizeProjectDescriptor({
+    format: descriptor.format,
+    projectId: descriptor.projectId,
+    name: descriptor.name,
+    namespace: descriptor.namespace ? rehomeRef(descriptor.namespace) : null,
+    members: descriptor.members.map((member) => ({
+      key: member.key,
+      role: member.role,
+      target: rehomeRef(member.target),
+    })),
+  });
+}
+
 async function diffProjectBranches({
   images,
   imageId,
@@ -286,13 +305,14 @@ async function diffProjectBranches({
     }),
   ]);
 
-  const rightRecords =
-    rightImageId !== imageId
-      ? rawRightRecords.map((rec) => rehomeRecordToImage(rec, rightImageId, imageId))
-      : rawRightRecords;
-
   const leftDescriptor = assembleProjectDescriptorFromRecords(leftRecords, projectId);
-  const rightDescriptor = assembleProjectDescriptorFromRecords(rightRecords, projectId);
+  // Assemble BEFORE rehoming so a planted cross-Image member ref in `rightImageId`
+  // is refused against `rightImageId` rather than masked by rehoming to `imageId`.
+  const assembledRightDescriptor = assembleProjectDescriptorFromRecords(rawRightRecords, projectId);
+  const rightDescriptor =
+    rightImageId !== imageId
+      ? rehomeProjectDescriptorToImage(assembledRightDescriptor, rightImageId, imageId)
+      : assembledRightDescriptor;
   const diff = diffProjectDescriptors(leftDescriptor, rightDescriptor);
 
   const memberChanges = [

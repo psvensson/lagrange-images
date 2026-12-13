@@ -10,10 +10,12 @@ import {
   authorizedReadProjectDescriptor,
   authorizedUpgradeManagedProjectRelease,
   captureCurrentGraphProjectRelease,
+  createBranch,
   createDeploymentProfile,
   createProject,
   createRuntime,
   diffProjectAtFrontiers,
+  diffProjectBranches,
   installManagedProjectRelease,
   installationHeadObjectId,
   isInstallationOwnedObjectId,
@@ -138,8 +140,100 @@ test('ij3q predicates: projectMemberKeyIsUnambiguous and isProjectMemberObjectId
   assert.equal(isProjectMemberObjectId('app', 'project/app/member/x/member/y'), false);
   assert.equal(isProjectMemberObjectId('app/member/sub', 'project/app/member/sub/member/k'), false);
 
+  assert.throws(() => projectObjectId('app/member/sub'), TypeError);
   assert.throws(() => projectMemberObjectId('app', 'x/member/y'), TypeError);
   assert.throws(() => projectMemberObjectId('app/member/sub', 'k'), TypeError);
+});
+
+test('ij3q witness: createProject refuses projectId containing "/member/" before any write so it cannot collide with another Project member id', async () => {
+  await withRuntime(async (runtime) => {
+    await runtime.images.createImage({id: 'img'});
+    const historyBefore = (await runtime.images.history('img')).length;
+    await assert.rejects(
+      createProject({images: runtime.images, imageId: 'img', projectId: 'a/member/b', name: 'Colliding'}),
+      TypeError,
+    );
+    assert.equal((await runtime.images.history('img')).length, historyBefore, 'no writes (not even Shapes) on invalid projectId');
+    assert.equal((await runtime.images.getRecord('img', 'project/a/member/b')) ?? null, null);
+
+    // Positive control: a projectId with ordinary slashes (no "/member/") succeeds cleanly.
+    const validRef = await createProject({images: runtime.images, imageId: 'img', projectId: 'org/team/app', name: 'ValidSlash'});
+    assert.equal(validRef.objectId, 'project/org/team/app');
+  });
+});
+
+test('ij3q witness: diffProjectBranches refuses a planted cross-Image member ref in rightImageId rather than masking it by pre-assembly rehoming', async () => {
+  await withRuntime(async (runtime) => {
+    const images = runtime.images;
+    await images.createImage({id: 'img-a'});
+    await images.createImage({id: 'img-b'});
+    for (const img of ['img-a', 'img-b']) {
+      await images.putCodeArtifact(img, {
+        id: 'main-art',
+        languageId: 'common-lisp',
+        representation: 'common-lisp/source-v0',
+        content: textValue('(defun main () 1)'),
+      });
+      await createProject({images, imageId: img, projectId: 'app', name: 'App'});
+      await addProjectMember({
+        images,
+        imageId: img,
+        projectId: 'app',
+        key: 'code/main',
+        role: 'source',
+        target: objectRef(img, 'main-art'),
+      });
+      await createBranch({images, imageId: img, name: 'main'});
+    }
+
+    // Positive control: clean cross-Image branch diff succeeds with targets rehomed cleanly.
+    const cleanDiff = await diffProjectBranches({
+      images,
+      imageId: 'img-a',
+      projectId: 'app',
+      leftBranch: 'main',
+      rightBranch: 'main',
+      rightImageId: 'img-b',
+    });
+    assert.deepEqual(cleanDiff.memberChanges, []);
+
+    // Plant a member record at `project/app/member/sneak` in `img-b` AND link it in `img-b`'s
+    // Project object via a cross-Image ref pointing to `img-a`! Pre-assembly rehoming from
+    // `img-b` -> `img-a` would rewrite `project.imageId` to `img-a` and mask the mismatch.
+    await images.putObject('img-b', {
+      id: 'project/app/member/sneak',
+      shape: objectRef('img-b', PROJECT_MEMBER_SHAPE_ID),
+      behavior: null,
+      slots: {
+        'project-member-key': textValue('sneak'),
+        'project-member-role': textValue('source'),
+        'project-member-target': objectRef('img-b', 'main-art'),
+      },
+      metadata: {},
+    });
+    const rightProject = await images.getObject('img-b', projectObjectId('app'));
+    await images.putObject('img-b', {
+      id: rightProject.id,
+      shape: rightProject.shape,
+      behavior: null,
+      slots: rightProject.slots,
+      indexed: [...rightProject.indexed, objectRef('img-a', 'project/app/member/sneak')],
+      metadata: rightProject.metadata,
+    }, {expectedVersion: rightProject._version});
+    await createBranch({images, imageId: 'img-b', name: 'tampered'});
+
+    await assert.rejects(
+      diffProjectBranches({
+        images,
+        imageId: 'img-a',
+        projectId: 'app',
+        leftBranch: 'main',
+        rightBranch: 'tampered',
+        rightImageId: 'img-b',
+      }),
+      TypeError,
+    );
+  });
 });
 
 async function seedProjectWithPlantedIndexedRef(runtime, plantedRef) {
@@ -449,6 +543,18 @@ const reservedUpgradePayloads = [
     ids: ['safe-1', 'safe-2', 'safe-3', 'smalltalk/kernel/v1'],
   },
   {
+    name: 'Smalltalk block protocol singleton id as snapshot id',
+    ids: ['safe-1', 'safe-2', 'safe-3', 'smalltalk-block-protocol/v1'],
+  },
+  {
+    name: 'Cuis export package Shape id as bundle record id',
+    ids: ['cuis-export/package-shape/v1', 'safe-2', 'safe-3', 'safe-4'],
+  },
+  {
+    name: 'Cuis class derived id as bundle record id',
+    ids: ['cuis-class/Demo/Widget', 'safe-2', 'safe-3', 'safe-4'],
+  },
+  {
     name: 'branch head reserved id as bundle record id',
     ids: ['lagrange-branch/head/abc', 'safe-2', 'safe-3', 'safe-4'],
   },
@@ -650,7 +756,18 @@ test('1q19 freshness: duplicate ids within one allocator session or across bundl
 });
 
 test('1q19 reserved namespaces & Unicode validity: every reserved prefix and ill-formed text is refused', () => {
-  assert.ok(RESERVED_ALLOCATION_ID_PREFIXES.length >= 9);
+  assert.ok(RESERVED_ALLOCATION_ID_PREFIXES.length >= 17);
+  for (const specific of [
+    'smalltalk-block-protocol/v1',
+    'cuis-export/package-shape/v1',
+    'cuis-package/Cuis-Base',
+    'cuis-class/Cuis-Base/Object',
+    'cuis-method/Cuis-Base/Object/instance/yourself',
+    'cuis-initializer/Demo/App/initialize',
+  ]) {
+    assert.equal(isReservedAllocatedRecordId(specific), true, `expected ${specific} to be reserved`);
+    assert.throws(() => assertUnreservedAllocatedRecordId(specific), TypeError);
+  }
   for (const prefix of RESERVED_ALLOCATION_ID_PREFIXES) {
     const candidate = `${prefix}probe`;
     assert.equal(isReservedAllocatedRecordId(candidate), true, `expected ${candidate} to be reserved`);

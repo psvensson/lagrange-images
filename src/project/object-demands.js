@@ -95,8 +95,14 @@ const RESERVED_ALLOCATION_ID_PREFIXES = Object.freeze([
   'smalltalk/',
   'smalltalk-kernel/',
   'smalltalk-global-namespace/',
+  'smalltalk-block-protocol/',
   'smalltalk-block-unwind-protocol/',
   'common-lisp/',
+  'cuis-export/',
+  'cuis-package/',
+  'cuis-class/',
+  'cuis-method/',
+  'cuis-initializer/',
   '~runtime/transient/',
 ]);
 

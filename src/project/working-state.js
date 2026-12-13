@@ -82,11 +82,15 @@ function requiredText(value, label) {
   return value;
 }
 
-function projectObjectId(projectId) {
-  return `project/${requiredText(projectId, 'projectId')}`;
-}
-
 const PROJECT_MEMBER_SEGMENT = '/member/';
+
+function projectObjectId(projectId) {
+  const validProjectId = requiredText(projectId, 'projectId');
+  if (validProjectId.includes(PROJECT_MEMBER_SEGMENT)) {
+    throw new TypeError('projectId must not contain "/member/"');
+  }
+  return `project/${validProjectId}`;
+}
 
 // True iff `projectId` and `key` are non-empty strings whose joined
 // `${projectId}/member/${key}` contains `/member/` exactly once, so the derived
@@ -104,10 +108,15 @@ function projectMemberKeyIsUnambiguous(projectId, key) {
 // exclusively to `projectId` (`project/<projectId>/member/<key>` with non-empty
 // `key` and `/member/` occurring exactly once after `project/`).
 function isProjectMemberObjectId(projectId, objectId) {
-  if (typeof projectId !== 'string' || projectId.length === 0 || typeof objectId !== 'string') {
+  if (
+    typeof projectId !== 'string'
+    || projectId.length === 0
+    || projectId.includes(PROJECT_MEMBER_SEGMENT)
+    || typeof objectId !== 'string'
+  ) {
     return false;
   }
-  const prefix = `${projectObjectId(projectId)}${PROJECT_MEMBER_SEGMENT}`;
+  const prefix = `project/${projectId}${PROJECT_MEMBER_SEGMENT}`;
   if (!objectId.startsWith(prefix)) return false;
   const key = objectId.slice(prefix.length);
   if (key.length === 0) return false;
@@ -173,9 +182,8 @@ async function createProject({images, imageId, projectId, name, namespace = null
   requiredText(projectId, 'projectId');
   requiredText(name, 'Project name');
   if (namespace !== null) requireUnpinnedRef(namespace, 'Project namespace');
-  const {projectShapeRef} = await ensureShapes(images, imageId);
-
   const id = projectObjectId(projectId);
+  const {projectShapeRef} = await ensureShapes(images, imageId);
   // REPLAY IDENTITY (ADR 0080 decision 4): `projectId` is the creation identity;
   // `name` and `namespace` are mutable Project state and therefore cannot also
   // be replay identity. A valid Project already at this stable id is returned
@@ -225,13 +233,13 @@ async function addProjectMember({images, imageId, projectId, key, role, target} 
   requiredText(key, 'member key');
   requiredText(role, 'member role');
   requireUnpinnedRef(target, 'member target');
+  const projectIdRef = projectObjectId(projectId);
+  const memberId = projectMemberObjectId(projectId, key);
   const {memberShapeRef} = await ensureShapes(images, imageId);
 
-  const projectIdRef = projectObjectId(projectId);
   const project = await images.getObject(imageId, projectIdRef);
   if (!project) throw new TypeError(`durable Project not found: ${projectIdRef}`);
 
-  const memberId = projectMemberObjectId(projectId, key);
   const existingMember = await images.getObject(imageId, memberId);
   const memberRef = objectRef(imageId, memberId);
   if (existingMember) {
