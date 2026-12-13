@@ -17,14 +17,25 @@ import {
   commonLispDefinitionResource,
   commonLispProgramResource,
   createRuntime,
+  ensureClassFromDeclaration,
   evaluateCommonLispSource,
+  findSmalltalkKernel,
   installCommonLispProgram,
   installCommonLispSystem,
+  integerValue,
+  objectRef,
   objectResource,
   readCommonLispSource,
 } from '../src/runtime.js';
-import {findNamespace, publishGlobal, removeGlobal} from '../src/language/smalltalk-globals.js';
-import {commonLispFunctionBindingId} from '../src/language/common-lisp.js';
+import {
+  GLOBAL_BINDING_CLASS_ID,
+  GLOBAL_BINDING_SHAPE_ID,
+  GLOBAL_BINDING_VALUE_SLOT,
+  findNamespace,
+  publishGlobal,
+  removeGlobal,
+} from '../src/language/smalltalk-globals.js';
+import {commonLispFunctionBindingId, commonLispVariableBindingId} from '../src/language/common-lisp.js';
 
 // Red witnesses for bead lagrange-images-s0jj: the authorized Common Lisp install/replace seams.
 //
@@ -2103,4 +2114,396 @@ test('(c) on an Image without the Common Lisp runtime, the bootstrap an authoriz
   } finally {
     await runtime.close();
   }
+});
+
+test('(b) reinstalling a class or struct waives its generated helper only while that owner still owns the binding, never over a defun, variable, defgeneric or defmacro', async () => {
+  const classWrite = (name) => definitionWrite(COMMON_LISP_DEFINITION_KIND.CLASS, name);
+  const structWrite = (name) => definitionWrite(COMMON_LISP_DEFINITION_KIND.STRUCT, name);
+  const genericWrite = (name) => definitionWrite(COMMON_LISP_DEFINITION_KIND.GENERIC, name);
+  const macroWrite = (name) => definitionWrite(COMMON_LISP_DEFINITION_KIND.MACRO, name);
+  const variableWrite = (name) => definitionWrite(COMMON_LISP_DEFINITION_KIND.VARIABLE, name);
+
+  // 1. DEFCLASS BOX with :reader GET-X, replaced by each of: defun, defparameter (after/before), defgeneric, defmacro
+  const classSrc = '(defclass box () ((x :initarg :x :reader get-x)))';
+  const classCases = [
+    {
+      label: 'defclass over user defun (via install)',
+      setup: [classSrc, '(defun get-x (obj) 999)'],
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: classSrc, require}),
+      extraGrants: [functionWrite('get-x')],
+      checkSurvives: async (runtime) => await integerOf(runtime, '(get-x (make-instance (quote box) :x 1))'),
+      beforeVal: 999,
+      afterVal: 1,
+    },
+    {
+      label: 'defclass over user defun (via replace)',
+      setup: [classSrc, '(defun get-x (obj) 999)'],
+      call: (runtime) => (require) => authorizedReplaceCommonLispDefinition({
+        runtime, imageId: IMAGE, kind: COMMON_LISP_DEFINITION_KIND.CLASS, name: 'box', source: classSrc, require,
+      }),
+      extraGrants: [functionWrite('get-x')],
+      checkSurvives: async (runtime) => await integerOf(runtime, '(get-x (make-instance (quote box) :x 1))'),
+      beforeVal: 999,
+      afterVal: 1,
+    },
+    {
+      label: 'defclass over defparameter installed after class',
+      setup: [classSrc, '(defparameter get-x 777)'],
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: classSrc, require}),
+      extraGrants: [functionWrite('get-x')],
+      checkSurvives: async (runtime) => await integerOf(runtime, 'get-x'),
+      beforeVal: 777,
+      afterVal: null,
+    },
+    {
+      label: 'defclass over defparameter installed before class',
+      setup: ['(defparameter get-x 777)', classSrc, '(defparameter get-x 777)'],
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: classSrc, require}),
+      extraGrants: [variableWrite('get-x')],
+      checkSurvives: async (runtime) => await integerOf(runtime, 'get-x'),
+      beforeVal: 777,
+      afterVal: null,
+    },
+    {
+      label: 'defclass over defgeneric (demands both function and generic)',
+      setup: [classSrc, '(defgeneric get-x (obj)) (defmethod get-x ((obj box)) 888)'],
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: classSrc, require}),
+      extraGrants: [functionWrite('get-x'), genericWrite('get-x')],
+      partialGrants: [[functionWrite('get-x')], [genericWrite('get-x')]],
+      checkSurvives: async (runtime) => await integerOf(runtime, '(get-x (make-instance (quote box) :x 1))'),
+      beforeVal: 888,
+      afterVal: 1,
+    },
+    {
+      label: 'defclass over defmacro (demands macro)',
+      setup: [classSrc, '(defmacro get-x (obj) 666)'],
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: classSrc, require}),
+      extraGrants: [macroWrite('get-x')],
+      checkSurvives: async (runtime) => await integerOf(runtime, '(get-x (make-instance (quote box) :x 1))'),
+      beforeVal: 666,
+      afterVal: 666,
+    },
+  ];
+  for (const c of classCases) {
+    await withImage(async (runtime) => {
+      for (const s of c.setup) await installCommonLispProgram({runtime, imageId: IMAGE, source: s});
+      const baseGrants = [...namespaceAccess(), classWrite('box')];
+      const refused = await attempt(runtime, baseGrants, c.call(runtime));
+      assert.deepEqual(
+        {outcome: refused.outcome, writes: refused.writes, survived: await c.checkSurvives(runtime)},
+        {outcome: 'AuthorityError', writes: 0, survived: c.beforeVal},
+        `${c.label}: refused with class grant alone`,
+      );
+      for (const partial of c.partialGrants ?? []) {
+        const part = await attempt(runtime, [...baseGrants, ...partial], c.call(runtime));
+        assert.deepEqual(
+          {outcome: part.outcome, writes: part.writes, survived: await c.checkSurvives(runtime)},
+          {outcome: 'AuthorityError', writes: 0, survived: c.beforeVal},
+          `${c.label}: refused with partial grants`,
+        );
+      }
+      const granted = await attempt(runtime, [...baseGrants, ...c.extraGrants], c.call(runtime));
+      assert.equal(granted.outcome, 'completed', `${c.label}: succeeds with full grants`);
+      if (c.afterVal !== null) {
+        assert.equal(await c.checkSurvives(runtime), c.afterVal, `${c.label}: updated after granted reinstall`);
+      }
+    });
+  }
+
+  // 2. DEFSTRUCT BOX with slot VAL (accessor BOX-VAL), replaced by defun, defparameter, defgeneric, defmacro
+  const structSrc = '(defstruct box val)';
+  const structCases = [
+    {
+      label: 'defstruct over user defun',
+      setup: [structSrc, '(defun box-val (b) 555)'],
+      extraGrants: [functionWrite('box-val')],
+      checkSurvives: async (runtime) => await integerOf(runtime, '(box-val (make-box :val 1))'),
+      beforeVal: 555,
+      afterVal: 1,
+    },
+    {
+      label: 'defstruct over defparameter',
+      setup: [structSrc, '(defparameter box-val 444)'],
+      extraGrants: [functionWrite('box-val')],
+      checkSurvives: async (runtime) => await integerOf(runtime, 'box-val'),
+      beforeVal: 444,
+      afterVal: null,
+    },
+    {
+      label: 'defstruct over defgeneric',
+      setup: [structSrc, '(defclass dummy () ()) (defgeneric box-val (b)) (defmethod box-val ((b box)) 333)'],
+      extraGrants: [functionWrite('box-val'), genericWrite('box-val')],
+      partialGrants: [[functionWrite('box-val')], [genericWrite('box-val')]],
+      checkSurvives: async (runtime) => await integerOf(runtime, '(box-val (make-box :val 1))'),
+      beforeVal: 333,
+      afterVal: 1,
+    },
+    {
+      label: 'defstruct over defmacro',
+      setup: [structSrc, '(defmacro box-val (b) 222)'],
+      extraGrants: [macroWrite('box-val')],
+      checkSurvives: async (runtime) => await integerOf(runtime, '(box-val (make-box :val 1))'),
+      beforeVal: 222,
+      afterVal: 222,
+    },
+  ];
+  for (const c of structCases) {
+    await withImage(async (runtime) => {
+      for (const s of c.setup) await installCommonLispProgram({runtime, imageId: IMAGE, source: s});
+      const baseGrants = [...namespaceAccess(), structWrite('box')];
+      const call = (require) => authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: structSrc, require});
+      const refused = await attempt(runtime, baseGrants, call);
+      assert.deepEqual(
+        {outcome: refused.outcome, writes: refused.writes, survived: await c.checkSurvives(runtime)},
+        {outcome: 'AuthorityError', writes: 0, survived: c.beforeVal},
+        `${c.label}: refused with struct grant alone`,
+      );
+      for (const partial of c.partialGrants ?? []) {
+        const part = await attempt(runtime, [...baseGrants, ...partial], call);
+        assert.deepEqual(
+          {outcome: part.outcome, writes: part.writes, survived: await c.checkSurvives(runtime)},
+          {outcome: 'AuthorityError', writes: 0, survived: c.beforeVal},
+          `${c.label}: refused with partial grants`,
+        );
+      }
+      const granted = await attempt(runtime, [...baseGrants, ...c.extraGrants], call);
+      assert.equal(granted.outcome, 'completed', `${c.label}: succeeds with full grants`);
+      if (c.afterVal !== null) {
+        assert.equal(await c.checkSurvives(runtime), c.afterVal, `${c.label}: updated after granted reinstall`);
+      }
+    });
+  }
+
+  // Positive control: untouched defclass / defstruct reinstall needs only class / struct grant.
+  await withImage(async (runtime) => {
+    await installCommonLispProgram({runtime, imageId: IMAGE, source: `${classSrc} (defstruct sbox sval)`});
+    const cls = await attempt(runtime, [...namespaceAccess(), classWrite('box')], (require) =>
+      authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: classSrc, require}));
+    const str = await attempt(runtime, [...namespaceAccess(), structWrite('sbox')], (require) =>
+      authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: '(defstruct sbox sval)', require}));
+    assert.deepEqual({cls: cls.outcome, str: str.outcome}, {cls: 'completed', str: 'completed'});
+  });
+});
+
+test('(b) overwriting or shadowing an existing defgeneric via defun, defmacro, defparameter or function replace demands generic NAME', async () => {
+  const genericWrite = (name) => definitionWrite(COMMON_LISP_DEFINITION_KIND.GENERIC, name);
+  const setup = '(defclass dog () ()) (defgeneric speak (x)) (defmethod speak ((x dog)) 7)';
+  const cases = [
+    {
+      label: 'defun over defgeneric',
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({
+        runtime, imageId: IMAGE, source: '(defun speak (x) 666)', require,
+      }),
+      afterVal: 666,
+    },
+    {
+      label: 'defmacro over defgeneric',
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({
+        runtime, imageId: IMAGE, source: '(defmacro speak (x) 666)', require,
+      }),
+      afterVal: 666,
+    },
+    {
+      label: 'defparameter over defgeneric',
+      call: (runtime) => (require) => authorizedInstallCommonLispProgram({
+        runtime, imageId: IMAGE, source: '(defparameter speak 666)', require,
+      }),
+      afterVal: null,
+    },
+    {
+      label: 'replace(function, speak) over defgeneric',
+      call: (runtime) => (require) => authorizedReplaceCommonLispDefinition({
+        runtime, imageId: IMAGE, kind: COMMON_LISP_DEFINITION_KIND.FUNCTION, name: 'speak',
+        source: '(defun speak (x) 666)', require,
+      }),
+      afterVal: 666,
+    },
+  ];
+  for (const c of cases) {
+    await withImage(async (runtime) => {
+      await installCommonLispProgram({runtime, imageId: IMAGE, source: setup});
+      // Function grant alone (without generic SPEAK) must be refused before any write.
+      const fnOnly = await attempt(runtime, [...namespaceAccess(), functionWrite('speak')], c.call(runtime));
+      assert.deepEqual(
+        {
+          outcome: fnOnly.outcome,
+          last: fnOnly.demands.at(-1),
+          writes: fnOnly.writes,
+          speak: await integerOf(runtime, '(speak (make-instance (quote dog)))'),
+        },
+        {
+          outcome: 'AuthorityError',
+          last: genericWrite('speak'),
+          writes: 0,
+          speak: 7,
+        },
+        `${c.label}: refused without generic SPEAK grant`,
+      );
+      // Control: with both function SPEAK and generic SPEAK, the operation succeeds.
+      const granted = await attempt(
+        runtime,
+        [...namespaceAccess(), functionWrite('speak'), genericWrite('speak')],
+        c.call(runtime),
+      );
+      assert.equal(granted.outcome, 'completed', `${c.label}: succeeds with generic SPEAK grant`);
+      if (c.afterVal !== null) {
+        assert.equal(await integerOf(runtime, '(speak (make-instance (quote dog)))'), c.afterVal);
+      } else {
+        assert.equal(await integerOf(runtime, 'speak'), 666);
+      }
+    });
+  }
+});
+
+test('(b) a backing Smalltalk class created concurrently after plan.reads saw it absent conflicts and is never reshaped or adopted', async () => {
+  const cases = [
+    ['defstruct vs divergent concurrent class', '(defstruct race-box a)', 'RaceBox', ['secretSlot']],
+    ['defstruct vs identical concurrent class', '(defstruct race-box a)', 'RaceBox', ['a']],
+    ['defclass vs divergent concurrent class', '(defclass race-cls () (a))', 'RaceCls', ['secretSlot']],
+    ['defclass vs identical concurrent class', '(defclass race-cls () (a))', 'RaceCls', ['a']],
+  ];
+  for (const [label, source, className, concurrentSlots] of cases) {
+    await withImage(async (runtime) => {
+      const classId = `smalltalk/class/${className}`;
+      const realGetRecord = runtime.images.getRecord.bind(runtime.images);
+      let raced = false;
+      const proxiedImages = new Proxy(runtime.images, {
+        get(target, prop) {
+          if (prop === 'getRecord') {
+            return async (imgId, id) => {
+              const res = await realGetRecord(imgId, id);
+              if (!raced && imgId === IMAGE && id === classId && !res) {
+                raced = true;
+                const kernel = await findSmalltalkKernel({images: target, imageId: IMAGE});
+                await ensureClassFromDeclaration({
+                  images: target,
+                  imageId: IMAGE,
+                  name: className,
+                  superclassRef: kernel.objectClass,
+                  instanceVariables: concurrentSlots,
+                });
+              }
+              return res;
+            };
+          }
+          const value = target[prop];
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const caller = recordingRequire(runtime, [...namespaceAccess(), classRead(className)]);
+      const outcome = await outcomeOf(authorizedInstallCommonLispProgram({
+        images: proxiedImages,
+        compilation: runtime.compilation,
+        imageId: IMAGE,
+        source,
+        require: caller.require,
+      }));
+      const clsRec = await runtime.images.getObject(IMAGE, classId);
+      const shapeRec = await runtime.images.getShape(IMAGE, clsRec.slots['behavior-instance-shape'].objectId);
+      assert.deepEqual(
+        {
+          raced,
+          outcome,
+          classVersion: clsRec._version,
+          slotNames: shapeRec.slots.map((s) => s.name),
+        },
+        {
+          raced: true,
+          outcome: 'SmalltalkKernelConflictError',
+          classVersion: 1,
+          slotNames: concurrentSlots,
+        },
+        `${label}: concurrent class must conflict and stay at version 1 untouched`,
+      );
+    });
+  }
+
+  // Positive control: without a concurrent creator, both defstruct and defclass create their backing class.
+  await withImage(async (runtime) => {
+    const sRes = await attempt(runtime, [...namespaceAccess(), classRead('FreshBox')], (require) =>
+      authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: '(defstruct fresh-box a)', require}));
+    const cRes = await attempt(runtime, [...namespaceAccess(), classRead('FreshCls')], (require) =>
+      authorizedInstallCommonLispProgram({runtime, imageId: IMAGE, source: '(defclass fresh-cls () (a))', require}));
+    assert.deepEqual({s: sRes.outcome, c: cRes.outcome}, {s: 'completed', c: 'completed'});
+  });
+});
+
+test('(b) (declare (special ...)) does not create a new global during replace and never adopts an unmapped binding record', async () => {
+  // 1. Replace refuses a replacement form that declares a new (unbound) special variable, before any write.
+  await withImage(async (runtime) => {
+    const refused = await attempt(runtime, [...namespaceAccess(), functionWrite('fee')], (require) =>
+      authorizedReplaceCommonLispDefinition({
+        runtime,
+        imageId: IMAGE,
+        kind: COMMON_LISP_DEFINITION_KIND.FUNCTION,
+        name: 'fee',
+        source: '(defun fee (x) (declare (special *sneaky*)) *sneaky*)',
+        require,
+      }));
+    const ns = await findNamespace({images: runtime.images, imageId: IMAGE, namespaceId: COMMON_LISP_NAMESPACE_ID});
+    assert.deepEqual(
+      {
+        outcome: refused.outcome,
+        writes: refused.writes,
+        hasSneaky: ns.entries.has('*SNEAKY*'),
+        fee: await integerOf(runtime, '(fee 1)'),
+      },
+      {outcome: 'SyntaxError', writes: 0, hasSneaky: false, fee: 2},
+    );
+
+    // Control: replacing FEE with a (declare (special *ledger*)) for an already-bound variable succeeds.
+    const allowed = await attempt(runtime, [...namespaceAccess(), functionWrite('fee')], (require) =>
+      authorizedReplaceCommonLispDefinition({
+        runtime,
+        imageId: IMAGE,
+        kind: COMMON_LISP_DEFINITION_KIND.FUNCTION,
+        name: 'fee',
+        source: '(defun fee (x) (declare (special *ledger*)) (+ x *ledger*))',
+        require,
+      }));
+    assert.deepEqual(
+      {outcome: allowed.outcome, fee: await integerOf(runtime, '(fee 5)')},
+      {outcome: 'completed', fee: 15},
+    );
+  });
+
+  // 2. An unmapped binding record under a declared special variable's id conflicts instead of being adopted.
+  await withImage(async (runtime) => {
+    const bindingId = commonLispVariableBindingId('*SNEAKY*');
+    await runtime.images.putObject(IMAGE, {
+      id: bindingId,
+      shape: objectRef(IMAGE, GLOBAL_BINDING_SHAPE_ID),
+      behavior: objectRef(IMAGE, GLOBAL_BINDING_CLASS_ID),
+      slots: {[GLOBAL_BINDING_VALUE_SLOT]: integerValue(42n)},
+      metadata: {},
+    }, {expectedVersion: 0});
+    const refused = await attempt(runtime, namespaceAccess(), (require) =>
+      authorizedInstallCommonLispProgram({
+        runtime,
+        imageId: IMAGE,
+        source: '(defun reader () (declare (special *sneaky*)) *sneaky*)',
+        require,
+      }));
+    const ns = await findNamespace({images: runtime.images, imageId: IMAGE, namespaceId: COMMON_LISP_NAMESPACE_ID});
+    const unmapped = await runtime.images.getObject(IMAGE, bindingId);
+    assert.deepEqual(
+      {
+        outcome: refused.outcome,
+        mapped: ns.entries.has('*SNEAKY*'),
+        unmappedValue: Number(unmapped.slots[GLOBAL_BINDING_VALUE_SLOT].value),
+      },
+      {outcome: 'SmalltalkGlobalConflictError', mapped: false, unmappedValue: 42},
+    );
+
+    // Control: a fresh special variable with no pre-existing unmapped binding record installs cleanly.
+    const fresh = await attempt(runtime, namespaceAccess(), (require) =>
+      authorizedInstallCommonLispProgram({
+        runtime,
+        imageId: IMAGE,
+        source: '(defun fresh-reader () (declare (special *fresh-spec*)) *fresh-spec*)',
+        require,
+      }));
+    const freshVal = await evaluateCommonLispSource({runtime, imageId: IMAGE, source: '(fresh-reader)'});
+    assert.deepEqual({outcome: fresh.outcome, valueKind: freshVal.kind}, {outcome: 'completed', valueKind: 'ref'});
+  });
 });

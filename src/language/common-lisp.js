@@ -8297,6 +8297,7 @@ async function installCommonLispBlock({
   metadata = {},
   compileContext = null,
   alreadyExpanded = false,
+  session = null,
 } = {}) {
   requiredText(imageId, 'image id');
   assertMethodLane(lane);
@@ -8330,23 +8331,38 @@ async function installCommonLispBlock({
   });
 
   if (specialVariablesDeclared && Object.keys(specialVariablesDeclared).length > 0) {
+    const activeSession = session ?? ctx.session ?? null;
     const kernel = await findSmalltalkKernel({images, imageId});
     for (const [varName, bindingId] of Object.entries(specialVariablesDeclared)) {
-      const existing = await resolveGlobal({
-        images,
-        imageId,
-        name: varName,
-        namespaceId: COMMON_LISP_NAMESPACE_ID,
-      });
-      if (!existing) {
-        await publishGlobal({
+      const existing = activeSession
+        ? activeSession.entries.get(varName) ?? null
+        : await resolveGlobal({
           images,
           imageId,
-          namespaceId: COMMON_LISP_NAMESPACE_ID,
           name: varName,
-          bindingId,
-          value: kernel.nil,
+          namespaceId: COMMON_LISP_NAMESPACE_ID,
         });
+      if (!existing) {
+        if (activeSession) {
+          await ensureGlobalBindingInNamespace({
+            images,
+            imageId,
+            namespaceId: COMMON_LISP_NAMESPACE_ID,
+            name: varName,
+            bindingId,
+            value: kernel.nil,
+            session: activeSession,
+          });
+        } else {
+          await publishGlobal({
+            images,
+            imageId,
+            namespaceId: COMMON_LISP_NAMESPACE_ID,
+            name: varName,
+            bindingId,
+            value: kernel.nil,
+          });
+        }
       }
       ctx.variableBindings[varName] = bindingId;
       ctx.globals[varName] = bindingId;
@@ -9818,6 +9834,47 @@ function generatedFunctionNames(owner, definition, classes) {
 // the whole class table).
 const GENERATED_BY_THE_INSTALLER = Object.freeze({kind: null, name: null});
 
+function generatedByDescriptor(owner) {
+  if (!owner) return null;
+  if (owner === GENERATED_BY_THE_INSTALLER) return Object.freeze({kind: 'installer', name: null});
+  return Object.freeze({kind: owner.kind, name: owner.name});
+}
+
+function sameGeneratedBy(actual, owner) {
+  if (!actual || typeof actual !== 'object') return false;
+  const expected = generatedByDescriptor(owner);
+  return Boolean(expected) && actual.kind === expected.kind && actual.name === expected.name;
+}
+
+// Every symbol named in `(DECLARE ... (SPECIAL sym ...) ...)` inside expanded forms. Under
+// authority, compiling a body that declares an unbound special variable publishes that variable
+// into the namespace, so planning records it as a variable definition and checks aliasing.
+function collectDeclaredSpecialNames(forms) {
+  const names = new Set();
+  const walk = (node) => {
+    if (node?.kind !== 'list' || node.elements.length === 0) return;
+    const [head] = node.elements;
+    if (head?.kind === 'symbol' && head.name === 'QUOTE') return;
+    if (head?.kind === 'symbol' && head.name === 'DECLARE') {
+      for (let i = 1; i < node.elements.length; i += 1) {
+        const spec = node.elements[i];
+        if (spec?.kind === 'list' && spec.elements[0]?.kind === 'symbol' && spec.elements[0].name === 'SPECIAL') {
+          for (let j = 1; j < spec.elements.length; j += 1) {
+            const sym = spec.elements[j];
+            if (sym?.kind === 'symbol' && !isNilSymbol(sym) && !isTSymbol(sym) && !sym.keyword) {
+              names.add(sym.name);
+            }
+          }
+        }
+      }
+      return;
+    }
+    for (const el of node.elements) walk(el);
+  };
+  for (const form of forms) walk(form);
+  return names;
+}
+
 // What a program install is about to do, decided from the expanded program and the namespace as it
 // stands, before the install writes or runs anything (ADR 0111).
 //
@@ -9916,6 +9973,8 @@ function describeCommonLispProgramInstall({
   written,
   generatedFormOwner,
   definedBefore,
+  currentGeneratedOwners = null,
+  declaredSpecials = null,
   namespaceEntries,
   canExecute,
   slotInitFormsExecute,
@@ -9984,12 +10043,12 @@ function describeCommonLispProgramInstall({
       if (!owner) reads.add(smalltalkClassId(backingClass));
       else if (owner.kind !== kind || owner.name !== name) overwrite(owner.entry, owner.name);
     }
-    // A macro answers every later call of its name, so it replaces the function that answers today.
-    if (
-      kind === COMMON_LISP_DEFINITION_KIND.MACRO
-      && definitionKindOfBinding(namespaceEntries.get(name)) !== COMMON_LISP_DEFINITION_KIND.VARIABLE
-    ) {
-      overwrite(name, name);
+    // A macro answers every later call of its name, so it replaces the function or generic that answers today.
+    if (kind === COMMON_LISP_DEFINITION_KIND.MACRO) {
+      if (definitionKindOfBinding(namespaceEntries.get(name)) !== COMMON_LISP_DEFINITION_KIND.VARIABLE) {
+        overwrite(name, name);
+      }
+      overwrite(`%GENERIC:${name}`, name);
     }
   }
   for (const form of forms) {
@@ -9999,10 +10058,19 @@ function describeCommonLispProgramInstall({
       const owner = generatedFormOwner.get(form) ?? null;
       if (!owner) define(COMMON_LISP_DEFINITION_KIND.FUNCTION, fnName);
       alias(COMMON_LISP_DEFINITION_KIND.FUNCTION, fnName, fnName, commonLispFunctionBindingId(fnName));
-      if (owner && alreadyGenerated(owner, fnName)) continue;
-      overwrite(fnName, fnName);
-      // And the reverse: the macro of that name is what the new function is installed under.
+      // A macro or generic of the same name is never owned by a different definition.
       overwrite(`%MACRO:${fnName}`, fnName);
+      if (!(owner && owner.kind === COMMON_LISP_DEFINITION_KIND.GENERIC && owner.name === fnName)) {
+        overwrite(`%GENERIC:${fnName}`, fnName);
+      }
+      if (
+        owner
+        && alreadyGenerated(owner, fnName)
+        && sameGeneratedBy(currentGeneratedOwners?.get(fnName) ?? null, owner)
+      ) {
+        continue;
+      }
+      overwrite(fnName, fnName);
       continue;
     }
     const defvar = parseTopLevelDefvar(form);
@@ -10019,7 +10087,18 @@ function describeCommonLispProgramInstall({
       !defvar.name.includes('::')
       || definitionKindOfBinding(namespaceEntries.get(defvar.name)) === COMMON_LISP_DEFINITION_KIND.VARIABLE
     );
-    if (!keepsBinding) overwrite(defvar.name, defvar.name);
+    if (!keepsBinding) {
+      overwrite(defvar.name, defvar.name);
+      overwrite(`%GENERIC:${defvar.name}`, defvar.name);
+    }
+  }
+  if (declaredSpecials) {
+    for (const varName of declaredSpecials) {
+      if (!namespaceEntries.has(varName)) {
+        define(COMMON_LISP_DEFINITION_KIND.VARIABLE, varName);
+        alias(COMMON_LISP_DEFINITION_KIND.VARIABLE, varName, varName, commonLispVariableBindingId(varName));
+      }
+    }
   }
 
   return Object.freeze({
@@ -10093,6 +10172,7 @@ async function installCommonLispProgram({
   // The one place an install runs program code: a non-literal init form, compiled and executed.
   const canExecute = Boolean(runtime?.invocations && runtime?.executor);
   let slotInitFormsExecute = false;
+  const slotInitForms = [];
   const executeInitForm = async (form) => {
     const initBlock = await installCommonLispBlock({
       images: effectiveImages,
@@ -10321,10 +10401,12 @@ async function installCommonLispProgram({
           struct: defstruct,
         };
       }
-      if (defstruct.localSlots.some(
-        (s) => commonLispInitFormExecutes(s.defaultForm ?? NIL_NODE, {symbolLiterals: true}),
-      )) {
-        slotInitFormsExecute = true;
+      for (const s of defstruct.localSlots) {
+        const df = s.defaultForm ?? NIL_NODE;
+        if (commonLispInitFormExecutes(df, {symbolLiterals: true})) {
+          slotInitFormsExecute = true;
+          slotInitForms.push(df);
+        }
       }
       const structOwner = Object.freeze({kind: COMMON_LISP_DEFINITION_KIND.STRUCT, name: defstruct.name});
       written.push({
@@ -10375,16 +10457,20 @@ async function installCommonLispProgram({
             structSlotDefaults[s.varName] = kernel.nil;
           }
         }
+        const backingClassId = smalltalkClassId(defstruct.className);
+        const mustCreateClass = Boolean(session?.newClasses?.has(backingClassId));
         const {classRef, migrationReceipt: structMigrationReceipt = null} = await ensureClassFromDeclaration({
           images: effectiveImages,
           imageId,
           name: defstruct.className,
           superclassRef,
           instanceVariables: defstruct.localSlots.map((s) => s.varName),
-          allowShapeEvolution: true,
+          allowShapeEvolution: !mustCreateClass,
+          mustCreate: mustCreateClass,
           defaultSlotValues: structSlotDefaults,
           defaultSlotValue: kernel.nil,
         });
+        session?.newClasses?.delete(backingClassId);
         await publishSmalltalkClassGlobals({
           images: effectiveImages,
           imageId,
@@ -10472,10 +10558,12 @@ async function installCommonLispProgram({
       compileContext.classes[defclass.name] = defclass;
       compileContext.globals[defclass.className] = `smalltalk/global-binding/${defclass.className}`;
       classesModified = true;
-      if (defclass.backingLocalSlots.some(
-        (s) => commonLispInitFormExecutes(s.initform ?? NIL_NODE, {symbolLiterals: true}),
-      )) {
-        slotInitFormsExecute = true;
+      for (const s of defclass.backingLocalSlots) {
+        const df = s.initform ?? NIL_NODE;
+        if (commonLispInitFormExecutes(df, {symbolLiterals: true})) {
+          slotInitFormsExecute = true;
+          slotInitForms.push(df);
+        }
       }
       const classOwner = Object.freeze({kind: COMMON_LISP_DEFINITION_KIND.CLASS, name: defclass.name});
       written.push({
@@ -10526,16 +10614,20 @@ async function installCommonLispProgram({
             classSlotDefaults[s.varName] = kernel.nil;
           }
         }
+        const backingClassId = smalltalkClassId(defclass.className);
+        const mustCreateClass = Boolean(session?.newClasses?.has(backingClassId));
         const {classRef, migrationReceipt: classMigrationReceipt = null} = await ensureClassFromDeclaration({
           images: effectiveImages,
           imageId,
           name: defclass.className,
           superclassRef,
           instanceVariables: defclass.backingLocalSlots.map((s) => s.varName),
-          allowShapeEvolution: true,
+          allowShapeEvolution: !mustCreateClass,
+          mustCreate: mustCreateClass,
           defaultSlotValues: classSlotDefaults,
           defaultSlotValue: kernel.nil,
         });
+        session?.newClasses?.delete(backingClassId);
         await publishSmalltalkClassGlobals({
           images: effectiveImages,
           imageId,
@@ -10741,12 +10833,61 @@ async function installCommonLispProgram({
       imageId,
       namespaceId: COMMON_LISP_NAMESPACE_ID,
     });
+    const namespaceEntries = namespace?.entries ?? new Map();
+    // For each function a reinstalled struct, class or generic (or the installer) generated
+    // before, verify that the namespace entry STILL holds a function Block generated by that same
+    // owner — never a user DEFUN, variable, DEFGENERIC or another owner's generated helper.
+    const currentGeneratedOwners = new Map();
+    const generatedBeforeCache = new Map();
+    for (const form of expandedTopForms) {
+      if (!isTopLevelDefunForm(form)) continue;
+      const {fnName} = topLevelDefunName(form);
+      if (!fnName || currentGeneratedOwners.has(fnName)) continue;
+      const owner = generatedFormOwner.get(form) ?? null;
+      if (!owner) continue;
+      let wasGenerated = owner === GENERATED_BY_THE_INSTALLER;
+      if (!wasGenerated) {
+        const previous = definedBefore[owner.kind][owner.name];
+        if (previous) {
+          if (!generatedBeforeCache.has(owner)) {
+            generatedBeforeCache.set(
+              owner,
+              generatedFunctionNames(owner, previous, definedBefore[COMMON_LISP_DEFINITION_KIND.CLASS]),
+            );
+          }
+          wasGenerated = generatedBeforeCache.get(owner).has(fnName);
+        }
+      }
+      if (!wasGenerated) continue;
+      const existingRef = namespaceEntries.get(fnName);
+      if (!existingRef || definitionKindOfBinding(existingRef) !== COMMON_LISP_DEFINITION_KIND.FUNCTION) {
+        currentGeneratedOwners.set(fnName, null);
+        continue;
+      }
+      const bindingRec = await effectiveImages.getObject(imageId, existingRef.objectId);
+      const blockRef = bindingRec?.slots?.['global-binding-value'];
+      if (!isObjectRef(blockRef)) {
+        currentGeneratedOwners.set(fnName, null);
+        continue;
+      }
+      const blockRec = await effectiveImages.getBlock(blockRef.imageId, blockRef.objectId);
+      currentGeneratedOwners.set(fnName, blockRec?.metadata?.generatedBy ?? null);
+    }
+    const expandedBodiesForSpecials = [];
+    for (const defun of parsedDefuns.values()) expandedBodiesForSpecials.push(...defun.bodyForms);
+    const declaredSpecials = collectDeclaredSpecialNames([
+      ...expandedTopForms,
+      ...expandedBodiesForSpecials,
+      ...slotInitForms,
+    ]);
     const plan = describeCommonLispProgramInstall({
       forms: expandedTopForms,
       written,
       generatedFormOwner,
       definedBefore,
-      namespaceEntries: namespace?.entries ?? new Map(),
+      currentGeneratedOwners,
+      declaredSpecials,
+      namespaceEntries,
       canExecute,
       slotInitFormsExecute,
       executesExpressions,
@@ -10771,9 +10912,11 @@ async function installCommonLispProgram({
     }
     session = {
       namespaceId: COMMON_LISP_NAMESPACE_ID,
-      entries: new Map(namespace?.entries ?? []),
+      entries: new Map(namespaceEntries),
       written: new Map(),
+      newClasses: new Set(plan.reads),
     };
+    compileContext.session = session;
   }
   for (const effect of effects) {
     await effect();
@@ -10869,10 +11012,13 @@ async function installCommonLispProgram({
   for (const form of expandedTopForms) {
     const defun = parsedDefuns.get(form);
     if (defun) {
+      const owner = generatedFormOwner.get(form) ?? null;
+      const generatedBy = generatedByDescriptor(owner);
+      const ownerTag = generatedBy ? `${generatedBy.kind}:${generatedBy.name ?? ''}` : 'user';
       const baseId = commonLispFunctionBlockId(defun.name);
       const existingBlock = await effectiveImages.getBlock(imageId, baseId);
       const revisionKey = existingBlock
-        ? base64urlEncode(utf8Encode(`${lane}:${JSON.stringify(defun.parameters)}:${JSON.stringify(defun.bodyForms)}`))
+        ? base64urlEncode(utf8Encode(`${lane}:${ownerTag}:${JSON.stringify(defun.parameters)}:${JSON.stringify(defun.bodyForms)}`))
         : null;
       const blockId = existingBlock ? commonLispFunctionBlockId(defun.name, revisionKey) : baseId;
       const installed = await installCommonLispBlock({
@@ -10884,9 +11030,12 @@ async function installCommonLispProgram({
         id: blockId,
         parameters: defun.parameters,
         lane,
-        metadata: {commonLisp: 'defun', functionName: defun.name},
+        metadata: generatedBy
+          ? {commonLisp: 'defun', functionName: defun.name, generatedBy}
+          : {commonLisp: 'defun', functionName: defun.name},
         compileContext,
         alreadyExpanded: true,
+        session,
       });
       const blockRef = objectRef(imageId, installed.block.id);
       const bindingRef = await bindGlobal({
