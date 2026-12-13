@@ -51,7 +51,10 @@ function positionedReferencesOfRecord(record) {
     // never by insertion order. `parent` (a fixed structural edge) keeps its semantic position
     // first. Note a binding may be {value} | {unbound} | {cell}; only `value` carries a ref.
     for (const bindingId of Object.keys(record.bindings).sort()) {
-      at(['binding', bindingId], referencesOfValue(record.bindings[bindingId].value));
+      const binding = record.bindings[bindingId];
+      if (Object.hasOwn(binding, 'value')) {
+        at(['binding', bindingId], referencesOfValue(binding.value));
+      }
     }
     return entries;
   }

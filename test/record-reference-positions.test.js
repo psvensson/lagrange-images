@@ -62,7 +62,13 @@ const EVERY_KIND = Object.freeze({
   'lexical-environment': {
     record: environment({
       parent: ref('parent'),
-      bindings: {'b-zeta': binding('z', ref('z')), 'b-alpha': binding('a', ref('a')), 'b-int': binding('i', integerValue(1))},
+      bindings: {
+        'b-zeta': binding('z', ref('z')),
+        'b-alpha': binding('a', ref('a')),
+        'b-int': binding('i', integerValue(1)),
+        'b-unbound': {name: 'u', unbound: true},
+        'b-cell': {name: 'c', cell: true},
+      },
     }),
     expected: [['parent', 'parent'], ['binding b-alpha', 'a'], ['binding b-zeta', 'z']],
   },
@@ -122,10 +128,11 @@ test('a write adds every reference the stored record does not hold at the same p
   assert.deepEqual(added(built, artifact({content: ref('o1'), dependencies: [dependency('component:x', 'd')]})), [['content', 'o1']], 'origin to content');
 
   // LexicalEnvironment: parent and each binding are positions of their own.
-  const scope = environment({parent: ref('p'), bindings: {'b-x': binding('x', ref('v'))}});
+  const scope = environment({parent: ref('p'), bindings: {'b-x': binding('x', ref('v')), 'b-u': {name: 'u', unbound: true}, 'b-c': {name: 'c', cell: true}}});
   assert.deepEqual(added(scope, environment({parent: ref('v'), bindings: {'b-x': binding('x', ref('p'))}})), [['parent', 'v'], ['binding b-x', 'p']], 'parent and binding swapped');
   assert.deepEqual(added(scope, environment({parent: ref('p'), bindings: {'b-y': binding('x', ref('v'))}})), [['binding b-y', 'v']], 'another binding id');
   assert.deepEqual(added(scope, environment({parent: ref('p'), bindings: {'b-x': binding('x', ref('v')), 'b-y': binding('y', ref('w'))}})), [['binding b-y', 'w']], 'a binding added');
+  assert.deepEqual(added(scope, environment({parent: ref('p'), bindings: {'b-x': binding('x', ref('v')), 'b-u': binding('u', ref('w')), 'b-c': binding('c', ref('z'))}})), [['binding b-c', 'z'], ['binding b-u', 'w']], 'unbound and cell bindings replaced with references');
 
   // Block: code and environment are two positions.
   const closure = block({code: ref('c'), environment: ref('e')});
