@@ -12,6 +12,7 @@ import {
   PROJECT_FILE_PROJECTION_DIFF_V1,
   PROJECT_FILE_PROJECTION_MANIFEST_V1,
   PROJECT_FILE_PROJECTION_V1,
+  PROJECT_MATERIALIZE_OPERATION,
   PROJECT_MEMBER_SHAPE_ID,
   PROJECT_SHAPE_ID,
   ProjectFileProjectionError,
@@ -29,6 +30,7 @@ import {
   normalizeGitDependencySpec,
   objectRef,
   objectResource,
+  projectMaterializeResource,
   projectMemberObjectId,
   projectObjectId,
   readProjectDescriptor,
@@ -467,12 +469,37 @@ test('authorizedExportProjectFileProjection and authorizedImportProjectFileProje
       'lagrange-project/none-shape/v1',
       'lagrange-project/none/v1',
     ];
+    const materialize = (kind, options) => ({
+      operation: PROJECT_MATERIALIZE_OPERATION,
+      resource: projectMaterializeResource('auth-dst', projectId, kind, options),
+    });
+    const writeGrantsWithoutMaterialize = [
+      ...projectGrants,
+      ...namedByFiles.flatMap((id) => [dst(OBJECT_READ_OPERATION, id), dst(OBJECT_WRITE_OPERATION, id)]),
+      ...projectRepresentation.map((id) => dst(OBJECT_WRITE_OPERATION, id)),
+    ];
+    // Object read/write grants alone do not admit materializing fresh records (ADR 0110).
+    await assert.rejects(
+      authorizedImportProjectFileProjection({
+        authority: runtime.authority,
+        authorityContext: runtime.authority.issue({principal: 'no-materialize', grants: writeGrantsWithoutMaterialize}),
+        images: runtime.images,
+        imageId: 'auth-dst',
+        files: exported.files,
+      }),
+      {name: 'AuthorityError'},
+    );
+    assert.deepEqual(await runtime.images.listRecords('auth-dst'), [], 'missing project/materialize wrote nothing');
+
     const writeCtx = runtime.authority.issue({
       principal: 'importer',
       grants: [
-        ...projectGrants,
-        ...namedByFiles.flatMap((id) => [dst(OBJECT_READ_OPERATION, id), dst(OBJECT_WRITE_OPERATION, id)]),
-        ...projectRepresentation.map((id) => dst(OBJECT_WRITE_OPERATION, id)),
+        ...writeGrantsWithoutMaterialize,
+        materialize('shape'),
+        materialize('object'),
+        materialize('code-artifact', {representation: 'smalltalk-source/v1'}),
+        materialize('code-artifact', {representation: 'common-lisp/source-v0'}),
+        materialize('code-artifact', {representation: 'common-lisp/system-v0'}),
       ],
     });
     const imported = await authorizedImportProjectFileProjection({

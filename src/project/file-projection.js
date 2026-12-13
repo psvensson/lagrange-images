@@ -27,6 +27,7 @@ import {
   isReservedAllocatedRecordId,
   observeRecordsInDemandRounds,
   requireObjectsInCanonicalOrder,
+  requireProjectMaterializations,
   translateOwnerAllocationCollision,
 } from './object-demands.js';
 import {
@@ -867,8 +868,64 @@ const EXECUTABLE_KINDS = Object.freeze(new Set(['block', 'code-artifact']));
 // A position of the references owner (`positionedReferencesOfRecord`), compared part by part.
 const isPosition = (position, ...parts) => position.length === parts.length && parts.every((part, index) => position[index] === part);
 
+// Convert a planned record into the canonical createRecords/publishRecordChangesAtFrontier spec,
+// stripping plan-internal fields (`imageId`, `_version`) and preserving only the fields the Image
+// service's record-input whitelist admits.
+function toPublicationSpec(record) {
+  switch (record.kind) {
+    case 'shape':
+      return {
+        kind: 'shape',
+        id: record.id,
+        slots: record.slots ?? [],
+        ...(record.indexed !== undefined ? {indexed: record.indexed} : {}),
+        ...(record.metadata !== undefined ? {metadata: record.metadata} : {}),
+      };
+    case 'object':
+      return {
+        kind: 'object',
+        id: record.id,
+        shape: record.shape,
+        behavior: record.behavior ?? null,
+        slots: record.slots ?? {},
+        ...(record.indexed !== undefined ? {indexed: record.indexed} : {}),
+        ...(record.metadata !== undefined ? {metadata: record.metadata} : {}),
+      };
+    case 'code-artifact':
+      return {
+        kind: 'code-artifact',
+        id: record.id,
+        languageId: record.languageId ?? null,
+        representation: record.representation,
+        content: record.content,
+        logicalPath: record.logicalPath ?? null,
+        dependencies: record.dependencies ?? [],
+        derivedFrom: record.derivedFrom ?? [],
+        ...(record.metadata !== undefined ? {metadata: record.metadata} : {}),
+      };
+    case 'lexical-environment':
+      return {
+        kind: 'lexical-environment',
+        id: record.id,
+        parent: record.parent ?? null,
+        bindings: record.bindings ?? {},
+        ...(record.metadata !== undefined ? {metadata: record.metadata} : {}),
+      };
+    case 'block':
+      return {
+        kind: 'block',
+        id: record.id,
+        code: record.code,
+        environment: record.environment ?? null,
+        ...(record.metadata !== undefined ? {metadata: record.metadata} : {}),
+      };
+    default:
+      fail(`unsupported planned record kind: ${record?.kind}`);
+  }
+}
+
 // A record the plan will write has no stored version yet. A later step that conditions on such a
-// record carries this token, and APPLY replaces it with the version the record was stored at.
+// record carries this token.
 class PlannedVersion {}
 
 // RESOLVE runs the import against a plan, never against the Image. A read comes from storage,
@@ -1029,49 +1086,90 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     else demandReadOnce([{imageId, objectId: id}]);
     return id;
   }
-  // Every record of every write of the plan, in the order of the list.
-  const writtenRecords = () => writes.flatMap((write) => write.records);
-  // The records the plan creates: no record is stored at the id. `executable` marks material that
-  // can be run. Nothing demands creation authority yet; this is where such a demand attaches.
-  async function creations() {
-    const created = new TupleMap(2);
-    for (const record of writtenRecords()) {
-      // eslint-disable-next-line no-await-in-loop
-      if (created.has([record.imageId, record.id]) || (await fromStorage(record.imageId, record.id))) continue;
-      created.set([record.imageId, record.id], {
-        imageId: record.imageId, objectId: record.id, kind: record.kind, executable: EXECUTABLE_KINDS.has(record.kind),
-      });
+  // Coalesce `writes` into the ONE ordered, deduplicated change list for
+  // `GraphImageService.publishRecordChangesAtFrontier(targetImageId, changes, expectedFrontier)`.
+  // Repeated writes to the same id (only possible for `projectStorage`, e.g. creating a Project
+  // then appending members then setting metadata) collapse to the final planned state while
+  // preserving whether the id started as an insert-only creation or an update of an existing
+  // stored record.
+  async function buildPublicationPlan(targetImageId) {
+    const finalById = new Map();
+    for (const write of writes) {
+      if (write.imageId !== targetImageId) {
+        fail(`Project file projection import cannot publish records across Images: ${write.imageId} !== ${targetImageId}`);
+      }
+      for (const record of write.records) {
+        const previous = finalById.get(record.id);
+        finalById.set(record.id, {
+          record,
+          insertOnly: previous ? previous.insertOnly : write.insertOnly,
+        });
+      }
     }
-    return [...created.values()];
+    const changes = [];
+    const creations = [];
+    const freshlyCreated = new TupleSet(2);
+    for (const {record, insertOnly} of finalById.values()) {
+      // eslint-disable-next-line no-await-in-loop
+      const before = await fromStorage(targetImageId, record.id);
+      const spec = toPublicationSpec(record);
+      const isInsert = !before || insertOnly;
+      if (isInsert) {
+        changes.push({insert: spec});
+        creations.push({
+          imageId: targetImageId,
+          objectId: spec.id,
+          kind: spec.kind,
+          ...(spec.kind === 'code-artifact' ? {representation: spec.representation} : {}),
+          executable: EXECUTABLE_KINDS.has(spec.kind),
+        });
+        // ADR 0067 fresh-target edge exemption applies ONLY to genuinely new records created
+        // by this same atomic publication (never to an occupied pre-existing id).
+        if (!before) freshlyCreated.add([targetImageId, spec.id]);
+      } else {
+        changes.push({update: spec, expectedVersion: before._version});
+      }
+    }
+    return {changes, creations, freshlyCreated};
   }
-  // Every edge a write of the plan adds, for every record of every write in the list. The
-  // references owner says which references of the written record the stored record at that id
-  // does not already hold at the same structural position (`addedReferencesOfRecord`); an edge
-  // the stored record holds there is not listed. Each added edge is classified:
-  //   infrastructure  one of the edges the Project representation consists of
+  // Every edge added by the final planned changes, classified against what storage held at
+  // RESOLVE time:
+  //   infrastructure  one of the four fixed-position edges of the Project representation
   //                   (`isInfrastructureEdge`).
-  //   created         an edge to a record this plan creates (`creations`). Not demanded: see
-  //                   ADR 0110, "Edges to records the import creates".
+  //   created         an edge to a genuinely new record created in THIS SAME atomic publication
+  //                   (`freshlyCreated`, independently admitted by `project/materialize`).
   //   demanded        any other: `object/edge-write` on the target, whether or not the import
   //                   reads it or it exists.
-  async function classifyEdges(created) {
-    const createdAt = new TupleSet(2);
-    for (const {imageId, objectId} of created) createdAt.add([imageId, objectId]);
+  async function classifyEdges(targetImageId, changes, freshlyCreated) {
     const edges = [];
-    for (const record of writtenRecords()) {
-      const {_version: _planned, ...fields} = record;
+    for (const change of changes) {
+      const spec = change.insert ?? change.update;
       // eslint-disable-next-line no-await-in-loop
-      const before = await fromStorage(record.imageId, record.id);
-      const from = {imageId: record.imageId, objectId: record.id};
-      for (const {position, reference} of addedReferencesOfRecord(before, RECORD_MODEL[record.kind](fields))) {
+      const before = await fromStorage(targetImageId, spec.id);
+      const from = {imageId: targetImageId, objectId: spec.id};
+      const normalized = RECORD_MODEL[spec.kind]({...spec, imageId: targetImageId});
+      for (const {position, reference} of addedReferencesOfRecord(before, normalized)) {
         const to = {imageId: reference.imageId, objectId: reference.objectId};
         let classification = 'demanded';
         if (isInfrastructureEdge(from, position, to)) classification = 'infrastructure';
-        else if (createdAt.has([to.imageId, to.objectId])) classification = 'created';
+        else if (freshlyCreated.has([to.imageId, to.objectId])) classification = 'created';
         edges.push({from, position, to, classification});
       }
     }
     return edges;
+  }
+  function crossImageReads(targetImageId) {
+    const reads = [];
+    for (const [[readImageId, objectId], record] of stored.entries()) {
+      if (readImageId === targetImageId) continue;
+      reads.push({
+        imageId: readImageId,
+        objectId,
+        expectedVersion: record ? record._version : null,
+      });
+    }
+    reads.sort((a, b) => compareText(a.imageId, b.imageId) || compareText(a.objectId, b.objectId));
+    return reads;
   }
   async function refuseOccupiedAllocations() {
     for (const {imageId, objectId} of ownerMinted.values()) {
@@ -1084,10 +1182,9 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
 
   // The one place a write enters the plan. `selected` says the caller's files chose the ids
   // (`records`); otherwise the working-state owner did (`projectStorage`). `inputs` are the
-  // records of the write, each with its kind, and `argsOf` builds the recorded call from the
-  // inputs that were kept. Returns, per input, the planned record, or the identical record
-  // already there when the input was dropped.
-  async function appendWrite({selected, method, imageId, inputs, argsOf}) {
+  // records of the write, each with its kind, and `insertOnly` records whether the underlying
+  // operation is insert-only (`putShape`, `putCodeArtifact`, `createRecords`, or `expectedVersion: 0`).
+  async function appendWrite({selected, method, imageId, inputs, argsOf, insertOnly}) {
     const kept = [];
     const result = [];
     for (const input of inputs) {
@@ -1106,16 +1203,23 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
       result.push({record, dropped: false});
     }
     if (kept.length > 0) {
-      writes.push({method, imageId, args: argsOf(kept.map(({input}) => input)), records: kept.map(({record}) => record)});
+      writes.push({
+        method,
+        imageId,
+        insertOnly,
+        args: argsOf(kept.map(({input}) => input)),
+        records: kept.map(({record}) => record),
+      });
     }
     return result;
   }
-  const planOne = (selected, method, kind) => async (imageId, input, options) => {
+  const planOne = (selected, method, kind, alwaysInsertOnly) => async (imageId, input, options) => {
     const {kind: _kind, ...fields} = input;
     const [{record}] = await appendWrite({
       selected,
       method,
       imageId,
+      insertOnly: alwaysInsertOnly || options?.expectedVersion === 0,
       inputs: [{...fields, kind}],
       argsOf: () => (options === undefined ? [input] : [input, options]),
     });
@@ -1127,11 +1231,18 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
       const record = await getRecord(imageId, objectId);
       return record?.kind === 'object' ? record : null;
     },
-    putShape: planOne(selected, 'putShape', 'shape'),
-    putObject: planOne(selected, 'putObject', 'object'),
-    putCodeArtifact: planOne(selected, 'putCodeArtifact', 'code-artifact'),
+    putShape: planOne(selected, 'putShape', 'shape', true),
+    putObject: planOne(selected, 'putObject', 'object', false),
+    putCodeArtifact: planOne(selected, 'putCodeArtifact', 'code-artifact', true),
     async createRecords(imageId, inputs) {
-      const outcomes = await appendWrite({selected, method: 'createRecords', imageId, inputs, argsOf: (kept) => [kept]});
+      const outcomes = await appendWrite({
+        selected,
+        method: 'createRecords',
+        imageId,
+        insertOnly: true,
+        inputs,
+        argsOf: (kept) => [kept],
+      });
       // What the service returns: the records the batch creates.
       return outcomes.filter(({dropped}) => !dropped).map(({record}) => record);
     },
@@ -1146,45 +1257,47 @@ async function createImportPlan(images, {project, demandRead, crypto}) {
     allocator,
     isOwnerMinted: (imageId, objectId) => ownerMinted.has([imageId, objectId]),
     refuseOccupiedAllocations,
+    buildPublicationPlan,
     classifyEdges,
-    creations,
+    crossImageReads,
     writes,
   });
 }
 
-// APPLY: exactly the writes of the plan, in the order RESOLVE planned them, each one the call
-// RESOLVE recorded. The writes are separate storage operations, not one transaction. `writes` is
-// the one change list of the import: publishing it as one atomic publication (bead
-// `lagrange-images-7pe2`) replaces this function and nothing else.
+// APPLY: ONE atomic publication via `GraphImageService.publishRecordChangesAtFrontier` (ADR 0109,
+// ADR 0110). Commits every admitted record, edge, Project bookkeeping record and history event in
+// one backend transaction conditional on `expectedFrontier` (captured at the start of RESOLVE) and
+// on every updated record's observed `_version`, or commits nothing.
 //
-// An owner-allocated id was found free in RESOLVE. If another writer takes it before its insert,
-// the insert-only write fails with the storage conflict, whose message names the id and the
-// occupant's version. That conflict is replaced by a refusal that names neither. The writes made
-// before it stay stored: APPLY is not atomic.
-async function applyImportPlan(images, writes, allocator) {
-  const storedVersions = new Map();
-  for (const {method, imageId, args, records} of writes) {
-    const [input, options] = args;
-    const call = options?.expectedVersion instanceof PlannedVersion
-      ? [input, {...options, expectedVersion: storedVersions.get(options.expectedVersion)}]
-      : args;
-    let result;
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      result = await images[method](imageId, ...call);
-    } catch (error) {
-      throw translateOwnerAllocationCollision(error, allocator);
+// Cross-Image read stability is pre-flight checked immediately before publication (no multi-Image
+// transaction lock exists). An owner-allocated `VersionConflictError` is translated statically to
+// `OwnerAllocationCollisionError` (zero leaked id/version/cause, and zero partial writes).
+async function applyImportPlan(images, {imageId, changes, expectedFrontier, crossImageReads, allocator}) {
+  for (const {imageId: depImageId, objectId, expectedVersion} of crossImageReads) {
+    // eslint-disable-next-line no-await-in-loop
+    const latest = (await images.getRecord(depImageId, objectId)) ?? null;
+    const actualVersion = latest ? latest._version : null;
+    if (actualVersion !== expectedVersion) {
+      fail(
+        'Project file projection import refused: a cross-Image dependency changed between RESOLVE '
+        + 'and APPLY; nothing was written',
+      );
     }
-    const storedRecords = Array.isArray(result) ? result : [result];
-    records.forEach((record, index) => storedVersions.set(record._version, storedRecords[index]?._version));
+  }
+  if (changes.length === 0) return null;
+  try {
+    return await images.publishRecordChangesAtFrontier(imageId, changes, expectedFrontier);
+  } catch (error) {
+    throw translateOwnerAllocationCollision(error, allocator);
   }
 }
 
-// RESOLVE (ADR 0110): decide what importing `manifest` does, and write nothing. It reads the
-// existing Project and its descriptor and resolves every member to reuse, create or update, with
-// the exact record ids involved; a minted CodeArtifact revision id or bundle record id is minted
-// here and is part of the plan. The result is the plan's writes and what the import will report.
+// RESOLVE (ADR 0110): decide what importing `manifest` does, and write nothing. Captures
+// `expectedFrontier` BEFORE reading the Project or any record in `imageId`, so any change to
+// `imageId` (including a non-mutated dependency) between RESOLVE and APPLY advances the frontier
+// and atomically rejects publication with zero writes.
 async function resolveProjectFileProjectionImport({images, imageId, files, manifest, crypto, demandRead}) {
+  const expectedFrontier = await images.frontier(imageId);
   const plan = await createImportPlan(images, {
     project: {
       imageId,
@@ -1372,18 +1485,21 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
     );
   }
 
-  // An id the default provider allocated is not demanded. If a record is already there the
-  // import stops here, before any write.
+  // An id the default provider allocated is not demanded by id. If a record is already there the
+  // import stops here, before any write, without disclosing the id or occupant.
   await plan.refuseOccupiedAllocations();
   // Every id the plan writes at has now been demanded to read (an id from a supplied `crypto`
   // when it was minted), or is the Project's own storage, or is an owner-allocated id found free.
-  const creations = await plan.creations();
-  const edges = await plan.classifyEdges(creations);
+  const {changes, creations, freshlyCreated} = await plan.buildPublicationPlan(imageId);
+  const edges = await plan.classifyEdges(imageId, changes, freshlyCreated);
+  const crossImageReads = plan.crossImageReads(imageId);
 
   return {
-    writes: plan.writes,
+    changes,
     edges,
     creations,
+    expectedFrontier,
+    crossImageReads,
     allocator: plan.allocator,
     isOwnerMinted: plan.isOwnerMinted,
     outcome: {
@@ -1399,30 +1515,40 @@ async function resolveProjectFileProjectionImport({images, imageId, files, manif
 }
 
 // The one import, for the unauthorised function and the authorized seam alike: RESOLVE, then
-// `demandWrite` on every record the plan creates or updates at an id the caller selected, then
-// APPLY. Nothing is written before `demandWrite` returns. A record at an id minted during RESOLVE
-// from the default provider is an allocation by the owner of the import: nobody can hold a grant
-// on such an id, its write is insert-only, and it is not demanded. An id minted from a supplied
-// `crypto` is caller-selected and is demanded. The reported descriptor is read back after the
-// writes.
+// `demandWrite` on every caller-selected record id, `demandEdgeWrite` on every new/changed edge to
+// a non-fresh record, `admitCreations` (`project/materialize`) on every distinct `(kind,
+// representation?)` of freshly created records, then ONE atomic `publishRecordChangesAtFrontier`
+// APPLY. Nothing is written before every demand returns.
 async function importManifestIntoImage({
   images, imageId, files, manifest, crypto, demandRead, demandWrite, demandEdgeWrite, admitCreations,
 }) {
-  const {writes, edges, creations, allocator, isOwnerMinted, outcome} = await resolveProjectFileProjectionImport({
+  const {
+    changes,
+    edges,
+    creations,
+    expectedFrontier,
+    crossImageReads,
+    allocator,
+    isOwnerMinted,
+    outcome,
+  } = await resolveProjectFileProjectionImport({
     images, imageId, files, manifest, crypto, demandRead,
   });
   demandWrite(
-    writes
-      .flatMap((write) => write.records.map((record) => ({imageId: write.imageId, objectId: record.id})))
+    changes
+      .map((change) => ({imageId, objectId: (change.insert ?? change.update).id}))
       .filter((identity) => !isOwnerMinted(identity.imageId, identity.objectId)),
   );
   // A new or changed edge to a record this import does not create needs `object/edge-write` on
   // its target, the operation and resource of the creation and mutation lanes (ADR 0062, 0065).
+  // Edges to genuinely new records created in THIS SAME atomic publication are exempt (ADR 0067),
+  // once those creations are independently admitted below.
   demandEdgeWrite(edges.filter((edge) => edge.classification === 'demanded').map((edge) => edge.to));
-  // Creation authority is not demanded yet (ADR 0110, what blocks leaving draft). `creations`
-  // names every record the plan creates, its kind and whether it is executable material.
+  // Every freshly created record in `changes` (Shapes, Objects, CodeArtifacts with exact
+  // representation, LexicalEnvironments, Blocks — owner-allocated and caller-selected alike, with
+  // zero hidden creation exemptions) must be explicitly admitted by `project/materialize`.
   admitCreations(creations);
-  await applyImportPlan(images, writes, allocator);
+  await applyImportPlan(images, {imageId, changes, expectedFrontier, crossImageReads, allocator});
 
   const descriptor = await readProjectDescriptor({
     images,
@@ -1477,10 +1603,13 @@ async function importProjectFileProjection({
     !images
     || typeof images.getRecord !== 'function'
     || typeof images.getObject !== 'function'
-    || typeof images.putObject !== 'function'
-    || typeof images.putCodeArtifact !== 'function'
+    || typeof images.frontier !== 'function'
+    || typeof images.publishRecordChangesAtFrontier !== 'function'
   ) {
-    fail('importProjectFileProjection requires an ImageService with getRecord, getObject, putObject, and putCodeArtifact');
+    fail(
+      'importProjectFileProjection requires an ImageService with getRecord, getObject, frontier, '
+      + 'and publishRecordChangesAtFrontier',
+    );
   }
   requiredText(imageId, 'imageId');
   const {manifest} = importableManifestFromFiles(files, manifestPath);
@@ -1833,7 +1962,13 @@ async function observeExportRecords(images, targets, demandRead) {
 //      `addedReferencesOfRecord`) to a record this import does not create, excluding the four
 //      fixed infrastructure edges (`isInfrastructureEdge`), in canonical order before the first
 //      write.
-//   6. APPLY: exactly the writes of that plan.
+//   6. `project/materialize` on `(imageId, projectId, kind[, representation])` for every distinct
+//      `(kind, representation?)` of freshly created records in the planned publication (owner-
+//      allocated and caller-selected alike, including Project representation records when created),
+//      in canonical order before APPLY.
+//   7. APPLY: ONE atomic `publishRecordChangesAtFrontier` conditional on the frontier captured at
+//      the start of RESOLVE (and every updated record's observed `_version`), after pre-flight
+//      checking any cross-Image read stability.
 //
 // One refusal at any step refuses the import with nothing written.
 async function authorizedImportProjectFileProjection({
@@ -1850,10 +1985,13 @@ async function authorizedImportProjectFileProjection({
     !images
     || typeof images.getRecord !== 'function'
     || typeof images.getObject !== 'function'
-    || typeof images.putObject !== 'function'
-    || typeof images.putCodeArtifact !== 'function'
+    || typeof images.frontier !== 'function'
+    || typeof images.publishRecordChangesAtFrontier !== 'function'
   ) {
-    fail('authorizedImportProjectFileProjection requires an ImageService with getRecord, getObject, putObject, and putCodeArtifact');
+    fail(
+      'authorizedImportProjectFileProjection requires an ImageService with getRecord, getObject, '
+      + 'frontier, and publishRecordChangesAtFrontier',
+    );
   }
   requiredText(imageId, 'imageId');
   // 1. Validate pure caller inputs and manifest BEFORE any authority check or storage read.
@@ -1873,7 +2011,7 @@ async function authorizedImportProjectFileProjection({
   demandRead([project]);
   demandWrite([project]);
 
-  // 3-5. The one import. The Project object's write is already demanded.
+  // 3-7. The one import. The Project object's write is already demanded.
   return await importManifestIntoImage({
     images,
     imageId,
@@ -1885,8 +2023,10 @@ async function authorizedImportProjectFileProjection({
       (identity) => identity.imageId !== project.imageId || identity.objectId !== project.objectId,
     )),
     demandEdgeWrite: demand(OBJECT_EDGE_WRITE_OPERATION),
-    // No creation authority exists to demand yet; see ADR 0110, what blocks leaving draft.
-    admitCreations: () => {},
+    admitCreations: (creations) => requireProjectMaterializations(
+      (demanded) => invokeRequire(require, authority, authorityContext, demanded.operation, demanded.resource),
+      {imageId, projectId: manifest.projectId, entries: creations},
+    ),
   });
 }
 
