@@ -125,6 +125,76 @@ export async function proveVersionConflicts(backend) {
   assert.equal(await backend.get(CONFLICTS, 'staged'), undefined);
 }
 
+export async function proveCoreOutcomeControls(backend) {
+  assert.equal(typeof backend.ApplicationDatabaseError, 'function', 'Core v0.4.4 ApplicationDatabaseError must be wired');
+  assert.equal(typeof backend.recoverApplicationCallbackError, 'function', 'Core v0.4.4 recoverApplicationCallbackError must be wired');
+
+  const unrelated = new Error('unrelated callback rejection for Core v0.4.4 outcome check');
+  const envelope = await backend.transaction(async (transaction) => {
+    await transaction.put(CONFLICTS, 'rolled-back-control', {value: 'must-not-commit'}, {expectedVersion: 0});
+    throw unrelated;
+  }).then(() => null, (error) => error);
+
+  assert.ok(envelope instanceof backend.ApplicationDatabaseError, 'unrelated callback error stays in Core envelope');
+  assert.equal(envelope.provenance, 'application_callback');
+  assert.equal(envelope.transactionOutcome, 'not_committed');
+  assert.equal(envelope.transactionSettlement, 'rolled_back');
+  assert.equal(envelope.storageRetrySafe, true);
+  assert.equal(envelope.rollbackError, null);
+  assert.equal(backend.nonCommitSettlement(envelope), 'rolled-back');
+  assert.equal(backend.confirmsNoCommit(envelope), true);
+  const recovery = backend.recoverApplicationCallbackError(envelope);
+  assert.equal(recovery.recovered, true);
+  assert.equal(recovery.error, unrelated);
+  assert.equal(await backend.get(CONFLICTS, 'rolled-back-control'), undefined);
+
+  const callerConstructed = new backend.ApplicationDatabaseError('caller-constructed', {
+    code: 'QUERY_FAILED',
+    operation: 'transaction',
+    provenance: 'application_callback',
+    transactionOutcome: 'not_committed',
+    transactionSettlement: 'rolled_back',
+    storageRetrySafe: true,
+    rollbackError: null,
+  });
+  const negativeControls = [
+    ['forged plain object', Object.freeze({
+      name: 'ApplicationDatabaseError',
+      code: 'QUERY_FAILED',
+      operation: 'transaction',
+      provenance: 'application_callback',
+      transactionOutcome: 'not_committed',
+      transactionSettlement: 'rolled_back',
+      storageRetrySafe: true,
+      rollbackError: null,
+    })],
+    ['shallow spread copy', Object.freeze({...envelope})],
+    ['prototype descriptor clone', Object.freeze(Object.defineProperties(
+      Object.create(Object.getPrototypeOf(envelope)),
+      Object.getOwnPropertyDescriptors(envelope),
+    ))],
+    ['proxy over authentic error', new Proxy(envelope, {})],
+    ['caller-constructed ApplicationDatabaseError', callerConstructed],
+  ];
+  for (const [label, candidate] of negativeControls) {
+    const rec = backend.recoverApplicationCallbackError(candidate);
+    assert.equal(rec.recovered, false, `${label}: must not recover callback`);
+    assert.equal(rec.reason, 'not_core_error', `${label}: must fail Core branding`);
+    assert.equal(backend.nonCommitSettlement(candidate), null, `${label}: must not classify settlement`);
+    assert.equal(backend.confirmsNoCommit(candidate), false, `${label}: must not confirm non-commit`);
+  }
+  return {
+    verified: true,
+    observedEnvelope: {
+      provenance: envelope.provenance,
+      transactionOutcome: envelope.transactionOutcome,
+      transactionSettlement: envelope.transactionSettlement,
+      storageRetrySafe: envelope.storageRetrySafe,
+    },
+    negativeControlsRejected: negativeControls.length,
+  };
+}
+
 export async function assertTransactionResult(backend) {
   assert.deepEqual(
     await backend.get('things', 'one'),

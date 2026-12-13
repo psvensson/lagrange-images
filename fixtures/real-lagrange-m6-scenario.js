@@ -75,10 +75,14 @@ export async function loadSharedLifeFixture() {
   );
 }
 
-export async function proveSharedLife(sharedServer, fixture) {
+export async function proveSharedLife(sharedServer, fixture, coreContract = {}) {
   const imageId = 'life-native-m6';
   let runtimeA = null;
   let runtimeB = null;
+  const coreErrorOptions = {
+    ...(coreContract.ApplicationDatabaseError ? {ApplicationDatabaseError: coreContract.ApplicationDatabaseError} : {}),
+    ...(coreContract.recoverApplicationCallbackError ? {recoverApplicationCallbackError: coreContract.recoverApplicationCallbackError} : {}),
+  };
 
   try {
     stage('proving one public write round-trip before attaching Life Images sessions');
@@ -91,6 +95,7 @@ export async function proveSharedLife(sharedServer, fixture) {
           runtime: sharedServer,
           ownsRuntime: false,
           namespace: 'lagrange-images-m6',
+          ...coreErrorOptions,
         }),
       },
     });
@@ -102,6 +107,7 @@ export async function proveSharedLife(sharedServer, fixture) {
           runtime: sharedServer,
           ownsRuntime: false,
           namespace: 'lagrange-images-m6',
+          ...coreErrorOptions,
         }),
       },
     });

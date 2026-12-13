@@ -593,18 +593,20 @@ test('a target branch advanced just as the merge publishes refuses the merge wit
 // (ADR 0109). A caller restricted to its grants must not receive backend-derived text, so the
 // authorized seam raises the same class with the same closed fields and no cause, as it already
 // strips the backend's conflicts down to a BranchConflictError.
-for (const [label, {name, inject}] of Object.entries({
+for (const [label, {name, expectedSettlement, inject}] of Object.entries({
   'an unknown outcome': {
     name: 'RecordPublicationOutcomeUnknownError',
+    expectedSettlement: undefined,
     // The backend commits, and its answer is lost.
     inject: (runtime, body) => withTransaction(runtime.backend, async (transact, work) => {
       await transact(work);
       throw new Error('backend detail: node 7 lost the reply for lagrange_images_records');
     }, body),
   },
-  'a confirmed non-commit': {
+  'a confirmed non-commit (unspecified settlement)': {
     name: 'RecordPublicationNotCommittedError',
-    // The backend fails inside the transaction, rolls back, and confirms it.
+    expectedSettlement: 'unspecified',
+    // The backend fails inside the transaction, rolls back, and confirms it via boolean confirmsNoCommit.
     inject: async (runtime, body) => {
       runtime.backend.confirmsNoCommit = () => true;
       try {
@@ -617,6 +619,40 @@ for (const [label, {name, inject}] of Object.entries({
       }
     },
   },
+  'a confirmed non-commit with completed rollback': {
+    name: 'RecordPublicationNotCommittedError',
+    expectedSettlement: 'rolled-back',
+    inject: async (runtime, body) => {
+      runtime.backend.confirmsNoCommit = () => true;
+      runtime.backend.nonCommitSettlement = () => 'rolled-back';
+      try {
+        return await withMutatingCalls(runtime.backend, async (operation, call) => {
+          await call();
+          throw new Error('backend detail: node 7 rolled back lagrange_images_records');
+        }, body);
+      } finally {
+        delete runtime.backend.confirmsNoCommit;
+        delete runtime.backend.nonCommitSettlement;
+      }
+    },
+  },
+  'a confirmed non-commit with cleanup pending': {
+    name: 'RecordPublicationNotCommittedError',
+    expectedSettlement: 'cleanup-pending',
+    inject: async (runtime, body) => {
+      runtime.backend.confirmsNoCommit = () => true;
+      runtime.backend.nonCommitSettlement = () => 'cleanup-pending';
+      try {
+        return await withMutatingCalls(runtime.backend, async (operation, call) => {
+          await call();
+          throw new Error('backend detail: node 7 aborted lagrange_images_records with cleanup pending');
+        }, body);
+      } finally {
+        delete runtime.backend.confirmsNoCommit;
+        delete runtime.backend.nonCommitSettlement;
+      }
+    },
+  },
 })) {
   test(`${label} reaches the authorized caller without the backend's failure`, async () => {
     const leaks = (error) => /backend detail|node 7|lagrange_images_records/.test(`${inspect(error, {depth: 6})} ${error.stack}`);
@@ -626,6 +662,7 @@ for (const [label, {name, inject}] of Object.entries({
         images: runtime.images, imageId: MAIN, baseBranch: 'base', sourceBranch: 'feature', sourceImageId: FEATURE, targetBranch: 'main',
       }).then(() => null, (thrown) => thrown));
       assert.equal(error?.name, name);
+      assert.equal(error.settlement, expectedSettlement);
       assert.match(error.cause.message, /backend detail/);
       assert.equal(leaks(error), true);
     });
@@ -633,6 +670,10 @@ for (const [label, {name, inject}] of Object.entries({
       const seen = observe(runtime, MERGE_GRANTS);
       const error = await inject(runtime, () => merge(seen).then(() => null, (thrown) => thrown));
       assert.equal(error?.name, name);
+      assert.equal(error.settlement, expectedSettlement);
+      if (expectedSettlement !== undefined) {
+        assert.throws(() => { error.settlement = 'rolled-back'; }, TypeError, 'settlement is read-only');
+      }
       assert.equal(error.cause, undefined);
       assert.equal(Object.hasOwn(error, 'cause'), false);
       assert.equal(leaks(error), false, inspect(error, {depth: 6}));

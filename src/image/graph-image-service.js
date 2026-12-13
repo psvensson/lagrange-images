@@ -1,6 +1,7 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
 import {
   BackendContractError,
+  PUBLICATION_NON_COMMIT_SETTLEMENT,
   StreamRevisionConflictError,
   VersionConflictError,
   assertAppendRevision,
@@ -443,23 +444,48 @@ class RecordPublicationOutcomeUnknownError extends Error {
   }
 }
 
-// ADR 0109. The publication was NOT committed, confirmed: the backend failed after the
-// publication's first write was issued, with something other than one of its two contract
-// conflicts, and the backend itself establishes that its transaction committed nothing
-// (`confirmsNoCommit`, src/backend/backend-contract.js). The Image holds exactly what it held.
-// Distinct from a conflict, which says the Image moved, and from an unknown outcome, which says
-// nothing can be assumed. `cause` is the backend's failure.
+const VALID_NON_COMMIT_SETTLEMENTS = new Set(Object.values(PUBLICATION_NON_COMMIT_SETTLEMENT));
+
+// ADR 0109 (+ Core v0.4.4 amendment). The publication was NOT committed, confirmed: the backend
+// failed after the publication's first write was issued, with something other than one of its two
+// contract conflicts, and the backend itself establishes that its transaction committed nothing
+// (`confirmsNoCommit` / `nonCommitSettlement`, src/backend/backend-contract.js). The Image holds
+// exactly what it held. Distinct from a conflict, which says the Image moved, and from an unknown
+// outcome, which says nothing can be assumed. `settlement` is a closed read-only vocabulary
+// ('rolled-back' | 'cleanup-pending' | 'unspecified') that preserves truthful settlement status
+// without disclosing backend internals. `cause` is the backend's failure (stripped at authorized
+// seams).
 class RecordPublicationNotCommittedError extends Error {
-  constructor({imageId, expectedFrontier, changeCount}, options = {}) {
+  constructor(
+    {
+      imageId,
+      expectedFrontier,
+      changeCount,
+      settlement = PUBLICATION_NON_COMMIT_SETTLEMENT.UNSPECIFIED,
+    },
+    options = {},
+  ) {
+    if (!VALID_NON_COMMIT_SETTLEMENTS.has(settlement)) {
+      throw new TypeError(`invalid record publication non-commit settlement: ${String(settlement)}`);
+    }
+    const detail = settlement === PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING
+      ? 'the backend confirmed abort with cleanup pending'
+      : 'the backend confirmed that nothing was written';
     super(
       `publishing ${changeCount} record change(s) at frontier ${expectedFrontier} of image ${imageId} `
-      + 'failed and was not committed: the backend confirmed that nothing was written',
+      + `failed and was not committed: ${detail}`,
       options,
     );
     this.name = 'RecordPublicationNotCommittedError';
     this.imageId = imageId;
     this.expectedFrontier = expectedFrontier;
     this.changeCount = changeCount;
+    Object.defineProperty(this, 'settlement', {
+      value: settlement,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
   }
 }
 
@@ -651,10 +677,24 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
   } catch (error) {
     if (!issued || isBackendContractConflict(error)) throw error;
     for (const id of byId.keys()) service.locator.invalidate?.(objectRef(imageId, id));
-    const Outcome = service.backend.confirmsNoCommit?.(error) === true
-      ? RecordPublicationNotCommittedError
-      : RecordPublicationOutcomeUnknownError;
-    throw new Outcome({imageId, expectedFrontier, changeCount: staged.length}, {cause: error});
+    if (service.backend.confirmsNoCommit?.(error) === true) {
+      const rawSettlement = typeof service.backend.nonCommitSettlement === 'function'
+        ? service.backend.nonCommitSettlement(error)
+        : null;
+      const settlement =
+        rawSettlement === PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK ||
+        rawSettlement === PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING
+          ? rawSettlement
+          : PUBLICATION_NON_COMMIT_SETTLEMENT.UNSPECIFIED;
+      throw new RecordPublicationNotCommittedError(
+        {imageId, expectedFrontier, changeCount: staged.length, settlement},
+        {cause: error},
+      );
+    }
+    throw new RecordPublicationOutcomeUnknownError(
+      {imageId, expectedFrontier, changeCount: staged.length},
+      {cause: error},
+    );
   }
   for (const id of byId.keys()) service.locator.invalidate?.(objectRef(imageId, id));
   return Object.freeze({
