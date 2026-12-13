@@ -116,6 +116,15 @@ test('portable-runtime exposes identical collaborative owner functions as runtim
       `${fnName} must be the exact same owner function on both roots`,
     );
   }
+  // ADR 0109: a portable host tells the answers of a merge apart by the owners' own classes.
+  for (const name of [
+    'BranchConflictError', 'BranchDivergenceError',
+    'RecordPublicationNotCommittedError', 'RecordPublicationOutcomeUnknownError',
+  ]) {
+    assert.equal(typeof portable[name], 'function', `${name} must be exported`);
+    assert.equal(portable[name], nodeRuntime[name], `${name} must be the exact same class on both roots`);
+    assert.ok(portable[name].prototype instanceof Error, `${name} is an error class`);
+  }
   // ADR 0104: a portable host names Project test execution grants with the owner's vocabulary.
   assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, 'project-test/execute');
   assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, nodeRuntime.PROJECT_TEST_EXECUTE_OPERATION);

@@ -344,6 +344,29 @@ class LagrangeBackend {
       throw error;
     }
   }
+
+  // Whether `error`, as `transaction()` rejected with it, establishes that the transaction
+  // committed nothing (the optional backend capability of ADR 0109). The adapter is the one
+  // reader of Core's public ApplicationDatabase envelope. Read at the integration pin
+  // (Core fdfeb23, src/query/application-database.js and
+  // src/query/distributed/distributed-transaction-commit-point.js), transaction(callback)
+  // rejects in exactly these ways once BEGIN has succeeded:
+  //   - a rejected callback or a failed statement: one ROLLBACK, then the failure itself,
+  //     operation 'query', rollbackError null. COMMIT was never sent;
+  //   - the same with a failed ROLLBACK: a wrapper carrying `rollbackError`;
+  //   - a failed COMMIT: code TRANSACTION_OUTCOME_UNKNOWN, unless the engine typed the COMMIT as
+  //     before its commit point ("nothing was committed"), then the plain failure with
+  //     operation 'commit'.
+  // Only the first and the last confirm. A failed ROLLBACK, an unknown commit outcome, a failed
+  // BEGIN and anything that is not this envelope confirm nothing. Matched by name and fields,
+  // as the conflict recovery above: Core's error class is not importable here.
+  confirmsNoCommit(error) {
+    return error !== null && typeof error === 'object'
+      && error.name === 'ApplicationDatabaseError'
+      && typeof error.code === 'string' && error.code !== 'TRANSACTION_OUTCOME_UNKNOWN'
+      && (error.operation === 'query' || error.operation === 'commit')
+      && error.rollbackError === null;
+  }
 }
 
 export {LagrangeBackend};

@@ -362,8 +362,8 @@ test('warm binding changes when any suite scenario or support input changes', as
   const root = await mkdtemp(join(tmpdir(), 'm6-warm-bindings-'));
   t.after(() => rm(root, {recursive: true, force: true}));
   const paths = ['fixtures/real-lagrange-backend-process.js', 'fixtures/real-lagrange-suite.js',
-    'fixtures/real-lagrange-backend-scenarios.js', 'fixtures/real-lagrange-m6-scenario.js',
-    'fixtures/real-lagrange-core-peer.js',
+    'fixtures/real-lagrange-backend-scenarios.js', 'fixtures/record-publication-overlap-scenario.js',
+    'fixtures/real-lagrange-m6-scenario.js', 'fixtures/real-lagrange-core-peer.js',
     'fixtures/real-lagrange-m6-shared-server-process.js', 'src/runtime.js',
     'src/backend/lagrange-backend.js', 'src/backend/lagrange-schema.js',
     'src/image/graph-image-service.js', 'src/compilation/compilation-service.js',

@@ -15,6 +15,7 @@ import {
 } from '../graph/branches.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
 import {rehomeRecordToImage} from '../graph/merge.js';
+import {RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError} from '../image/graph-image-service.js';
 import {parseObjectVersionToken} from '../object/version-token.js';
 import {isObjectRef} from '../value/index.js';
 import {diffProjectDescriptors} from './diff.js';
@@ -383,6 +384,11 @@ async function authorizedDiffBranches({
   });
 }
 
+const PUBLICATION_FAILURES = new Map([
+  ['RecordPublicationNotCommittedError', RecordPublicationNotCommittedError],
+  ['RecordPublicationOutcomeUnknownError', RecordPublicationOutcomeUnknownError],
+]);
+
 async function authorizedMergeBranches({
   images,
   imageId,
@@ -435,19 +441,33 @@ async function authorizedMergeBranches({
     );
   };
 
-  return await mergeBranches({
-    images,
-    imageId,
-    baseFrontier,
-    baseBranch,
-    sourceBranch,
-    sourceImageId,
-    targetBranch,
-    resolutions,
-    allowConflicts,
-    apply,
-    beforeApply: authorizeWrites,
-  });
+  try {
+    return await mergeBranches({
+      images,
+      imageId,
+      baseFrontier,
+      baseBranch,
+      sourceBranch,
+      sourceImageId,
+      targetBranch,
+      resolutions,
+      allowConflicts,
+      apply,
+      beforeApply: authorizeWrites,
+    });
+  } catch (error) {
+    // The publication's two failures that are not conflicts carry the backend's own failure as
+    // `cause` (ADR 0109). No backend-derived text reaches a caller restricted to its grants:
+    // the same class is raised with its closed fields (Image, frontier, change count) and no
+    // cause. Matched by name (docs/domain-agent-rules.md).
+    const Sanitized = PUBLICATION_FAILURES.get(error?.name);
+    if (Sanitized) {
+      throw new Sanitized({
+        imageId: error.imageId, expectedFrontier: error.expectedFrontier, changeCount: error.changeCount,
+      });
+    }
+    throw error;
+  }
 }
 
 async function authorizedDiffProjectBranches({
