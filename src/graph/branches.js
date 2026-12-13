@@ -733,8 +733,10 @@ async function mergeBranches({
   // parent, its code or its environment in a third Image.
   const foreignReads = mergePlanForeignReads(mergePlan, imageId);
   // And every non-fresh target of a newly introduced or position-moved reference written by this
-  // merge against the observed working state (bead lagrange-images-rm0h).
-  const edgeWriteTargets = mergePlanEdgeWriteTargets(mergePlan, imageId, workingRecords);
+  // merge against ALL live records at `observedHead` (including branch heads and
+  // `BRANCH_HEAD_SHAPE_ID`, so a caller-supplied resolution naming a pre-existing branch record
+  // can never classify it as freshly created; bead lagrange-images-rm0h).
+  const edgeWriteTargets = mergePlanEdgeWriteTargets(mergePlan, imageId, rawWorkingRecords);
   if (beforeApply !== null) {
     await beforeApply(Object.freeze({
       writeIds: Object.freeze([...writeIds]),

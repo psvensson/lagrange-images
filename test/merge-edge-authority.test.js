@@ -750,3 +750,77 @@ test(`witness: moving an existing reference to another structural position on th
   const {built} = await permissive(positionMoveScenario);
   await assertEdgeWriteRequired(positionMoveScenario, built.edges[0]);
 });
+
+// ── Resolution steering via branch bookkeeping records (rawWorkingRecords) ───────────────────
+
+// Two conflicting objects `c1` and `c2`. The caller resolves `c1` with the EXACT stored copy of a
+// pre-existing branch bookkeeping record (`branchObjectId('target')` or `BRANCH_HEAD_SHAPE_ID`)
+// while resolving `c2` with a new slot reference pointing to that bookkeeping record. Because
+// `applyImageMerge` skips writing `c1` (identical to storage), passing branch-filtered working
+// records to `mergePlanEdgeWriteTargets` would misclassify the bookkeeping record as freshly
+// created and exempt `c2`'s new edge to it.
+function bookkeepingResolutionScenario(bookkeepingId) {
+  return async (images) => {
+    await images.createImage({id: HOME});
+    await images.putShape(HOME, {id: 'note-shape', slots: SLOTS});
+    const base1 = await images.putObject(HOME, note(HOME, 'c1', textValue('-'), 'base1'));
+    const base2 = await images.putObject(HOME, note(HOME, 'c2', textValue('-'), 'base2'));
+    await createBranch({images, imageId: HOME, name: 'target'});
+    await createBranch({images, imageId: HOME, name: 'base'});
+    await forkImageFromBranch({
+      images, imageId: HOME, branchName: 'target', targetImageId: SOURCE, createBranchName: 'source',
+    });
+    const src1 = await images.getObject(SOURCE, 'c1');
+    const src2 = await images.getObject(SOURCE, 'c2');
+    await images.putObject(SOURCE, note(SOURCE, 'c1', textValue('-'), 'source1'), {expectedVersion: src1._version});
+    await images.putObject(SOURCE, note(SOURCE, 'c2', textValue('-'), 'source2'), {expectedVersion: src2._version});
+    await advanceBranch({images, imageId: SOURCE, name: 'source'});
+
+    await images.putObject(HOME, note(HOME, 'c1', textValue('-'), 'target1'), {expectedVersion: base1._version});
+    await images.putObject(HOME, note(HOME, 'c2', textValue('-'), 'target2'), {expectedVersion: base2._version});
+    await advanceBranch({images, imageId: HOME, name: 'target'});
+
+    const storedBookkeeping = await images.getRecord(HOME, bookkeepingId);
+    assert.ok(storedBookkeeping, `pre-existing bookkeeping record ${bookkeepingId} exists`);
+    return {
+      merge: {
+        imageId: HOME,
+        baseBranch: 'base',
+        sourceBranch: 'source',
+        sourceImageId: SOURCE,
+        targetBranch: 'target',
+        resolutions: {
+          c1: storedBookkeeping,
+          c2: {
+            kind: 'object',
+            imageId: HOME,
+            behavior: null,
+            metadata: {},
+            ...note(HOME, 'c2', ref(HOME, bookkeepingId), 'resolved'),
+          },
+        },
+      },
+      edges: [{position: `resolution edge to pre-existing ${bookkeepingId}`, from: 'c2', target: ref(HOME, bookkeepingId)}],
+      carried: [{from: 'c2', target: ref(HOME, 'note-shape')}],
+    };
+  };
+}
+
+for (const [label, bookkeepingId] of [
+  ['target branch head', branchObjectId('target')],
+  ['branch-head Shape', BRANCH_HEAD_SHAPE_ID],
+]) {
+  const scenario = bookkeepingResolutionScenario(bookkeepingId);
+
+  test(`witness: resolving a conflict with stored ${label} cannot exempt a new edge to it from ${EDGE_WRITE}`, async () => {
+    const {built} = await permissive(scenario);
+    await assertEdgeWriteRequired(scenario, built.edges[0]);
+  });
+
+  test(`positive control: with ${EDGE_WRITE} on ${label}, the bookkeeping-resolution merge succeeds and stores the edge`, async () => {
+    const {demands, built} = await permissive(scenario);
+    const run = await runMerge(scenario, {grants: demands});
+    assert.deepEqual(run.outcome, {applied: true, clean: true, fastForward: false});
+    assertStoresEdge(run, built.edges[0]);
+  });
+}

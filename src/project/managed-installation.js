@@ -466,7 +466,9 @@ async function installManagedProjectReleaseInternal({
   } catch (error) {
     if (approved) throw translateOwnerAllocationCollision(error, allocator); // No automatic reapproval/adopt-winner in this lane.
     const headId = installationHeadObjectId(normalizedRelease.projectId);
-    if (!(error instanceof VersionConflictError) || error.key !== headId) {
+    const isVersionConflict =
+      error instanceof VersionConflictError || error?.name === 'VersionConflictError';
+    if (!isVersionConflict || error.key !== headId) {
       throw translateOwnerAllocationCollision(error, allocator);
     }
     const winner = await readManagedProjectInstallation({
@@ -850,12 +852,13 @@ async function upgradeManagedProjectReleaseInternal({
   try {
     await images.publishRecordChangesAtFrontier(targetImageId, changes, expectedFrontier);
   } catch (error) {
-    if (error instanceof VersionConflictError && error.key !== existingState.headId) {
+    const isVersionConflict =
+      error instanceof VersionConflictError || error?.name === 'VersionConflictError';
+    if (isVersionConflict && error.key !== existingState.headId) {
       throw translateOwnerAllocationCollision(error, allocator);
     }
     const isConflict =
-      error instanceof VersionConflictError
-      || error?.name === 'VersionConflictError'
+      isVersionConflict
       || error instanceof StreamRevisionConflictError
       || error?.name === 'StreamRevisionConflictError';
     if (!isConflict) {

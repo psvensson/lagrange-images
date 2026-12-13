@@ -4,6 +4,7 @@ import {
   PROJECT_INSTALLATION_HEAD_SHAPE_ID,
   PROJECT_INSTALLATION_MEMBER_SHAPE_ID,
   PROJECT_INSTALLATION_SNAPSHOT_SHAPE_ID,
+  VersionConflictError,
   addProjectMember,
   authorizedUpgradeManagedProjectRelease,
   captureCurrentGraphProjectRelease,
@@ -17,13 +18,19 @@ import {
   objectResource,
   readProjectDescriptor,
   textValue,
+  upgradeManagedProjectRelease,
 } from '../src/runtime.js';
 import {OBJECT_EDGE_WRITE_OPERATION} from '../src/callable/image-creation-binding.js';
 import {referencesOfRecord} from '../src/graph/references.js';
 import {history, records} from '../src/image/storage-layout.js';
 import {SHAPE_INDEXED} from '../src/object/model.js';
 import {createProjectReleaseManifest} from '../src/project/model.js';
-import {PROJECT_MATERIALIZE_OPERATION, projectMaterializeResource} from '../src/project/object-demands.js';
+import {
+  OwnerAllocationCollisionError,
+  PROJECT_MATERIALIZE_OPERATION,
+  projectMaterializeResource,
+} from '../src/project/object-demands.js';
+import {getDefaultCryptoProvider, setDefaultCryptoProvider} from '../src/support/default-crypto.js';
 import {countingCrypto} from './support/managed-upgrade-grants.js';
 
 // Audit of `authorizedUpgradeManagedProjectRelease` against the edge rule (owner decision
@@ -760,6 +767,89 @@ test('witness: a mid-transaction backend failure during upgrade publication leav
       delete backend.confirmsNoCommit;
     }
     assert.equal(await rawState(backend), beforeState, 'mid-tx failure leaves zero records and unchanged head/frontier');
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('witness & control: non-instanceof embedder VersionConflictError translates to OwnerAllocationCollisionError on owner-allocated ids and propagates on caller-selected ids', async () => {
+  const runtime = await createRuntime({backend: {mode: 'mock'}});
+  try {
+    const {images} = runtime;
+    const backend = images.backend;
+    for (const id of ['src-1', 'src-2', DST]) await images.createImage({id});
+    await putBase(images, 'src-1');
+    await putConfig(images, 'src-1', 'v1');
+    const first = await capture(images, 'src-1', [['app/config', 'cfg'], ['lib/base', 'base']]);
+    const next = await capture(images, 'src-2', await NEXT.unchanged(images, 'src-2'));
+    await installManagedProjectRelease({
+      images, targetImageId: DST, release: first.release, material: first.material, crypto: countingCrypto('installed'),
+    });
+
+    const beforeState = await rawState(backend);
+    const makeEmbedderConflict = (key) => {
+      const foreign = new Error(`embedder version conflict on ${key}`);
+      foreign.name = 'VersionConflictError';
+      foreign.key = key;
+      foreign.expectedVersion = 0;
+      foreign.actualVersion = 1;
+      assert.equal(foreign instanceof VersionConflictError, false, 'non-instanceof embedder error');
+      return foreign;
+    };
+
+    // 1. Witness (owner-allocated id): must translate to static OwnerAllocationCollisionError
+    //    (not ManagedProjectInstallationError) with zero leaked id/cause and zero writes.
+    const originalDefault = getDefaultCryptoProvider();
+    let idx = 0;
+    const ownerIds = ['embedder-owner-1', 'embedder-owner-2', 'embedder-owner-3', 'embedder-owner-4', 'embedder-owner-5'];
+    setDefaultCryptoProvider({
+      secureRandomBytes: (n) => originalDefault.secureRandomBytes(n),
+      sha256: (bytes) => originalDefault.sha256(bytes),
+      aes256gcmEncrypt: (input) => originalDefault.aes256gcmEncrypt(input),
+      aes256gcmDecrypt: (input) => originalDefault.aes256gcmDecrypt(input),
+      uuid: () => ownerIds[idx++],
+    });
+    const proxyWithConflict = (collidingKey) => new Proxy(images, {
+      get(target, property) {
+        const value = target[property];
+        if (property !== 'publishRecordChangesAtFrontier') {
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return async () => {
+          throw makeEmbedderConflict(collidingKey);
+        };
+      },
+    });
+    try {
+      const ownerErr = await upgradeManagedProjectRelease({
+        images: proxyWithConflict('embedder-owner-1'),
+        targetImageId: DST,
+        release: next.release,
+        material: next.material,
+      }).then(() => null, (error) => error);
+      assert.ok(
+        ownerErr instanceof OwnerAllocationCollisionError,
+        `expected OwnerAllocationCollisionError, got ${ownerErr?.name}: ${ownerErr?.message}`,
+      );
+      assert.equal(ownerErr.cause, undefined);
+      assert.ok(!ownerErr.message.includes('embedder-owner-1'));
+      assert.equal(await rawState(backend), beforeState, 'zero writes on owner-allocated conflict');
+    } finally {
+      setDefaultCryptoProvider(originalDefault);
+    }
+
+    // 2. Positive control (caller-selected id): non-instanceof VersionConflictError propagates as
+    //    VersionConflictError (not swallowed as ManagedProjectInstallationError) with zero writes.
+    const callerErr = await upgradeManagedProjectRelease({
+      images: proxyWithConflict('caller-1'),
+      targetImageId: DST,
+      release: next.release,
+      material: next.material,
+      crypto: countingCrypto('caller'),
+    }).then(() => null, (error) => error);
+    assert.equal(callerErr?.name, 'VersionConflictError', `got ${callerErr?.name}: ${callerErr?.message}`);
+    assert.equal(callerErr?.key, 'caller-1');
+    assert.equal(await rawState(backend), beforeState, 'zero writes on caller-selected conflict');
   } finally {
     await runtime.close();
   }
