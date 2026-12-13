@@ -37,13 +37,20 @@
 
 import {getDefaultCryptoProvider, setDefaultCryptoProvider} from './support/default-crypto.js';
 import {createBackend} from './backend/create-backend.js';
-import {ImageService} from './image/graph-image-service.js';
+import {
+  ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
+} from './image/graph-image-service.js';
 import {createAuthorityService} from './authority/authority-service.js';
 import {DispatchRegistry, InvocationService} from './dispatch/invocation-service.js';
 import {ActivationExecutor} from './execution/activation-executor.js';
 import {
   ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_CONDITION_INSPECTION_REPORT_V1,
+  BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
+  ExecutedInspectionFailedError,
+  ExecutedInspectionRefusedError,
   authorizedInspectExecutionCondition,
   captureActivationStackReport,
   captureConditionAndStackReport,
@@ -235,6 +242,7 @@ import {
 import {
   BRANCH_HEAD_SHAPE_ID,
   BranchConflictError,
+  BranchDivergenceError,
   IMAGE_BRANCH_DESCRIPTOR_V1,
   advanceBranch,
   branchObjectId,
@@ -630,6 +638,11 @@ export {
   rehomeRecordToImage,
   BRANCH_HEAD_SHAPE_ID,
   BranchConflictError,
+  BranchDivergenceError,
+  // What a merge's publication may fail with besides a conflict (ADR 0109): owned by the Image
+  // service, raised to the callers of the merge functions below.
+  RecordPublicationNotCommittedError,
+  RecordPublicationOutcomeUnknownError,
   IMAGE_BRANCH_DESCRIPTOR_V1,
   advanceBranch,
   branchObjectId,
@@ -709,7 +722,12 @@ export {
   putPackageArchiveArtifact,
   reusePrecompiledWasmArtifact,
   ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_ACTIVATION_STACK_REPORT_V1,
+  AUTHORIZED_CONDITION_INSPECTION_REPORT_V1,
+  BLOCK_EXECUTE_OPERATION,
   CONDITION_INSPECTION_REPORT_V1,
+  ExecutedInspectionFailedError,
+  ExecutedInspectionRefusedError,
   authorizedInspectExecutionCondition,
   captureActivationStackReport,
   captureConditionAndStackReport,

@@ -333,3 +333,65 @@ test('attached Lagrange backends do not own a caller-managed shared runtime', as
     await runtime.stop();
   }
 });
+
+// ADR 0109: what a failed transaction establishes. The adapter owns the reading of Core's public
+// ApplicationDatabase envelope (Core `fdfeb23`, src/query/application-database.js): a rejected
+// callback or failed statement is rolled back and the failure itself is thrown, COMMIT never
+// having been sent; a failed ROLLBACK is a wrapper carrying `rollbackError`; a failed COMMIT is
+// TRANSACTION_OUTCOME_UNKNOWN unless the engine typed it as before its commit point. Emulated
+// envelopes at the adapter boundary, as above: this is not physical Core.
+test('SQL adapter confirms that nothing was committed only for Core\'s completed-rollback and before-commit-point envelopes', async () => {
+  const participantFailure = {code: 'DISTRIBUTED_PARTICIPANT_FAILURE'};
+  const envelopes = {
+    'completed rollback of a rejected callback': {confirmed: true, reject: (original) => completedRollbackEnvelope(original)},
+    'completed rollback of a failed statement': {
+      confirmed: true, reject: () => ({...completedRollbackEnvelope(undefined), ...participantFailure}),
+    },
+    'COMMIT failed before its commit point': {
+      confirmed: true, reject: () => ({...completedRollbackEnvelope(undefined), ...participantFailure, operation: 'commit'}),
+    },
+    'COMMIT whose outcome is unknown': {
+      reject: () => ({...completedRollbackEnvelope(undefined), code: 'TRANSACTION_OUTCOME_UNKNOWN', operation: 'commit'}),
+    },
+    'outcome-unknown code on a statement': {
+      reject: (original) => ({...completedRollbackEnvelope(original), code: 'TRANSACTION_OUTCOME_UNKNOWN'}),
+    },
+    'failed ROLLBACK': {
+      reject: (original) => ({...completedRollbackEnvelope(original), ...participantFailure, rollbackError: new Error('rollback broke')}),
+    },
+    'rollbackError absent': {
+      reject: (original) => { const {rollbackError, ...rest} = completedRollbackEnvelope(original); return rest; },
+    },
+    'BEGIN failed': {reject: () => ({...completedRollbackEnvelope(undefined), ...participantFailure, operation: 'begin'})},
+    'operation absent': {
+      reject: (original) => { const {operation, ...rest} = completedRollbackEnvelope(original); return rest; },
+    },
+    'another error name': {reject: (original) => ({...completedRollbackEnvelope(original), name: 'Error'})},
+    'code absent': {
+      reject: (original) => { const {code, ...rest} = completedRollbackEnvelope(original); return rest; },
+    },
+  };
+  for (const [label, {confirmed = false, reject}] of Object.entries(envelopes)) {
+    const {runtime, seen} = envelopingRuntime(reject);
+    const backend = new LagrangeBackend({runtime});
+    await backend.start();
+    try {
+      const failure = await backend.transaction(async (tx) => {
+        await tx.put('guarded-records', 'uncommitted', {value: 7}, {expectedVersion: 0});
+        throw new Error('callback failure');
+      }).then(() => null, (error) => error);
+      assert.equal(failure, seen.envelope, label);
+      assert.equal(backend.confirmsNoCommit(failure), confirmed, label);
+      // The stand-in did roll back in every case: the classification is about what the envelope
+      // establishes, and it never claims more than that.
+      assert.equal(await backend.get('guarded-records', 'uncommitted'), undefined, label);
+    } finally {
+      await backend.stop();
+    }
+  }
+  // Not an envelope at all, and a contract conflict (a refusal the caller already recognizes).
+  const backend = new LagrangeBackend({runtime: createSqliteApplicationRuntime()});
+  for (const value of [undefined, null, 'ApplicationDatabaseError', new Error('plain'), {}, new VersionConflictError({collection: 'c', key: 'k', expectedVersion: 0, actualVersion: 1})]) {
+    assert.equal(backend.confirmsNoCommit(value), false);
+  }
+});

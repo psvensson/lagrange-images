@@ -50,6 +50,12 @@ class StreamRevisionConflictError extends Error {
   }
 }
 
+// What a rejected transaction establishes is an explicit optional backend capability (ADR 0109):
+// `confirmsNoCommit(error)` answers true only when `error`, as this backend's `transaction()`
+// rejected with it, establishes that the transaction committed nothing. A backend without the
+// method, and any other answer, says nothing: the caller must treat the outcome as unknown. The
+// two contract conflicts above are refusals in their own right and need no such confirmation.
+
 function assertAppendRevision(revision) {
   if (!Number.isSafeInteger(revision) || revision < 0 || revision >= Number.MAX_SAFE_INTEGER) {
     throw new RangeError('expected stream revision must be a non-negative safe integer with room to append');

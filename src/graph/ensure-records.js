@@ -199,6 +199,43 @@ async function ensureLexicalEnvironment(images, imageId, desired, {conflict = de
   });
 }
 
+// Insert-only admission at a derived id that never adopts an existing record: absent -> insert
+// (`expectedVersion: 0`), already present or lost CAS -> conflict. Used when the caller planned
+// against an earlier observation where the record had to be new (ADR 0111 decision 6).
+async function createObject(images, imageId, desired, {conflict = defaultConflict} = {}) {
+  try {
+    return await images.putObject(imageId, desired, {expectedVersion: 0});
+  } catch (error) {
+    if (error?.name === 'VersionConflictError') throw conflict('object', imageId, desired.id);
+    throw error;
+  }
+}
+
+// Insert-only batch admission at derived ids that never adopts an existing record: all absent ->
+// one atomic `createRecords` batch (`expectedVersion: 0`), any existing record or lost CAS ->
+// conflict. Used when creating a new backing class that planning observed absent (ADR 0111).
+async function createObjects(images, imageId, desiredList, {conflict = defaultConflict} = {}) {
+  if (!Array.isArray(desiredList) || desiredList.length === 0) {
+    throw new TypeError('createObjects requires a non-empty list');
+  }
+  for (const method of ['getRecord', 'createRecords']) {
+    if (typeof images?.[method] !== 'function') throw new TypeError(`createObjects requires images.${method}`);
+  }
+  for (const desired of desiredList) {
+    if (await images.getRecord(imageId, desired.id)) {
+      throw conflict('object', imageId, desired.id);
+    }
+  }
+  try {
+    return await images.createRecords(imageId, desiredList.map((desired) => ({...desired, kind: 'object'})));
+  } catch (error) {
+    if (error?.name === 'VersionConflictError') {
+      throw conflict('object', imageId, desiredList[desiredList.length - 1].id);
+    }
+    throw error;
+  }
+}
+
 // ADR 0060. Object promotion writes at a derived id, so a retry after a lost acknowledgement
 // converges on the same durable object rather than minting a second identity for one transient one.
 async function ensureObject(images, imageId, desired, {conflict = defaultConflict, seed = false} = {}) {
@@ -266,6 +303,8 @@ export {
   blockProjection,
   canonicalRecordJson,
   codeArtifactProjection,
+  createObject,
+  createObjects,
   ensureBlock,
   ensureCodeArtifact,
   ensureCodeArtifacts,

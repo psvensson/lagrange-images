@@ -154,3 +154,75 @@ races: see "Not decided here".
 - **A second, authorized merge implementation that plans, authorizes and applies on its own.** Two
   implementations of one merge would have to agree on what is written. The callback keeps one.
 - **`object/create` for records the merge adds.** It would give that pair a second meaning.
+
+## Amendment (2026-12-11, bead `lagrange-images-36l5`): records outside the target Image
+
+The two history demands cover reconstructing the target and the source Image from their
+histories. They do not cover what a write resolves. A record the merge writes may name its
+Shape, a dependency, a parent environment, its code or its environment in another Image, and
+the Image service reads that record to validate the write. A resolution record is caller input,
+so a caller holding only what a merge inside one Image demands could make the seam read a Shape
+in an Image it held nothing on, and the three answers (no such Image, no such Shape, a Shape with
+other slots, the last one naming the slot ids) differed.
+
+The graph owner now lists those reads with the writes. `beforeApply` receives `foreignReads`
+besides `writeIds` and `removeIds`: every record outside the target Image that the plan's writes
+may resolve, for the same records, rehomed the same way, as the apply writes them.
+`resolvedReferencesOfRecord` (`src/graph/references.js`) names which references of a record a
+write resolves. The rule it restates is decided by the Image service's put-time validation
+(`validateCandidateRecord`); the list is a delegated statement of that rule for callers that
+must know it before the write, and a test pins, at the backend, that the validation reads
+exactly the listed records of another Image for an Object, a CodeArtifact, a LexicalEnvironment
+and a Block (a Shape holds no reference). `authorizedMergeBranches` demands `object/read` on
+each listed record, in canonical order, before the first write. A caller without the grant gets
+one `AuthorityError` naming the record, whatever the other Image holds; nothing is read from
+that Image and nothing is written.
+
+Consequences:
+
+- The list is made from every record the plan may write, including one the apply then finds
+  unchanged and does not write, exactly as `writeIds` is. A merge whose plan carries a target
+  record that names its Shape in another Image now needs `object/read` on that Shape even when
+  the caller supplied no such record. A caller that merged before on history and write grants
+  alone is refused until it holds it.
+- A reference that still names the SOURCE Image after rehoming (a caller-supplied resolution may
+  hold one) is outside the target Image and is demanded individually, although the source
+  history is held.
+- With the grant held, resolving a record of another Image may also read that Image's own
+  record, so "no such Image" and "no such record" remain different answers to a caller that
+  holds the grant on that record.
+
+Not established by this amendment:
+
+- The other write seams. Only the merge demands these reads. Whether another authorized seam can
+  be made to write a caller-supplied record naming an ungranted record is established seam by
+  seam: the file-projection import can (a CodeArtifact dependency; bead `lagrange-images-wnxa`);
+  the others were judged unreachable by reading only (bead `lagrange-images-36l5`), not by
+  execution.
+- References the validation does not resolve (slot and indexed values, bindings, content,
+  provenance, behavior) are stored as identities and are not demanded.
+- A reference to a record inside the target Image is read under the history demand, not under a
+  demand of its own.
+- The order of the read demands relative to the write demands is not a claim: both precede the
+  first write.
+
+## Amendment (2026-12-12, bead `lagrange-images-7pe2`): apply atomicity is decided by ADR 0109
+
+"Not decided here" left two items to that bead. [ADR 0109](0109-atomic-merge-publication.md)
+decides both:
+
+- **Apply atomicity.** The apply is no longer a sequence of separate writes. `applyImageMerge`
+  prepares one change list (the plan's record writes, its removals and the advance of the target
+  branch) and `GraphImageService.publishRecordChangesAtFrontier` commits it in one backend
+  transaction, conditional on the Image frontier `mergeBranches` observed before planning and on
+  the stored version of every record it names, or commits nothing. Where the text above says the
+  apply "writes onto the Image's current state, not onto the target branch's frontier" and that
+  the head recheck "does not make the apply atomic", ADR 0109 is the current statement: working
+  changes that are on neither branch are refused, and the recheck remains only as the earlier of
+  two refusals.
+- **Images with records on peers.** An applying merge on an Image service with peer topology is
+  refused. The diff and the plan without apply are unchanged.
+
+Everything this ADR decides about authority is unchanged: the demands, their order, and the
+`beforeApply` contract (`writeIds`, `removeIds`, `foreignReads`). The one mutating call the merge
+now makes names a subset of the announced records and the target branch head.

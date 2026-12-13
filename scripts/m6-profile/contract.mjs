@@ -95,6 +95,7 @@ export function fingerprintSources(options) {
   const fixtureInputs = [...(extractedScenario ? ['fixtures/real-lagrange-m6-scenario.js',
     'fixtures/real-lagrange-core-peer.js'] : []),
     ...(warm ? ['fixtures/real-lagrange-suite.js', 'fixtures/real-lagrange-backend-scenarios.js',
+      'fixtures/record-publication-overlap-scenario.js',
       'fixtures/real-lagrange-m6-shared-server-process.js'] : [])];
   const paths = [fixture, ...[...fixtureInputs, 'src/runtime.js', 'src/backend/lagrange-backend.js',
     'src/backend/lagrange-schema.js', 'src/image/graph-image-service.js',

@@ -15,6 +15,7 @@ import {
 } from '../graph/branches.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
 import {rehomeRecordToImage} from '../graph/merge.js';
+import {RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError} from '../image/graph-image-service.js';
 import {parseObjectVersionToken} from '../object/version-token.js';
 import {isObjectRef} from '../value/index.js';
 import {diffProjectDescriptors} from './diff.js';
@@ -383,6 +384,11 @@ async function authorizedDiffBranches({
   });
 }
 
+const PUBLICATION_FAILURES = new Map([
+  ['RecordPublicationNotCommittedError', RecordPublicationNotCommittedError],
+  ['RecordPublicationOutcomeUnknownError', RecordPublicationOutcomeUnknownError],
+]);
+
 async function authorizedMergeBranches({
   images,
   imageId,
@@ -422,25 +428,46 @@ async function authorizedMergeBranches({
   // Before the first mutation: every target record the plan may write or remove. The graph owner
   // lists them for the plan it is about to apply and applies that plan and no other, so a branch
   // that advances meanwhile cannot add a write that was not demanded.
-  const authorizeWrites = ({writeIds, removeIds}) => requireObjects(
-    require,
-    OBJECT_WRITE_OPERATION,
-    [...writeIds, ...removeIds].map((objectId) => ({imageId, objectId})),
-  );
+  // The histories demanded above cover every read inside the two Images. A written record that
+  // names its Shape, a dependency, a parent, its code or its environment in a THIRD Image makes
+  // the write read that record too, so it is demanded first: one refusal, whatever that Image
+  // holds, and nothing read from it (bead lagrange-images-36l5).
+  const authorizeWrites = ({writeIds, removeIds, foreignReads}) => {
+    requireObjects(require, OBJECT_READ_OPERATION, foreignReads);
+    requireObjects(
+      require,
+      OBJECT_WRITE_OPERATION,
+      [...writeIds, ...removeIds].map((objectId) => ({imageId, objectId})),
+    );
+  };
 
-  return await mergeBranches({
-    images,
-    imageId,
-    baseFrontier,
-    baseBranch,
-    sourceBranch,
-    sourceImageId,
-    targetBranch,
-    resolutions,
-    allowConflicts,
-    apply,
-    beforeApply: authorizeWrites,
-  });
+  try {
+    return await mergeBranches({
+      images,
+      imageId,
+      baseFrontier,
+      baseBranch,
+      sourceBranch,
+      sourceImageId,
+      targetBranch,
+      resolutions,
+      allowConflicts,
+      apply,
+      beforeApply: authorizeWrites,
+    });
+  } catch (error) {
+    // The publication's two failures that are not conflicts carry the backend's own failure as
+    // `cause` (ADR 0109). No backend-derived text reaches a caller restricted to its grants:
+    // the same class is raised with its closed fields (Image, frontier, change count) and no
+    // cause. Matched by name (docs/domain-agent-rules.md).
+    const Sanitized = PUBLICATION_FAILURES.get(error?.name);
+    if (Sanitized) {
+      throw new Sanitized({
+        imageId: error.imageId, expectedFrontier: error.expectedFrontier, changeCount: error.changeCount,
+      });
+    }
+    throw error;
+  }
 }
 
 async function authorizedDiffProjectBranches({
