@@ -1,5 +1,6 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
 import {objectRef, textValue} from '../value/index.js';
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {
   FOREIGN_RUNTIME_CALL_OPERATION,
   foreignRuntimeCallResource,
@@ -165,14 +166,16 @@ function createForeignRuntimeBindingV1Executor({
         || typeof code.metadata?.requiredOperation === 'string',
       );
       if (enforceCallAuthority) {
-        if (typeof require !== 'function') {
-          throw new TypeError('foreign runtime binding with requireCallAuthority requires a require(demand) function');
-        }
+        assertSynchronousRequire(require, 'foreign runtime binding with requireCallAuthority');
         const operation = typeof code.metadata?.requiredOperation === 'string' && code.metadata.requiredOperation.length > 0
           ? code.metadata.requiredOperation
           : FOREIGN_RUNTIME_CALL_OPERATION;
         const resource = foreignRuntimeCallResource(definitionRef.imageId, definitionRef.objectId, target);
-        require({operation, resource});
+        invokeRequireSynchronously(
+          require,
+          {operation, resource},
+          'foreign runtime binding with requireCallAuthority',
+        );
       }
 
       const types = descriptor.types ?? {};

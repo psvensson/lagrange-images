@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
 import {
   IMAGE_HISTORY_READ_OPERATION,
   OBJECT_READ_OPERATION,
@@ -44,17 +45,15 @@ function compareText(a, b) {
 }
 
 function requireAuthorityCallback(require) {
-  if (typeof require !== 'function') {
-    throw new TypeError('require must be an authority check function');
-  }
-  return require;
+  return assertSynchronousRequire(require, 'authorized branch operation');
 }
 
 function invokeRequire(require, operation, resource) {
-  if (require.length >= 2) {
-    return require(operation, resource);
-  }
-  return require({operation, resource});
+  assertSynchronousRequire(require, 'authorized branch operation');
+  const result = require.length >= 2
+    ? require(operation, resource)
+    : require({operation, resource});
+  assertSynchronousRequireResult(result, 'authorized branch operation');
 }
 
 // Each distinct (imageId, objectId) once, in canonical order, through the one structured-demand

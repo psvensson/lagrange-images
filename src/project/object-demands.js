@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {objectResource} from '../authority/object-resource.js';
 import {referencesOfRecord} from '../graph/references.js';
 import {getDefaultCryptoProvider} from '../support/default-crypto.js';
@@ -21,6 +22,7 @@ function compareText(a, b) {
 }
 
 function requireObjectsInCanonicalOrder(require, operation, identities) {
+  assertSynchronousRequire(require, 'object authority check');
   const seen = new TupleSet(2);
   const distinct = [];
   for (const {imageId, objectId} of identities) {
@@ -32,7 +34,7 @@ function requireObjectsInCanonicalOrder(require, operation, identities) {
   // Every name is built before the first demand, so an identity that cannot be named (ADR 0108)
   // refuses the whole list before anything is demanded.
   const demands = distinct.map(({imageId, objectId}) => ({operation, resource: objectResource(imageId, objectId)}));
-  for (const demand of demands) require(demand);
+  for (const demand of demands) invokeRequireSynchronously(require, demand, 'object authority check');
 }
 
 // Read, in demand rounds, every record reachable from `targets` through non-pinned references

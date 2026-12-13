@@ -463,7 +463,12 @@ test('the authorized runner demands discover, inspect and execute in canonical o
     await addTest('alpha', probe, 'touchSelf', {projectId: 'child'});
 
     const demands = [];
-    const report = await run({includeSubprojects: true, require: (demand) => demands.push(demand)});
+    const report = await run({
+      includeSubprojects: true,
+      require: (demand) => {
+        demands.push(demand);
+      },
+    });
     assert.equal(report.passed, true);
     assert.deepEqual(report.results.map((result) => result.key), ['test/alpha', 'test/zeta']);
 

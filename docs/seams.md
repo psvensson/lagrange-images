@@ -581,6 +581,32 @@ Nothing rolls back; a corrected or repeated import converges (exact replay is wr
 the already-landed declarations as admitted again. Published by name from `src/runtime.js`, never
 through the language barrel.
 
+## Synchronous authority checks
+
+Every authorized seam, callable image binding, host-import provider, foreign-runtime transport and
+`ActivationExecutor` routes its `require` validation and invocation through the single owner in
+`src/authority/authority-service.js` (`assertSynchronousRequire`, `assertSynchronousRequireResult`,
+`invokeRequireSynchronously`, bead `lagrange-images-kgip`):
+
+- `require` must be a synchronous, non-generator, void-returning function:
+  - Normal return of `undefined` (`result === undefined`) means admitted.
+  - A synchronous throw means refused.
+  - Any other return value (`result !== undefined`) is invalid and refused synchronously (fail
+    closed) with `TypeError` (or the seam's `TypeError` input-error subclass, such as
+    `SmalltalkMethodReplacementInputError` or `SmalltalkImportInputError`).
+- Non-functions and `AsyncFunction`, `GeneratorFunction`, and `AsyncGeneratorFunction` callbacks
+  (checked via `Object.prototype.toString.call`) are rejected upfront even when a call has zero
+  demands.
+- Returning any non-`undefined` value — including a Promise, sync or async generator/iterator,
+  custom thenable, boolean, number, or object — is refused. Strict void-returning compatibility is
+  intentional: wrapper callbacks must use a block body (`(demand) => { log.push(demand); }`) rather
+  than returning a truthy or numeric expression value.
+- Rejection-suppression scope is bounded to unmodified genuine native `Promise` instances
+  (`Object.getPrototypeOf(result) === Promise.prototype` with no own `then` or `constructor`),
+  where `Promise.prototype.then.call(result, () => {}, () => {})` prevents `UnhandledPromiseRejection`.
+  Arbitrary custom thenables or Promise subclasses are refused without ever invoking user-defined
+  `.then` methods.
+
 ## ABI and contract identifiers
 
 Not representations — these appear inside artifact content as an `abi` or contract tag.

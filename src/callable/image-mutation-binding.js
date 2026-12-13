@@ -2,6 +2,7 @@ import {uuid as randomUUID} from '../support/default-crypto.js';
 import {canonicalizeValue, isReference, objectRef, pinnedRef, textValue} from '../value/index.js';
 import {isTransientObjectId} from '../value/transient-ref.js';
 import {assertBlockApplicationReceiver} from '../execution/block-application.js';
+import {invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
 import {
   ObjectMutationConflictError,
@@ -295,7 +296,11 @@ function buildNewIndexedPart(imageId, oldIndexed, listValue, field, edge, types,
         result.push(canonicalizeValue(oldList[matchIndex]));
       } else {
         // An added edge: authorize the parsed target before committing it.
-        require({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, added.objectId)});
+        invokeRequireSynchronously(
+          require,
+          {operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, added.objectId)},
+          IMAGE_MUTATION_BINDING_V1,
+        );
         result.push(added);
       }
     }
@@ -346,7 +351,11 @@ function createImageMutationBindingV1Executor() {
       // Authority first: a caller without object/write learns nothing, not even whether the
       // object exists. object/write alone suffices — the read below is read-for-write and is
       // not an exposure of state to the caller.
-      require({operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, objectId)});
+      invokeRequireSynchronously(
+        require,
+        {operation: OBJECT_WRITE_OPERATION, resource: objectResource(imageId, objectId)},
+        IMAGE_MUTATION_BINDING_V1,
+      );
 
       // Then the token, still before any fetch. A token issued for another object fails here
       // rather than silently matching a coincidentally equal version.

@@ -1,4 +1,9 @@
-import {AuthorityContext, AuthorityError} from '../authority/authority-service.js';
+import {
+  AuthorityContext,
+  AuthorityError,
+  assertSynchronousRequire,
+  invokeRequireSynchronously,
+} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {preparedActivationOf} from '../dispatch/invocation-service.js';
 import {requireObjectsInCanonicalOrder} from '../project/object-demands.js';
@@ -675,9 +680,7 @@ async function authorizedInspectExecutionCondition({
   signal = null,
   require,
 } = {}) {
-  if (typeof require !== 'function') {
-    throw new TypeError('authorizedInspectExecutionCondition requires a require(demand) function');
-  }
+  assertSynchronousRequire(require, 'authorizedInspectExecutionCondition');
   // The executor's entry point and the images service are host services: they are called, not
   // copied. Each is taken from the caller's objects once, here.
   const execute = executor ? executor.execute : null;
@@ -712,7 +715,7 @@ async function authorizedInspectExecutionCondition({
     let current = null;
     const requireOwn = (demand) => {
       current = demand;
-      return require(demand);
+      invokeRequireSynchronously(require, demand, 'authorizedInspectExecutionCondition');
     };
     try {
       requireObjectsInCanonicalOrder(requireOwn, OBJECT_READ_OPERATION, identities);
@@ -727,10 +730,14 @@ async function authorizedInspectExecutionCondition({
   };
   try {
     demandRead([entryBlock, ...(binding === null ? [] : [binding])]);
-    require({
-      operation: BLOCK_EXECUTE_OPERATION,
-      resource: objectResource(entryBlock.imageId, entryBlock.objectId),
-    });
+    invokeRequireSynchronously(
+      require,
+      {
+        operation: BLOCK_EXECUTE_OPERATION,
+        resource: objectResource(entryBlock.imageId, entryBlock.objectId),
+      },
+      'authorizedInspectExecutionCondition',
+    );
   } catch (refusal) {
     followed.release();
     throw refusal;

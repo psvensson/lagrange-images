@@ -822,6 +822,7 @@ test('the authorized module composes owners and contains no MethodDictionary, CA
 
   const imports = [...code.matchAll(/from '([^']+)'/g)].map(([, path]) => path).sort();
   assert.deepEqual(imports, [
+    '../authority/authority-service.js',
     '../authority/object-resource.js',
     '../value/index.js',
     './smalltalk-class-builder.js',

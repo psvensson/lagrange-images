@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {CALLABLE_INTERFACE_DEPENDENCY_ROLE, normalizeObjectRef, resolveCallableInterface} from './binding-artifacts.js';
 import {
@@ -65,7 +66,7 @@ function createPreboundImageResourceProvider({images, projection, objectId, perC
   const boundObjectId = requiredText(objectId, 'image resource objectId');
 
   return async ({require}) => {
-    if (typeof require !== 'function') throw new TypeError('image resource provider requires a require(demand) function');
+    assertSynchronousRequire(require, 'image resource provider');
     const {record, mapped, types, imageId} = await resolvePrebinding(images, projectionRef);
     const demand = {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, boundObjectId)};
     let currentObject = perCallRead ? null : await images.getObject(imageId, boundObjectId);
@@ -79,14 +80,14 @@ function createPreboundImageResourceProvider({images, projection, objectId, perC
         if (this.#dropped) throw new DroppedResourceHandleError();
         if (perCallRead) return this.snapshotAsync();
         // Live per call: this is where revocation, and activation expiry, both surface.
-        require(demand);
+        invokeRequireSynchronously(require, demand, 'image resource provider');
         if (!currentObject) throw new TypeError(`projected object not found: ${imageId}/${boundObjectId}`);
         return projectObjectSlots({object: currentObject, record, mapped, types, imageId, objectId: boundObjectId});
       }
 
       async snapshotAsync() {
         if (this.#dropped) throw new DroppedResourceHandleError();
-        require(demand);
+        invokeRequireSynchronously(require, demand, 'image resource provider');
         const freshObject = await images.getObject(imageId, boundObjectId);
         if (!freshObject) throw new TypeError(`projected object not found: ${imageId}/${boundObjectId}`);
         currentObject = freshObject;
@@ -95,7 +96,7 @@ function createPreboundImageResourceProvider({images, projection, objectId, perC
 
       async refresh() {
         if (this.#dropped) throw new DroppedResourceHandleError();
-        require(demand);
+        invokeRequireSynchronously(require, demand, 'image resource provider');
         const freshObject = await images.getObject(imageId, boundObjectId);
         if (!freshObject) throw new TypeError(`projected object not found: ${imageId}/${boundObjectId}`);
         currentObject = freshObject;
@@ -112,7 +113,7 @@ function createPreboundImageResourceProvider({images, projection, objectId, perC
     return {
       Item,
       openItem() {
-        require(demand);
+        invokeRequireSynchronously(require, demand, 'image resource provider');
         return new Item();
       },
     };

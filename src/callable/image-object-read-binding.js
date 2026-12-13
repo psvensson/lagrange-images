@@ -1,6 +1,7 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
 import {objectRef, textValue} from '../value/index.js';
 import {assertBlockApplicationReceiver} from '../execution/block-application.js';
+import {invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {objectVersionToken} from '../object/version-token.js';
 import {
@@ -186,7 +187,11 @@ function createImageObjectReadBindingV1Executor() {
 
       // Require before any existence check: a denied caller learns AuthorityError whether or
       // not the object exists, so the lane is no existence oracle.
-      require({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)});
+      invokeRequireSynchronously(
+        require,
+        {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)},
+        IMAGE_OBJECT_READ_BINDING_V1,
+      );
 
       // One read: the token and the value both come from this record, so the token always
       // describes the state the value was taken from.
