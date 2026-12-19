@@ -590,6 +590,48 @@ async function diffBranches({
   });
 }
 
+// The base of a three-way branch merge, as a revision of the TARGET Image's history (ADR 0114).
+// `baseFrontier` wins over `baseBranch`, a branch of the target Image; with neither, the base is
+// the default this function owns for the Image merge and the Project merge alike.
+//
+// One Image has one linear history, so the greatest common frontier of two of its branches is the
+// earlier of the two (ADR 0071 Q5). A branch's `parentRevision` is only where that branch was
+// before its last advance and says nothing about the other branch. Two Images have independent
+// revision axes: no revision of one is a position in the other, so there is no default, and the
+// caller states the frontier of the target Image the source was forked from.
+async function resolveMergeBaseRevision({
+  images,
+  imageId,
+  sourceImageId,
+  targetRevision,
+  sourceRevision,
+  baseFrontier = null,
+  baseBranch = null,
+} = {}) {
+  if (baseFrontier !== null) {
+    if (typeof baseFrontier === 'object' && typeof baseFrontier.imageId === 'string' && baseFrontier.imageId !== imageId) {
+      throw new TypeError(
+        `baseFrontier names image ${baseFrontier.imageId}; the base of a merge into ${imageId} is a frontier in the history of ${imageId}`,
+      );
+    }
+    return normalizeRevisionNumber(baseFrontier, 'baseFrontier');
+  }
+  if (baseBranch !== null) {
+    const baseEntry = await getBranch({images, imageId, name: baseBranch});
+    if (!baseEntry) {
+      throw new TypeError(`base branch not found: ${imageId}/${baseBranch}`);
+    }
+    return baseEntry.descriptor.frontier.revision;
+  }
+  if (sourceImageId !== imageId) {
+    throw new TypeError(
+      `a merge from image ${sourceImageId} into image ${imageId} has no common ancestor to assume: state it with `
+      + `baseBranch or baseFrontier, the frontier of ${imageId} the source was forked from`,
+    );
+  }
+  return Math.min(targetRevision, sourceRevision);
+}
+
 async function mergeBranches({
   images,
   imageId,
@@ -630,25 +672,17 @@ async function mergeBranches({
     throw new TypeError(`source branch not found: ${sourceImageId}/${sourceBranch}`);
   }
 
-  let resolvedBaseFrontier = baseFrontier;
-  if (resolvedBaseFrontier === null && baseBranch !== null) {
-    const baseBranchEntry = await getBranch({images, imageId, name: baseBranch});
-    if (!baseBranchEntry) {
-      throw new TypeError(`base branch not found: ${imageId}/${baseBranch}`);
-    }
-    resolvedBaseFrontier = baseBranchEntry.descriptor.frontier;
-  }
-  if (resolvedBaseFrontier === null) {
-    if (sourceEntry.descriptor.parentRevision !== null) {
-      resolvedBaseFrontier = {imageId, revision: sourceEntry.descriptor.parentRevision};
-    } else {
-      resolvedBaseFrontier = targetEntry.descriptor.frontier;
-    }
-  }
-
-  const baseRev = normalizeRevisionNumber(resolvedBaseFrontier, 'baseFrontier');
   const targetRev = targetEntry.descriptor.frontier.revision;
   const sourceRev = sourceEntry.descriptor.frontier.revision;
+  const baseRev = await resolveMergeBaseRevision({
+    images,
+    imageId,
+    sourceImageId,
+    targetRevision: targetRev,
+    sourceRevision: sourceRev,
+    baseFrontier,
+    baseBranch,
+  });
 
   const filterNonBranch = (record) =>
     !isBranchHeadRecord(record) && !(record.kind === 'shape' && record.id === BRANCH_HEAD_SHAPE_ID);
@@ -828,4 +862,5 @@ export {
   isBranchHeadRecord,
   listBranches,
   mergeBranches,
+  resolveMergeBaseRevision,
 };

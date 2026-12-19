@@ -242,6 +242,8 @@ merges (naming `x`) instead of overwriting. The base is a separate defect with i
 is not changed here; passing `baseBranch` or `baseFrontier` at or before the target avoids it.
 With a base at or before the target, a same-Image merge whose source is ahead applies.
 
+*(Non-normative pointer: ADR 0114 decides the default base. Both flows above now apply.)*
+
 The comparison is by state, from the replay at the observed head, so a change that was made and
 undone is not divergence. `apply: false` returns the plan as before.
 
