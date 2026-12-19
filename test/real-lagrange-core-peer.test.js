@@ -24,12 +24,12 @@ function jsonLines(text) {
   });
 }
 
-async function runDriver(scenario, mode) {
+async function runDriver(scenario, mode, extraEnv = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'core-peer-stub-'));
   try {
     return await new Promise((resolve) => {
       execFile(process.execPath, [DRIVER, dataDir, scenario], {
-        env: {...process.env, CORE_PEER_STUB_MODE: mode},
+        env: {...process.env, CORE_PEER_STUB_MODE: mode, ...extraEnv},
         timeout: 60_000,
         killSignal: 'SIGKILL',
       }, (error, stdout, stderr) => resolve({
@@ -133,6 +133,22 @@ test('a peer whose runtime does not stop cleanly fails cleanup with its own outp
   assert.match(stopError, /^Core joiner peer \(pid \d+\) did not stop cleanly/);
   assert.match(stopError, /stub joiner stop refused/);
   await assertGone(formed.pids);
+});
+
+// DIAGNOSTIC ONLY (fixtures/real-lagrange-core-observation.js): the observation input reaches each
+// Core process as its own log file and level, and without it every node keeps the lane's 'error'
+// and no Core log switch.
+test('the diagnostic observation input reaches every Core process, and its absence changes nothing', async () => {
+  const quiet = {CORE_PEER_STUB_RECORD_OBSERVATION: '1', LAGRANGE_LOG_FILE: '', LAGRANGE_DEBUG_LOGS: ''};
+  const unobserved = await runDriver('unobserved', 'ready', quiet);
+  assert.equal(unobserved.code, 0, unobserved.stderr);
+  const unchanged = {level: 'error', logFile: '', debugLogs: ''};
+  assert.deepEqual(unobserved.said[0], {seed: unchanged, joiner: unchanged, application: unchanged});
+  const observed = await runDriver('observed', 'ready', quiet);
+  assert.equal(observed.code, 0, observed.stderr);
+  const expected = (role) => ({level: 'info', logFile: `/observed/core-${role}.log`, debugLogs: 'true'});
+  assert.deepEqual(observed.said[0], {seed: expected('seed'), joiner: expected('joiner'),
+    application: expected('application')});
 });
 
 test('peers do not outlive an application process that is killed outright', async () => {
