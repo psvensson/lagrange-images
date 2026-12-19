@@ -16,7 +16,7 @@ Executed on main `9af44fd` (mock backend):
 | Merge with no stated base | Result |
 | --- | --- |
 | One Image; `x` changed before the source branch was created, or committed to it before its last advance | refused with `BranchDivergenceError` (ADR 0109 §3): the plan would have put the target branch's old `x` back |
-| One Image; the source moved back behind the target with `allowNonFastForward` | applied; `x`, **committed on the target branch**, was reverted |
+| One Image; the source never advanced while the target did, or moved back behind the target with `allowNonFastForward` | applied; `x`, **committed on the target branch**, was reverted |
 | One Image; the target already contains the source and changed `x` again | a conflict on `x` that neither branch has |
 | Two Images; the source advanced twice, or its branch was created over its work and never advanced | applied; `x`, **committed on the target branch**, was reverted |
 | Two Images; the target was edited before the fork | conflicts on records only one side changed |
@@ -35,8 +35,9 @@ for a small Image whose records were each written once before the fork.
 merge and the Project merge. `parentRevision` stays in the branch descriptor and decides nothing.
 
 1. **A stated base is used as stated.** `baseFrontier` wins over `baseBranch`, as before. The base
-   is a position in the **target** Image's history. A `baseFrontier` whose `imageId` is another
-   Image is refused; before, its number was read on the target's history.
+   is a position in the **target** Image's history. A `baseFrontier` that names another Image is
+   refused, and so is a base branch whose head records one (a head copied into a fork with
+   `includeBranches`); before, the number was read on the target's history.
 2. **One Image, no stated base: the earlier of the two branch frontiers.** ADR 0071 (Q5) decided
    this: one Image's history is linear, so the greatest common frontier of two tips is
    well-defined. A source ahead of the target has changed everything in between; a source the
@@ -61,11 +62,20 @@ repository only one test file did.
   it already did when the caller stated the target branch as the base.
 - **A stated base is not checked to be a common ancestor.** A base later than the true one still
   makes the plan revert target work.
-- **A second merge of the same fork has no right base to state.** With the fork point, records the
-  first merge brought over and the source changed again are reported as conflicts (safe). With the
-  target's frontier after the first merge, target work the fork never received is reverted. State
-  the fork point. Recording fork and merge ancestry durably is the Project sequencing question
-  ADR 0071 leaves open (bead `lagrange-images-qwkn`).
+- **A second merge of the same fork has no right base to state, and no choice is safe.** Both
+  choices below can revert target work and report a clean merge (executed). With the fork point,
+  whatever the first merge brought over reads as new again: if the target has since removed such a
+  record or undone such a change, the second merge brings it back; if the source changed it again,
+  the merge reports a conflict. With the target's frontier after the first merge, target work the
+  fork never received is reverted. Read the plan (`apply: false`) before applying such a merge.
+  Recording fork and merge ancestry durably is the Project sequencing question ADR 0071 leaves
+  open (bead `lagrange-images-qwkn`).
+- A copied branch head that names another Image is refused as a base only. As the source, the
+  target or a side of a diff its revision is still read on the fork's history (bead
+  `lagrange-images-uja6`).
+- `resolutions` decide conflicts. Where the old default made one out of a source the target
+  already contains, a caller could resolve it to the source's older content; there is no conflict
+  now, so such a resolution has no effect and the target's content stays.
 
 ## How this relates to earlier decisions
 

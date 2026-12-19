@@ -608,20 +608,24 @@ async function resolveMergeBaseRevision({
   baseFrontier = null,
   baseBranch = null,
 } = {}) {
-  if (baseFrontier !== null) {
-    if (typeof baseFrontier === 'object' && typeof baseFrontier.imageId === 'string' && baseFrontier.imageId !== imageId) {
+  // A frontier names its Image. One that names another Image is a position in that Image's
+  // history, whether the caller stated it or a branch head records it (a head copied into a fork
+  // with `includeBranches` still names the Image it was copied from).
+  const inTargetHistory = (frontier, label) => {
+    if (typeof frontier === 'object' && typeof frontier.imageId === 'string' && frontier.imageId !== imageId) {
       throw new TypeError(
-        `baseFrontier names image ${baseFrontier.imageId}; the base of a merge into ${imageId} is a frontier in the history of ${imageId}`,
+        `${label} names image ${frontier.imageId}; the base of a merge into ${imageId} is a frontier in the history of ${imageId}`,
       );
     }
-    return normalizeRevisionNumber(baseFrontier, 'baseFrontier');
-  }
+    return normalizeRevisionNumber(frontier, label);
+  };
+  if (baseFrontier !== null) return inTargetHistory(baseFrontier, 'baseFrontier');
   if (baseBranch !== null) {
     const baseEntry = await getBranch({images, imageId, name: baseBranch});
     if (!baseEntry) {
       throw new TypeError(`base branch not found: ${imageId}/${baseBranch}`);
     }
-    return baseEntry.descriptor.frontier.revision;
+    return inTargetHistory(baseEntry.descriptor.frontier, `base branch ${baseBranch}`);
   }
   if (sourceImageId !== imageId) {
     throw new TypeError(

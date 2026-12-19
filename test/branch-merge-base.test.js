@@ -114,6 +114,19 @@ test('inside one Image, a source moved back behind the target brings nothing and
   });
 });
 
+test('inside one Image, a source branch that was never advanced does not revert what the target committed', async () => {
+  await withMain(async ({images, put, shown, advance}) => {
+    const feature = await createBranch({images, imageId: MAIN, name: 'feature'});
+    assert.equal(feature.descriptor.parentRevision, null);
+    await put(MAIN, 'x', 'x-main');
+    await advance(MAIN, 'main');
+    const result = await mergeBranches({images, ...featureIntoMain});
+    assert.equal(result.applied, true);
+    assert.deepEqual(actions(result), {x: 'modified-left'});
+    assert.deepEqual(await shown('x', 'y'), {x: 'x-main', y: 'y-base'});
+  });
+});
+
 test('inside one Image, a source the target already contains does not conflict with later target work', async () => {
   await withMain(async ({images, put, shown, advance}) => {
     await createBranch({images, imageId: MAIN, name: 'feature'});
@@ -155,7 +168,11 @@ test('a Project branch merge inside one Image keeps a member added before the so
     const merged = await mergeProjectBranches(sides);
     assert.equal(merged.clean, true);
     assert.deepEqual(merged.mergedDescriptor.members.map(({key}) => key), ['x', 'y']);
-    assert.deepEqual(merged, await mergeProjectBranches({...sides, baseBranch: 'main'}));
+    // A stated base is the one used: `feature` as its own base means it changed nothing.
+    const stated = await mergeProjectBranches({...sides, baseBranch: 'feature'});
+    assert.equal(stated.baseFrontier.revision, stated.rightBranch.frontier.revision);
+    assert.notEqual(stated.baseFrontier.revision, merged.baseFrontier.revision);
+    assert.deepEqual(stated.mergedDescriptor.members, []);
   });
 });
 
@@ -250,5 +267,38 @@ test('a stated base that names another Image is refused; its number is not read 
       images, imageId: FEATURE, sourceImageId: MAIN, sourceBranch: 'main', targetBranch: 'feature',
       apply: false, baseFrontier: fork.targetFrontier,
     })).clean, true);
+  });
+});
+
+test('a base branch whose head records a frontier of another Image is refused like such a frontier', async () => {
+  await withMain(async ({images, put, advance, mainStart}) => {
+    // `includeBranches` copies the branch heads as they are: in FEATURE, `main` still names a
+    // revision of MAIN. A head is written after the frontier it records, so `main` is advanced
+    // once for its first head to be part of what is forked.
+    await advance(MAIN, 'main');
+    const fork = await forkImageFromBranch({
+      images, imageId: MAIN, branchName: 'main', targetImageId: FEATURE, createBranchName: 'feature', includeBranches: true,
+    });
+    await createBranch({images, imageId: FEATURE, name: 'fork-point', frontier: fork.targetFrontier});
+    const copied = (await getBranch({images, imageId: FEATURE, name: 'main'})).descriptor;
+    assert.deepEqual(copied.frontier, mainStart);
+    await put(FEATURE, 'x', 'x-feature');
+    await advance(FEATURE, 'feature');
+    await put(MAIN, 'y', 'y-main');
+    await advance(MAIN, 'main');
+    const mainIntoFork = {images, imageId: FEATURE, sourceImageId: MAIN, sourceBranch: 'main', targetBranch: 'feature'};
+    const frontier = await images.frontier(FEATURE);
+    for (const run of [mergeBranches, (options) => authorizedMergeBranches({...options, require: () => {}})]) {
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(
+        run({...mainIntoFork, baseBranch: 'main'}),
+        {name: 'TypeError', message: /base branch main names image main-img.*history of feature-img/},
+      );
+    }
+    assert.equal(await images.frontier(FEATURE), frontier, 'nothing was written');
+    // Control: a branch of the fork at its own start is the base, and both sides are kept.
+    assert.equal((await mergeBranches({...mainIntoFork, baseBranch: 'fork-point'})).applied, true);
+    const label = async (id) => (await images.getObject(FEATURE, id)).slots.label.value;
+    assert.deepEqual([await label('x'), await label('y')], ['x-feature', 'y-main']);
   });
 });
