@@ -275,6 +275,8 @@ test('a base branch whose head records a frontier of another Image is refused li
     // `includeBranches` copies the branch heads as they are: in FEATURE, `main` still names a
     // revision of MAIN. A head is written after the frontier it records, so `main` is advanced
     // once for its first head to be part of what is forked.
+    const project = {images, projectId: 'app'};
+    await createProject({...project, imageId: MAIN, name: 'App'});
     await advance(MAIN, 'main');
     const fork = await forkImageFromBranch({
       images, imageId: MAIN, branchName: 'main', targetImageId: FEATURE, createBranchName: 'feature', includeBranches: true,
@@ -288,7 +290,10 @@ test('a base branch whose head records a frontier of another Image is refused li
     await advance(MAIN, 'main');
     const mainIntoFork = {images, imageId: FEATURE, sourceImageId: MAIN, sourceBranch: 'main', targetBranch: 'feature'};
     const frontier = await images.frontier(FEATURE);
-    for (const run of [mergeBranches, (options) => authorizedMergeBranches({...options, require: () => {}})]) {
+    const projects = ({baseBranch}) => mergeProjectBranches({
+      ...project, imageId: FEATURE, leftBranch: 'feature', rightBranch: 'main', rightImageId: MAIN, baseBranch,
+    });
+    for (const run of [mergeBranches, (options) => authorizedMergeBranches({...options, require: () => {}}), projects]) {
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
         run({...mainIntoFork, baseBranch: 'main'}),
@@ -297,6 +302,7 @@ test('a base branch whose head records a frontier of another Image is refused li
     }
     assert.equal(await images.frontier(FEATURE), frontier, 'nothing was written');
     // Control: a branch of the fork at its own start is the base, and both sides are kept.
+    assert.equal((await projects({baseBranch: 'fork-point'})).clean, true);
     assert.equal((await mergeBranches({...mainIntoFork, baseBranch: 'fork-point'})).applied, true);
     const label = async (id) => (await images.getObject(FEATURE, id)).slots.label.value;
     assert.deepEqual([await label('x'), await label('y')], ['x-feature', 'y-main']);
