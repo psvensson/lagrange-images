@@ -175,6 +175,33 @@ class UnstatedPreconditionError extends Error {
   }
 }
 
+// ADR 0115. Core runs in this process, and a read that its own replica answers resolves without the
+// event loop turning once. A long run of awaited reads therefore holds back every timer, Core's raft
+// clock included, until this node loses the partitions it leads. So a read outside a transaction
+// first lets the loop turn (timers, sockets, immediates) if none of these reads has for this long:
+// half of Core's 20 ms raft tick. Never inside a transaction, whose claims Core holds meanwhile.
+// Fixed here: no option, environment variable or caller changes it.
+const READ_TURN_INTERVAL_MS = 10;
+
+class ReadTurns {
+  #lastTurnAt = performance.now();
+  #turn = null;
+
+  // The turn the next read has to wait for, shared by concurrent reads, or null if none is due.
+  due() {
+    if (this.#turn === null && performance.now() - this.#lastTurnAt >= READ_TURN_INTERVAL_MS) {
+      this.#turn = new Promise((resolve) => {
+        setImmediate(() => {
+          this.#turn = null;
+          this.#lastTurnAt = performance.now();
+          resolve();
+        });
+      });
+    }
+    return this.#turn;
+  }
+}
+
 async function selectRecord(database, target) {
   const result = await database.query(
     `SELECT version, payload FROM ${target.table} WHERE id = ?`,
@@ -345,6 +372,7 @@ function transactionView(database, isActive, rule) {
 
 class LagrangeBackend {
   #rejectedTransactionErrors = new WeakSet();
+  #readTurns = new ReadTurns();
   #retryTiming;
   #retries = {reruns: 0, recovered: 0, abandoned: 0, recentAborts: []};
   #stopping = false;
@@ -441,28 +469,42 @@ class LagrangeBackend {
     }
   }
 
+  // Every read outside a transaction goes through here (`ReadTurns`). `issue` sends the query in the
+  // same step as the last check: a stop may come during the turn, and nothing may be awaited between
+  // the two. A read that need not wait is sent before this returns to the caller.
+  // A stop is a failure of the host, so it is not a TypeError: callers take one for a verdict about
+  // what they asked for.
+  async #read(issue) {
+    this.assertStarted();
+    const turn = this.#readTurns.due();
+    if (turn) await turn;
+    if (this.#stopping) throw new Error('Lagrange backend is stopping');
+    return await issue(this.database);
+  }
+
   async get(collection, key) {
-    return await getRecord(this.assertStarted(), collection, key);
+    return await this.#read((database) => getRecord(database, collection, key));
   }
 
   async put(collection, key, value, options = {}) {
     return await this.transaction((transaction) => transaction.put(collection, key, value, options));
   }
 
-  async scan(collection, options = {}) {
-    return await scanRecords(this.assertStarted(), collection, options);
+  // The options are read at the call, not after a turn.
+  async scan(collection, {prefix} = {}) {
+    return await this.#read((database) => scanRecords(database, collection, {prefix}));
   }
 
   async append(stream, event) {
     return await this.transaction((transaction) => transaction.append(stream, event));
   }
 
-  async readStream(stream, options = {}) {
-    return await readEvents(this.assertStarted(), stream, options);
+  async readStream(stream, {afterRevision} = {}) {
+    return await this.#read((database) => readEvents(database, stream, {afterRevision}));
   }
 
   async streamHead(stream) {
-    return await readStreamHead(this.assertStarted(), stream);
+    return await this.#read((database) => readStreamHead(database, stream));
   }
 
   // ADR 0105. Runs the WHOLE callback again, in a new transaction, when the caller declared
