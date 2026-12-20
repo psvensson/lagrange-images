@@ -11,7 +11,10 @@ Beads `lagrange-images-ss0n` (this decision), `lagrange-images-c3tz` (Life over 
 Core aborts an open transaction when the leader of one of its partitions moves, when a partition
 splits under it, or when another writer got there first. `LagrangeBackend.transaction()` called
 Core once, so each such abort reached the application as a failure, although nothing was wrong with
-the request. In six lab runs of the Life witness on Core v0.4.4 (2026-12-19), five failed this way.
+the request. Of 14 lab runs of the Life witness on Core v0.4.4 without a retry (2026-12-19 and
+2026-12-20), nine failed on an abort that Core declared safe to retry. Six were `TRANSACTION_CONFLICT`
+in the batch that publishes a Project release. Three were `DISTRIBUTED_PARTICIPANT_FAILURE` in an
+ordinary write while the target Image was made. This decision covers the six, not the three.
 
 On 2026-12-11 the owner asked for this contract to be designed but not activated "until Core
 supplies a verified retry-safe transaction outcome", with no retry for `INTERNAL_ERROR`,
@@ -43,7 +46,7 @@ Four facts shape the rule:
   SQL error, and after the callback failed by itself.
 - The statement error the callback sees, and the transaction's final rejection, are different
   objects. Only the final one carries the settled outcome.
-- `deferred` was `false` in all five observed aborts. It does not identify them.
+- `deferred` was `false` in the observed aborts. It does not identify them.
 - The code does not say what happened. At COMMIT, Core classifies a lost transaction session and a
   real conflict alike, as `TRANSACTION_CONFLICT` (`classifyRolledBackCommitFailure`), and its public
   projection then turns both into `WRITE_CONFLICT` (`projectTransactionParticipantFailure`). A
@@ -85,9 +88,12 @@ whatever its callback makes of the refusal. An expectation is never refreshed.
 
 `GraphImageService.createRecordsAtFrontier`, the guarded creation batch. Every history event of an
 Image moves its frontier, so appending at the approved frontier compares everything in that Image.
-What the frontier does not cover, this operation refuses: edges into other Images, and an Image
-with peer topology, which it checks again at the start of every run. Its other inputs (records,
-ids, times, the approval) are fixed before the call. All nine aborts in the lab runs of Life with a
+What the frontier does not cover, this operation refuses: direct edges in the batch into other
+Images, and an Image with peer topology, which it checks again at the start of every run. Its other
+inputs (records, ids, times, the approval) are fixed before the call.
+
+It declares on behalf of its caller, so a caller must not rest on a check of anything else that can
+change, such as a record in another Image. Its one caller in `src/` does not. All nine aborts in the lab runs of Life with a
 retry were this one call, made by `installManagedProjectReleaseAtFrontier`.
 
 These stay as they were, with no re-run:
@@ -100,7 +106,8 @@ These stay as they were, with no re-run:
 | Relocation and its repair | The state of the other node |
 
 To add one, show that everything it depends on is immutable or compared in every run, and run it
-twice in `test/backend-transaction-reexecution.test.js`, which fails on any new declaration.
+twice in `test/backend-transaction-reexecution.test.js`. That test lists every line in `src/` that
+names the declaration, what carries it, or `createRecordsAtFrontier`, and fails on a new one.
 
 A declaring callback must also be safe to run again: it writes only through its scoped transaction,
 changes nothing outside its run, and builds its result from fresh locals.
@@ -118,8 +125,11 @@ A declared transaction is run again when all of these hold:
   type, and not `WRITE_CONFLICT`. Another writer got there first: what the call stated is stale or
   about to be, so the caller receives that error at once.
 
-`DISTRIBUTED_PARTICIPANT_FAILURE` is run again only with the declaration of Core, never for its
-code. `deferred` is not read. A transaction Core never started (`not_started`) is not run again.
+A plain SQL error (`TABLE_NOT_FOUND`, `SYNTAX_ERROR`) meets these conditions too. Running it again
+does no harm and no good: it fails the same way, up to 3.5 s later.
+
+`DISTRIBUTED_PARTICIPANT_FAILURE` is run again only in a declared transaction and with the
+declaration of Core, never for its code. `deferred` is not read. A transaction Core never started (`not_started`) is not run again.
 No code is taken as proof of a cause: should a conflict arrive as `TRANSACTION_CONFLICT`, the re-run
 meets the moved frontier.
 
@@ -173,8 +183,9 @@ retry-safe abort, and the latest retry-safe aborts. It is evidence: nothing deci
 - **A leader that moves at COMMIT.** Core then says `WRITE_CONFLICT`, which is not run again, so the
   call fails as it did before. All nine aborts seen in Life were at a statement. Revisit if Core
   distinguishes the two at COMMIT.
-- **`DISTRIBUTED_PARTICIPANT_FAILURE` in Life** (`lagrange-images-g4e6`). Its cause is unknown, and
-  it has not been met with the retry in place.
+- **`DISTRIBUTED_PARTICIPANT_FAILURE` in Life** (`lagrange-images-g4e6`) is not covered. All three
+  were in an ordinary write, which declares nothing, so it fails as before although Core declares a
+  retry safe. The cause is unknown.
 - **Authority.** `createRecordsAtFrontier` confers and checks none. Authority that its caller
   checked and that is revoked during the call is not checked again. Without a retry that window is
   one attempt; with it, up to three.

@@ -383,7 +383,8 @@ written as `IMAGES_REAL_LAGRANGE_CORE_READINESS_UNMET`, with the facts already m
 A failed formation is written as `IMAGES_REAL_LAGRANGE_CORE_FORMATION_FAILED` before
 its peers are stopped. A refused application join is written as an
 `application-join-failed` mark carrying Core's error, before a separate evidence
-read. There is no fixed sleep, application-write retry or preinstalled image.
+read. There is no fixed sleep or preinstalled image, and no scenario retries a write.
+The one retry is the adapter's own (ADR 0105), which the lane proves.
 Successful output includes an `images-real-lagrange/v1` report with separate setup,
 transaction, kernel and cleanup durations, plus a `topology` object. It names the
 process count, one physical host, the host identity mode and node roles. It names

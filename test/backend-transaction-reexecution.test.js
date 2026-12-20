@@ -70,23 +70,38 @@ const create = (images, frontier) => images.createRecordsAtFrontier(IMAGE, [
   {kind: 'code-artifact', languageId: 'text', representation: 'source', content: textValue('x')},
 ], frontier);
 
-test('the only declaration in src/ is that of the guarded creation batch', async () => {
-  // A new one fails here until it is reviewed against ADR 0105 and run twice below.
+test('src/ declares in one place, the guarded creation batch, which has one caller', async () => {
+  // Every line of code that names the declaration, what makes the batch owner declare, or the
+  // operation that declares for its caller. A new one fails here, however it is spelled, until it
+  // is reviewed against ADR 0105 and, if it declares, run twice below.
   const found = [];
   for (const entry of await readdir(SRC, {recursive: true, withFileTypes: true})) {
     if (!entry.isFile() || !entry.name.endsWith('.js')) continue;
     const path = `${entry.parentPath}${sep}${entry.name}`;
     const name = relative(SRC, path).split(sep).join('/');
-    if (name.startsWith('backend/')) continue;
     for (const line of (await readFile(path, 'utf8')).split('\n')) {
       if (/^\s*(\/\/|\*)/.test(line)) continue;
-      if (/preconditionsStated|closedAtFrontier:/.test(line)) found.push(`${name}: ${line.trim()}`);
+      if (/preconditionsStated|closedAtFrontier|createRecordsAtFrontier/.test(line)) found.push(`${name}: ${line.trim()}`);
     }
   }
-  assert.deepEqual(found, [
-    'image/graph-image-service.js: }, {preconditionsStated: expectedFrontier !== undefined && closedAtFrontier !== null});',
+  assert.deepEqual(found.sort(), [
+    // The adapter takes the declaration and never makes it.
+    'backend/lagrange-backend.js: async transaction(work, {preconditionsStated = false} = {}) {',
+    'backend/lagrange-backend.js: const rule = new RerunRule(preconditionsStated === true);',
+    'backend/lagrange-backend.js: constructor(preconditionsStated) {',
+    'backend/lagrange-backend.js: this.repeatable = preconditionsStated;',
+    // The batch owner declares for a batch that is closed at its frontier, and one batch says so.
+    'image/graph-image-service.js: async createRecordsAtFrontier(imageId, inputs, expectedFrontier) {',
+    'image/graph-image-service.js: async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier, closedAtFrontier = null} = {}) {',
+    'image/graph-image-service.js: async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null, closedAtFrontier = null} = {}) {',
     'image/graph-image-service.js: closedAtFrontier: guarded ? () => requireLocalGuardedCreation(service) : null,',
-  ]);
+    'image/graph-image-service.js: closedAtFrontier?.();',
+    'image/graph-image-service.js: {expectedFrontier, closedAtFrontier},',
+    'image/graph-image-service.js: }, {preconditionsStated: expectedFrontier !== undefined && closedAtFrontier !== null});',
+    // Its one caller, which checks nothing outside the target Image that can change.
+    "project/managed-installation.js: if (typeof images.frontier !== 'function' || typeof images.createRecordsAtFrontier !== 'function') {",
+    'project/managed-installation.js: await images.createRecordsAtFrontier(targetImageId, records, approved.expectedFrontier);',
+  ].sort());
 });
 
 test('a guarded creation that runs twice leaves exactly what running it once leaves', async () => {

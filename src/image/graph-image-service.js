@@ -939,6 +939,9 @@ class ImageService {
   // Explicit capability: no optional safety field that a legacy two-argument
   // facade could drop. A caller must bind the full local compatibility read to
   // this observation and separately hold the appropriate authority.
+  // After an abort the backend may commit the batch later, at the same frontier, without asking the
+  // caller again (ADR 0105). So whatever else the caller checked first must be immutable or be part
+  // of this Image: a check on another Image is not repeated.
   async createRecordsAtFrontier(imageId, inputs, expectedFrontier) {
     return await createRecordBatch(this, imageId, inputs, assertAppendRevision(expectedFrontier));
   }

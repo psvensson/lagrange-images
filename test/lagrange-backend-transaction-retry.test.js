@@ -721,6 +721,19 @@ test('a re-run that compared no stream revision commits nothing', async () => {
   });
 });
 
+test('each re-run must compare a stream revision itself, whatever the attempt before it compared', async () => {
+  await started([{at: 'commit'}], {}, async ({backend, log}) => {
+    let runs = 0;
+    const error = await rejection(declared(backend, async (tx) => {
+      await tx.put(...thing, {value: 'mine'}, {expectedVersion: 0});
+      if ((runs += 1) === 1) await tx.appendAtRevision('decisions', 0, {type: 'decided'});
+    }));
+    assert.equal(error, log.rejections[0]);
+    assert.equal(log.attempts, 2);
+    assert.equal(await backend.get(...thing), undefined);
+  });
+});
+
 test('a refused re-run whose rollback Core could not confirm is an unknown outcome, not the earlier abort', async () => {
   await started([], {}, async ({backend, script, log}) => {
     script({at: 'read'}, {at: 'rollback', fields: {
