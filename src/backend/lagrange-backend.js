@@ -90,6 +90,23 @@ function inspectCoreError(backend, error) {
   return null;
 }
 
+// ADR 0105. When, how often and how long after a failed transaction its whole callback is run
+// again. Fixed here: no option, environment variable or caller changes them.
+// One entry per re-run, so three attempts at most. Each wait is drawn from the upper half of its
+// entry, so that together they can outlast a Core leader election (1 to 3 s by default).
+const RETRY_WAIT_CEILINGS_MS = Object.freeze([500, 3_000]);
+// A re-run starts only if the time since the first attempt began, its wait included, fits.
+const RETRY_WINDOW_MS = 10_000;
+// Core's codes for a failure it could not type. They stay visible even after a clean rollback.
+const UNTYPED_CORE_FAILURES = new Set(['INTERNAL_ERROR', 'QUERY_FAILED']);
+const RECENT_ABORTS_KEPT = 20;
+
+const REAL_RETRY_TIMING = Object.freeze({
+  now: () => performance.now(),
+  random: () => Math.random(),
+  wait: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+});
+
 async function selectRecord(database, target) {
   const result = await database.query(
     `SELECT version, payload FROM ${target.table} WHERE id = ?`,
@@ -249,6 +266,8 @@ function transactionView(database, isActive) {
 
 class LagrangeBackend {
   #rejectedTransactionErrors = new WeakSet();
+  #retryTiming;
+  #retries = {reruns: 0, recovered: 0, abandoned: 0, recentAborts: []};
 
   constructor({
     createEmbeddedLagrange,
@@ -258,6 +277,8 @@ class LagrangeBackend {
     ownsRuntime = true,
     ApplicationDatabaseError = null,
     recoverApplicationCallbackError = null,
+    // The clock, jitter and timer of the transaction retry, for tests. Not its policy.
+    transactionRetryTiming = REAL_RETRY_TIMING,
   } = {}) {
     if (!runtime && typeof createEmbeddedLagrange !== 'function') {
       throw new TypeError('createEmbeddedLagrange must be a function');
@@ -277,6 +298,7 @@ class LagrangeBackend {
     if (recoverApplicationCallbackError !== null && typeof recoverApplicationCallbackError !== 'function') {
       throw new TypeError('recoverApplicationCallbackError must be a function or null');
     }
+    this.#retryTiming = transactionRetryTiming;
     this.kind = 'lagrange';
     this.durable = true;
     this.integration = Object.freeze({namespace});
@@ -358,14 +380,93 @@ class LagrangeBackend {
     return await readStreamHead(this.assertStarted(), stream);
   }
 
+  // ADR 0105. Runs the WHOLE callback again, in a new transaction, when Core's final rejection
+  // says that a retry is storage-safe (`#mayRunAgain`), within the fixed bounds above. At most one
+  // attempt commits, and its result is the one returned. Otherwise the caller receives exactly
+  // what the last attempt that ran the callback was rejected with: Core's own error, unchanged,
+  // or the callback's contract conflict.
   async transaction(work) {
     assertWork(work);
     const database = this.assertStarted();
+    const {now, random, wait} = this.#retryTiming;
+    const startedAt = now();
+    let previous = null;
+    for (let attempt = 1; ; attempt += 1) {
+      const outcome = await this.#attemptTransaction(database, work);
+      if (outcome.committed) {
+        if (previous) this.#retries.recovered += 1;
+        return outcome.result;
+      }
+      // A re-run whose callback never ran issued no statement, so what is true of the call is what
+      // its last attempt that ran established: that nothing was committed.
+      const error = previous && !outcome.ran ? previous.error : outcome.error;
+      const waitMs = outcome.ran && this.#mayRunAgain(error)
+        ? this.#retryWait(error, {attempt, elapsedMs: now() - startedAt, random})
+        : null;
+      if (waitMs !== null) {
+        await wait(waitMs);
+        if (this.state === 'started' && this.database === database) {
+          this.#retries.reruns += 1;
+          previous = outcome;
+          continue;
+        }
+      }
+      if (previous || waitMs !== null) this.#retries.abandoned += 1;
+      throw error;
+    }
+  }
+
+  // Core's declaration decides, never the cause: the rejection is this backend's own, storage did
+  // not commit and a retry is storage-safe (`nonCommitSettlement`). That declaration is also made
+  // after a callback failed by itself, which running it again would only repeat, and it says
+  // nothing about a failure Core could not type; both are left to the caller.
+  #mayRunAgain(error) {
+    return this.nonCommitSettlement(error) !== null
+      && readOwnData(error, 'provenance') !== 'application_callback'
+      && !UNTYPED_CORE_FAILURES.has(readOwnData(error, 'code'));
+  }
+
+  // How long to wait before the next attempt, or null when the bounds allow none.
+  #retryWait(error, {attempt, elapsedMs, random}) {
+    const retryAfterMs = readOwnData(error, 'retryAfterMs') ?? 0;
+    const ceiling = RETRY_WAIT_CEILINGS_MS[attempt - 1];
+    let waitMs = null;
+    if (ceiling !== undefined) {
+      const candidate = Math.max(retryAfterMs, ceiling / 2 + random() * (ceiling / 2));
+      if (elapsedMs + candidate <= RETRY_WINDOW_MS) waitMs = candidate;
+    }
+    const {recentAborts} = this.#retries;
+    recentAborts.push(Object.freeze({
+      attempt,
+      code: readOwnData(error, 'code'),
+      operation: readOwnData(error, 'operation'),
+      provenance: readOwnData(error, 'provenance'),
+      transactionSettlement: readOwnData(error, 'transactionSettlement'),
+      elapsedMs,
+      waitMs,
+    }));
+    if (recentAborts.length > RECENT_ABORTS_KEPT) recentAborts.shift();
+    return waitMs;
+  }
+
+  // What the retry did, for reports: re-runs started, calls a re-run completed, calls that failed
+  // after a retry-safe abort was acted on, and the latest retry-safe aborts (`waitMs` null: no
+  // re-run followed). Evidence only; nothing reads it to decide anything.
+  transactionRetryStats() {
+    const {reruns, recovered, abandoned, recentAborts} = this.#retries;
+    return Object.freeze({reruns, recovered, abandoned, recentAborts: Object.freeze([...recentAborts])});
+  }
+
+  // One attempt: `{committed: true, result}`, or `{committed: false, ran, error}` where `ran` says
+  // whether Core invoked the callback at all.
+  async #attemptTransaction(database, work) {
+    let ran = false;
     let callbackConflict;
     let callbackThrown = null;
     let hasCallbackThrown = false;
     try {
-      return await database.transaction(async (sqlTransaction) => {
+      const result = await database.transaction(async (sqlTransaction) => {
+        ran = true;
         let active = true;
         const transaction = transactionView(sqlTransaction, () => active);
         try {
@@ -381,6 +482,7 @@ class LagrangeBackend {
           active = false;
         }
       });
+      return {committed: true, result};
     } catch (error) {
       // Core v0.4.4 public ApplicationDatabase callback-recovery contract:
       // recover ONLY the exact backend-contract conflict instance (record
@@ -390,11 +492,12 @@ class LagrangeBackend {
       // (`transactionOutcome === 'not_committed'`,
       // `transactionSettlement === 'rolled_back'`, `rollbackError === null`).
       // Never unwrap on `abort_decided_cleanup_pending`, rollback failures,
-      // uncertain commit outcomes, forged errors, or unrelated callback errors,
-      // and never replay the callback automatically. Zero legacy fallback.
+      // uncertain commit outcomes, forged errors, or unrelated callback errors.
+      // A conflict is the caller's refused observation, so it is never a reason
+      // to run the callback again. Zero legacy fallback.
       const recovery = inspectCoreError(this, error);
       if (callbackConflict && recovery?.recovered === true && recovery.error === callbackConflict) {
-        throw callbackConflict;
+        return {committed: false, ran, error: callbackConflict};
       }
       // Record authentic Core errors that actually rejected this backend's
       // `database.transaction(...)` call (excluding an error thrown verbatim by
@@ -404,7 +507,7 @@ class LagrangeBackend {
       if (recovery !== null && (!hasCallbackThrown || error !== callbackThrown)) {
         this.#rejectedTransactionErrors.add(error);
       }
-      throw error;
+      return {committed: false, ran, error};
     }
   }
 

@@ -50,6 +50,9 @@ class StreamRevisionConflictError extends Error {
   }
 }
 
+// A transaction callback must be safe to run again (ADR 0105): a backend may do so after an attempt
+// that committed nothing. At most one attempt commits, and its result is the one returned.
+//
 // What a rejected transaction establishes is an explicit optional backend capability (ADR 0109):
 // `confirmsNoCommit(error)` answers true only when `error`, as this backend's `transaction()`
 // rejected with it, authoritatively establishes that the transaction committed nothing. A backend

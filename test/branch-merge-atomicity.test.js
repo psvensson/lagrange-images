@@ -19,8 +19,10 @@ import {LagrangeBackend, MockBackend} from '../src/backend/index.js';
 import {history, records} from '../src/image/storage-layout.js';
 import {
   FAILURE_MODES,
+  IMMEDIATE_RETRY_TIMING,
   createCoreV044TransactionalRuntime,
   failingAt,
+  withEveryRunFailingAt,
   withMutatingCalls,
   withRejectionEnvelope,
   withTransaction,
@@ -1078,19 +1080,24 @@ test('a merge whose backend confirms non-commit reports truthful settlement, not
       runtime: harness.runtime,
       ApplicationDatabaseError: harness.contract.ApplicationDatabaseError,
       recoverApplicationCallbackError: harness.contract.recoverApplicationCallbackError,
+      transactionRetryTiming: IMMEDIATE_RETRY_TIMING,
     });
     return withFixture(async (runtime) => {
       const before = await rawState(runtime);
       harness.setMode(mode, options);
-      const error = await withMutatingCalls(
-        runtime.backend, failingAt(5, 'after the call returned'),
+      const earlier = harness.transactionCount();
+      const error = await withEveryRunFailingAt(
+        runtime.backend, 5, 'after the call returned',
         () => merge(runtime.images).then(() => null, (thrown) => thrown),
       );
       assert.deepEqual(await rawState(runtime), before, 'the backend rolled back');
       if (mode === 'abort_decided_cleanup_pending') {
-        const failedTx = harness.lastTransaction();
-        assert.equal(harness.attemptParticipantCommit('p2', failedTx.txId).failureCode, 'TERMINAL');
-        assert.deepEqual(harness.runRecoveryCleanup(), [failedTx.txId]);
+        const aborted = harness.transactionIds().slice(earlier);
+        assert.equal(aborted.length, 3);
+        for (const txId of aborted) {
+          assert.equal(harness.attemptParticipantCommit('p2', txId).failureCode, 'TERMINAL');
+        }
+        assert.deepEqual(harness.runRecoveryCleanup(), aborted);
       }
       // Control and recovery: the same merge then applies whole.
       harness.setMode('rolled_back');

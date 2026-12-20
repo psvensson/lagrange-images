@@ -39,6 +39,11 @@ test('warm real Lagrange commits atomic state/history, publishes exactly one of 
       true,
       `Core v0.4.4 outcome & negative-control checks did not run: ${JSON.stringify(report.coreOutcomeControls)}`,
     );
+    // ADR 0105: Core refused a writer as retry-safe, and the adapter ran it again to one commit.
+    assert.ok(
+      report.transactionRetry?.verified === true && report.transactionRetry.reruns >= 1,
+      `no retry-safe abort of real Core was run again: ${JSON.stringify(report.transactionRetry)}`,
+    );
     assert.ok(
       report.coreOutcomeControls.negativeControlsRejected >= 5,
       `expected all Core v0.4.4 negative controls to be rejected: ${JSON.stringify(report.coreOutcomeControls)}`,

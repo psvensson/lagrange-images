@@ -101,12 +101,14 @@ export async function proveOverlappingPublications(backend, {
   const release = deferred();
   let entered = 0;
   let bodiesStarted = 0;
-  let bodiesSettled = 0;
+  // By publication, not by run: an adapter that runs a retry-safe loser again (ADR 0105) must not
+  // count as the other publication having finished.
+  const settledPublications = new Set();
   let bodiesHeld = 0;
   let overlapped = false;
-  const bodySettled = () => {
-    bodiesSettled += 1;
-    if (bodiesSettled === 2) bothBodiesSettled.resolve();
+  const bodySettled = (work) => {
+    settledPublications.add(work);
+    if (settledPublications.size === 2) bothBodiesSettled.resolve();
   };
 
   const original = backend.transaction;
@@ -124,11 +126,11 @@ export async function proveOverlappingPublications(backend, {
       try {
         result = await work(transaction);
       } catch (error) {
-        bodySettled();
+        bodySettled(work);
         throw error;
       }
       bodiesHeld += 1;
-      bodySettled();
+      bodySettled(work);
       // Every operation of this publication succeeded; its commit waits for the other one.
       await release.promise;
       return result;

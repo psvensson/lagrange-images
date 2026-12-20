@@ -47,6 +47,18 @@ function failingAt(failAt, mode) {
   };
 }
 
+// Runs `body` with the failAt-th mutating call of EVERY run of a transaction callback failing. An
+// adapter that runs the callback again (ADR 0105) then meets the same failure each time, so what
+// the caller is finally told is still that failure.
+const withEveryRunFailingAt = (backend, failAt, mode, body) => withTransaction(
+  backend,
+  (transact, work) => transact((transaction) => work(instrumented(transaction, failingAt(failAt, mode)))),
+  body,
+);
+
+// The adapter's retry without its real waits. Its bounds are unchanged.
+const IMMEDIATE_RETRY_TIMING = Object.freeze({now: () => 0, random: () => 0, wait: async () => {}});
+
 const FAILURE_MODES = Object.freeze(['before the call', 'after the call returned']);
 
 // Replaces `backend.transaction` while `body` runs so that a transaction which rejects (and, on
@@ -454,6 +466,7 @@ function createCoreV044TransactionalRuntime({
     },
     lastTransaction: () => history.at(-1) ?? null,
     transactionCount: () => history.length,
+    transactionIds: () => history.map(({txId}) => txId),
     decisionOf: (txId) => decisions.get(txId) ?? null,
     participantStateOf: (participantId, txId) => participantStates.get(participantId)?.get(txId) ?? null,
     pendingRecoveryIds: () => [...pendingRecovery],
@@ -469,10 +482,12 @@ export {
   CORE_RECOVERY_REASON,
   CORE_SETTLEMENT,
   FAILURE_MODES,
+  IMMEDIATE_RETRY_TIMING,
   createCoreV044ErrorContract,
   createCoreV044TransactionalRuntime,
   failingAt,
   instrumented,
+  withEveryRunFailingAt,
   withMutatingCalls,
   withRejectionEnvelope,
   withTransaction,

@@ -13,6 +13,7 @@ import {
   CORE_OUTCOME,
   CORE_PROVENANCE,
   CORE_SETTLEMENT,
+  IMMEDIATE_RETRY_TIMING,
   createCoreV044ErrorContract,
   createCoreV044TransactionalRuntime,
 } from './support/backend-transaction-probe.js';
@@ -119,6 +120,7 @@ function createCoreBackend(options = {}) {
     runtime: harness.runtime,
     ApplicationDatabaseError: harness.contract.ApplicationDatabaseError,
     recoverApplicationCallbackError: harness.contract.recoverApplicationCallbackError,
+    transactionRetryTiming: IMMEDIATE_RETRY_TIMING,
   });
   return {harness, backend};
 }
@@ -235,7 +237,7 @@ test('SQL adapter recovers only its exact contract conflict after Core v0.4.4 co
           }
           return true;
         });
-        assert.equal(harness.transactionCount() - beforeCount, 1, 'no automatic callback replay');
+        assert.equal(harness.transactionCount() - beforeCount, 1, 'a callback\'s own error never runs it again');
         assert.equal(await backend.get('guarded-records', 'uncommitted'), undefined);
         assert.deepEqual(await backend.get('guarded-records', 'existing'), existing);
         assert.equal(await backend.streamHead('guarded-stream'), 1);
@@ -446,6 +448,7 @@ test('SQL adapter reports an earlier failed statement, not a conflict the callba
       runtime,
       ApplicationDatabaseError: contract.ApplicationDatabaseError,
       recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+      transactionRetryTiming: IMMEDIATE_RETRY_TIMING,
     });
     await backend.start();
     try {
@@ -533,12 +536,17 @@ test('SQL adapter classifies Core v0.4.4 non-commit settlements truthfully and r
       }).then(() => null, (error) => error);
       const last = harness.lastTransaction();
       assert.equal(failure, last.thrown, label);
+      // A confirmed non-commit Core did not trace to the callback is attempted three times (ADR
+      // 0105), and every attempt was aborted; everything else runs once.
+      const attempts = failureOrigin === 'statement' && expected !== null ? 3 : 1;
+      const aborted = harness.transactionIds();
+      assert.equal(aborted.length, attempts, label);
       assert.equal(backend.nonCommitSettlement(failure), expected, label);
       assert.equal(backend.confirmsNoCommit(failure), expected !== null, label);
       assert.equal(await backend.get('guarded-records', 'uncommitted'), undefined, label);
       if (mode === 'abort_decided_cleanup_pending') {
-        assert.deepEqual(harness.pendingRecoveryIds(), [last.txId]);
-        assert.deepEqual(harness.runRecoveryCleanup(), [last.txId]);
+        assert.deepEqual(harness.pendingRecoveryIds(), aborted);
+        assert.deepEqual(harness.runRecoveryCleanup(), aborted);
         assert.deepEqual(harness.pendingRecoveryIds(), []);
         assert.equal(harness.decisionOf(last.txId).status, 'ROLLED_BACK');
       }

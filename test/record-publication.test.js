@@ -15,10 +15,12 @@ import {
   CORE_PROVENANCE,
   CORE_SETTLEMENT,
   FAILURE_MODES,
+  IMMEDIATE_RETRY_TIMING,
   createCoreV044ErrorContract,
   createCoreV044TransactionalRuntime,
   failingAt,
   instrumented,
+  withEveryRunFailingAt,
   withMutatingCalls,
   withRejectionEnvelope,
   withTransaction,
@@ -517,25 +519,31 @@ test('a failure the backend confirms as not committed preserves settlement statu
       runtime: harness.runtime,
       ApplicationDatabaseError: harness.contract.ApplicationDatabaseError,
       recoverApplicationCallbackError: harness.contract.recoverApplicationCallbackError,
+      transactionRetryTiming: IMMEDIATE_RETRY_TIMING,
     });
     return withImage(create, async ({backend, images, frontier, changes, before}) => {
       harness.setMode(mode, {failureOrigin});
-      const error = await withMutatingCalls(
-        backend, failingAt(failAt, 'before the call'),
+      const earlier = harness.transactionCount();
+      const error = await withEveryRunFailingAt(
+        backend, failAt, 'before the call',
         () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier).then(() => null, (thrown) => thrown),
       );
       const lastTx = harness.lastTransaction();
+      const aborted = harness.transactionIds().slice(earlier);
       assert.deepEqual(await storedState(backend), before, 'records, history, and frontier are preserved');
       if (mode === 'abort_decided_cleanup_pending') {
         // Genuine durable abort with cleanup pending: no participant can subsequently prepare
-        // or commit the aborted transaction, and recovery cleanup finishes cleanly.
-        assert.equal(harness.decisionOf(lastTx.txId).decision, 'ROLLBACK');
-        for (const participantId of ['p1', 'p2']) {
-          assert.equal(harness.attemptParticipantPrepare(participantId, lastTx.txId).failureCode, 'TERMINAL');
-          assert.equal(harness.attemptParticipantCommit(participantId, lastTx.txId).failureCode, 'TERMINAL');
+        // or commit any attempt's aborted transaction, and recovery cleanup finishes cleanly.
+        assert.equal(aborted.length, 3);
+        for (const txId of aborted) {
+          assert.equal(harness.decisionOf(txId).decision, 'ROLLBACK');
+          for (const participantId of ['p1', 'p2']) {
+            assert.equal(harness.attemptParticipantPrepare(participantId, txId).failureCode, 'TERMINAL');
+            assert.equal(harness.attemptParticipantCommit(participantId, txId).failureCode, 'TERMINAL');
+          }
         }
-        assert.deepEqual(harness.pendingRecoveryIds(), [lastTx.txId]);
-        assert.deepEqual(harness.runRecoveryCleanup(), [lastTx.txId]);
+        assert.deepEqual(harness.pendingRecoveryIds(), aborted);
+        assert.deepEqual(harness.runRecoveryCleanup(), aborted);
         assert.deepEqual(harness.pendingRecoveryIds(), []);
       }
       // Whatever was reported, after cleanup the same publication goes through whole.
