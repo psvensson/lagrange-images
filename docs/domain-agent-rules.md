@@ -45,6 +45,7 @@ main -> agent/<task> -> pull request -> GitHub Actions -> squash merge -> main
 - Construct history events from the stored record inside the transaction when the assigned `_version` is part of the event.
 - A transaction callback must use its scoped transaction object, not call the owning backend recursively.
 - A transaction is run again after an abort only when its caller passes `preconditionsStated: true` (ADR 0105), and only the Lagrange adapter does it; callers, fixtures and witnesses never retry. Pass it only when everything the work depends on, including what was checked before the call, is immutable or compared in every run with what was observed originally. A stated record version covers that record only; an Image frontier covers that Image only. `createRecordsAtFrontier` is the one operation that qualifies; `test/backend-transaction-reexecution.test.js` fails on a new declaration until it is reviewed and run twice there.
+- Only the Lagrange adapter lets the event loop turn between reads (ADR 0115). Do not add `setImmediate` to a traversal, and do not read through `backend.database` to get around it: a long run of reads that this process's own Core replica answers then holds back Core's timers and costs it its leaderships.
 - Transaction failure or optimistic version conflict commits no scoped operation.
 - The mock proves API atomicity/rollback only. Do not describe it as crash-durable.
 - Every durable backend must run the reusable backend conformance suite before adding backend-specific integration claims.

@@ -175,12 +175,12 @@ class UnstatedPreconditionError extends Error {
   }
 }
 
-// Core runs in this process, and a read that its own replica answers resolves without the event loop
-// turning once. A long run of awaited reads therefore holds back every timer, Core's raft clock
-// included, until this node loses the partitions it leads. So a read outside a transaction first
-// lets the loop turn (timers, sockets, immediates) if none of these reads has for this long: half of
-// Core's 20 ms raft tick (bead lagrange-images-9z7p). Never inside a transaction, whose locks Core
-// holds meanwhile. Fixed here: no option, environment variable or caller changes it.
+// ADR 0115. Core runs in this process, and a read that its own replica answers resolves without the
+// event loop turning once. A long run of awaited reads therefore holds back every timer, Core's raft
+// clock included, until this node loses the partitions it leads. So a read outside a transaction
+// first lets the loop turn (timers, sockets, immediates) if none of these reads has for this long:
+// half of Core's 20 ms raft tick. Never inside a transaction, whose claims Core holds meanwhile.
+// Fixed here: no option, environment variable or caller changes it.
 const READ_TURN_INTERVAL_MS = 10;
 
 class ReadTurns {
