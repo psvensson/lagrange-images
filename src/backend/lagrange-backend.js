@@ -175,6 +175,33 @@ class UnstatedPreconditionError extends Error {
   }
 }
 
+// Core runs in this process, and a read that its own replica answers resolves without the event loop
+// turning once. A long run of awaited reads therefore holds back every timer, Core's raft clock
+// included, until this node loses the partitions it leads. So a read outside a transaction first
+// lets the loop turn (timers, sockets, immediates) if none of these reads has for this long: half of
+// Core's 20 ms raft tick (bead lagrange-images-9z7p). Never inside a transaction, whose locks Core
+// holds meanwhile. Fixed here: no option, environment variable or caller changes it.
+const READ_TURN_INTERVAL_MS = 10;
+
+class ReadTurns {
+  #lastTurnAt = performance.now();
+  #turn = null;
+
+  // The turn the next read has to wait for, shared by concurrent reads, or null if none is due.
+  due() {
+    if (this.#turn === null && performance.now() - this.#lastTurnAt >= READ_TURN_INTERVAL_MS) {
+      this.#turn = new Promise((resolve) => {
+        setImmediate(() => {
+          this.#turn = null;
+          this.#lastTurnAt = performance.now();
+          resolve();
+        });
+      });
+    }
+    return this.#turn;
+  }
+}
+
 async function selectRecord(database, target) {
   const result = await database.query(
     `SELECT version, payload FROM ${target.table} WHERE id = ?`,
@@ -345,6 +372,7 @@ function transactionView(database, isActive, rule) {
 
 class LagrangeBackend {
   #rejectedTransactionErrors = new WeakSet();
+  #readTurns = new ReadTurns();
   #retryTiming;
   #retries = {reruns: 0, recovered: 0, abandoned: 0, recentAborts: []};
   #stopping = false;
@@ -441,8 +469,16 @@ class LagrangeBackend {
     }
   }
 
+  // Every read outside a transaction takes the session from here (`ReadTurns`). The state is checked
+  // after the turn, in which the backend may have been stopped.
+  async #readSession() {
+    const turn = this.#readTurns.due();
+    if (turn) await turn;
+    return this.assertStarted();
+  }
+
   async get(collection, key) {
-    return await getRecord(this.assertStarted(), collection, key);
+    return await getRecord(await this.#readSession(), collection, key);
   }
 
   async put(collection, key, value, options = {}) {
@@ -450,7 +486,7 @@ class LagrangeBackend {
   }
 
   async scan(collection, options = {}) {
-    return await scanRecords(this.assertStarted(), collection, options);
+    return await scanRecords(await this.#readSession(), collection, options);
   }
 
   async append(stream, event) {
@@ -458,11 +494,11 @@ class LagrangeBackend {
   }
 
   async readStream(stream, options = {}) {
-    return await readEvents(this.assertStarted(), stream, options);
+    return await readEvents(await this.#readSession(), stream, options);
   }
 
   async streamHead(stream) {
-    return await readStreamHead(this.assertStarted(), stream);
+    return await readStreamHead(await this.#readSession(), stream);
   }
 
   // ADR 0105. Runs the WHOLE callback again, in a new transaction, when the caller declared
