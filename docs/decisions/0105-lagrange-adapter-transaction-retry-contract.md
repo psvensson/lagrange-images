@@ -66,6 +66,7 @@ A failed attempt is run again when all of these hold:
   own conflicts: they refuse the caller's observation, and running again would only repeat or,
   with a refreshed expectation, falsify it (ADR 0032). The second is a statement Core refused to
   admit, such as a payload over its size limit;
+- the callback did nothing that makes it unrepeatable (section 3);
 - Core could type the failure: the code is neither `INTERNAL_ERROR` nor `QUERY_FAILED`. An untyped
   fault stays visible even after a clean rollback.
 
@@ -78,30 +79,33 @@ and are run three times before they are reported. That costs a few seconds and n
 The unit is the whole callback in a new transaction. A single statement is never sent again: Core
 dooms the transaction at its first failed statement.
 
-### 3. A re-run may not write over work the call never saw
+### 3. A callback that learned anything about stored state is not run again
 
-Core refuses a write that lost to another writer. Run again as it stands, the same write would read
-the winner's version and replace the winner's committed record, and both callers would be told they
-succeeded. A put that states its expected version cannot do that. One that states none can, and so
-can a callback that reads a record inside its transaction and writes what it found plus one. Images
-has both: shape migration, Project membership, Smalltalk class redefinition, `sweepRecords`, and
-any `putObject` whose caller states no version.
+Core refuses a write that lost to another writer. Run again, a write that rests on something the
+callback read itself would rest on the winner's version and replace the winner's committed record,
+and both callers would be told they succeeded.
 
-So the adapter remembers the record versions the first attempt read. In a re-run:
+So a transaction is run again only while everything its callback did rests on what the caller knew
+before the call: puts that state their expected version, and appends, which replace nothing. These
+make a callback unrepeatable:
 
-- a record whose version has changed since is refused with a `VersionConflictError`, whose expected
-  version is the one the first attempt found;
-- a record the first attempt did not get to read ends the call with the first attempt's rejection,
-  because nothing can tell whether it changed in between;
-- a callback that scans, reads a stream or reads a stream's head is not run again at all. No
-  callback in `src/` does;
-- a callback that swallows or replaces the refusal still does not commit.
+- `get`, `scan`, `readStream` and `streamHead`;
+- a put that states no expected version, because it takes the version from the stored record;
+- a version or revision conflict, which tells the callback what is stored, even when it is swallowed.
 
-An `append` needs none of this: it adds after the winner's event and replaces nothing.
+A re-run that does one of them, because the first attempt failed before it got there, is refused. It
+commits nothing, whatever its callback makes of the refusal. The call then ends with the conflict,
+or with the first attempt's rejection.
 
-This covers one call. A caller that reads a record, waits, and then puts it without a version can
-still overwrite what was committed before its transaction began, as it could before this decision
-(bead `lagrange-images-inkr`).
+What the first attempt read is no protection, and an earlier version of this change relied on it.
+On real Core a read can return what another writer committed after the transaction began, and Core
+refuses the write that follows. The re-run then finds the same version again and replaces it. The
+independent review lost a committed record that way in 9 of 134 ungated garbage-collection sweeps.
+
+In `src/` this leaves out `sweepRecords`, and every `putObject` or other write whose caller states no
+version. They fail after an abort, as before this decision. Stating the version makes a write
+eligible, and is what its caller should do anyway: without one, a put can replace what was committed
+after its caller read the record, with or without a retry (bead `lagrange-images-inkr`).
 
 ### 4. A callback must be safe to run again
 
@@ -113,7 +117,7 @@ frontiers from before the call; and builds its result from fresh locals.
 `test/backend-transaction-reexecution.test.js` runs each call site in `src/` twice, the first time
 into a discarded transaction and with the clock moved on in between, and compares state, history
 and answers with a single run. It fails when a new call site appears that it does not run twice.
-Section 3 covers the one thing it cannot see: a put that states no version.
+It cannot see a write that rests on what the callback read; section 3 covers that.
 
 One callback changes something outside its run: the publication owner's `onStage` sets a flag that
 says a write was issued. Setting it twice is the same as once, and it stays true of the call.
@@ -147,13 +151,16 @@ the backend ends every wait at once, and no attempt starts on a backend that has
 - If a re-run's BEGIN is refused, its callback never ran, so the rejection of the last attempt that
   ran is surfaced. The BEGIN failure would report an unknown outcome for a call that is known to
   have written nothing.
+- If a re-run is refused under section 3 and Core cannot confirm its rollback, the caller receives
+  Core's error for that attempt, and what it says of the outcome.
 
 A consequence for writers that overlap: the loser used to be told "not committed, confirmed by the
-backend". It is now run again and told what it lost to, as a `StreamRevisionConflictError` or
+backend". One that states its versions is now run again and told what it lost to, as a `StreamRevisionConflictError` or
 `VersionConflictError`. An `append` that lost now succeeds after the winner's.
 
 `transactionRetryStats()` reports re-runs, calls a re-run completed, calls abandoned after a
-retry-safe abort, and the latest aborts with code, provenance, settlement, elapsed time and wait.
+retry-safe abort, and the latest aborts with code, provenance, settlement, whether the callback
+could be repeated, elapsed time and wait.
 It is evidence: nothing decides anything from it.
 
 ### 7. Scope
@@ -190,4 +197,7 @@ dispatch retry, which repeats a send and is a different thing.
 6. **Bounds a caller can set.** Rejected: a deadline extension by configuration.
 7. **Make every caller state its expected version, and guard nothing here.** Rejected as the only
    protection: one forgotten version would silently lose a committed write. The independent review
-   of this change found four such callers, and reproduced the loss on real Core.
+   of this change found such callers, and reproduced the loss on real Core.
+8. **Remember the versions the first attempt read and refuse a re-run that finds others.** Built,
+   and rejected by the review for the reason in section 3. Revisit if Core offers transactions whose
+   reads all come from the moment the transaction began.

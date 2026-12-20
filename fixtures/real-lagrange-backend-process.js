@@ -82,7 +82,7 @@ let publicationLostAnswer = null;
 let coreOutcomeControls = null;
 // ADR 0105: a writer real Core aborts as retry-safe is run again and commits once.
 let transactionRetry = null;
-// ADR 0105: a put without a stated version that lost is not run again over the winner.
+// ADR 0105: a put without a stated version that lost is not run again.
 let transactionRetryWinner = null;
 const cases = {
   transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: async (backend) => {

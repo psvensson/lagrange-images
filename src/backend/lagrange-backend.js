@@ -112,48 +112,36 @@ const REAL_RETRY_TIMING = Object.freeze({
   }),
 });
 
-// ADR 0105. What the attempts of one `transaction()` call have read, so that a re-run cannot write
-// over work the call never saw. Core refuses a write that lost to another writer; run again without
-// this, the same write would read the winner's version and replace its committed record, and both
-// callers would be told they succeeded. So in a re-run the first read of a record must find the
-// version the first attempt found, and a read the first attempt did not get to, or whose answer is
-// not one record version, refuses the attempt. A put that states its version needs none of this.
-class RerunGuard {
-  #seen = new Map();
-  #touched = new Set();
+// ADR 0105. Decides whether a `transaction()` call may be run again at all. Core refuses a write
+// that lost to another writer. Run again, a write that rests on something the callback read itself
+// would rest on the winner's version and replace the winner's committed record, and both callers
+// would be told they succeeded. What the first attempt read is no protection: on Core a read can
+// already return what another writer committed after the transaction began. So a callback is run
+// again only while everything it did rests on what its caller knew before the call: puts that state
+// their version, and appends, which replace nothing.
+class RerunRule {
   #rerun = false;
-  // False once an attempt has read something a re-run could not compare.
+  // False once the callback has learned something about stored state.
   repeatable = true;
-  // Why this attempt must not commit, whatever its callback makes of the error it was given.
+  // Why a re-run must not commit, whatever its callback makes of the error it was given.
   refusal = null;
 
   startRerun() {
     this.#rerun = true;
-    this.#touched = new Set();
   }
 
-  sawRecord(collection, key, version) {
-    const record = JSON.stringify([collection, key]);
-    if (this.#touched.has(record)) return;
-    this.#touched.add(record);
-    if (!this.#rerun) {
-      this.#seen.set(record, version);
-    } else if (!this.#seen.has(record)) {
-      this.#refuse(new UnseenReadError());
-    } else if (this.#seen.get(record) !== version) {
-      this.#refuse(new VersionConflictError({
-        collection, key, expectedVersion: this.#seen.get(record), actualVersion: version,
-      }));
-    }
-  }
-
-  statedVersion(collection, key) {
-    this.#touched.add(JSON.stringify([collection, key]));
-  }
-
-  readsMoreThanOneRecord() {
-    if (this.#rerun) this.#refuse(new UnseenReadError());
+  // Called before a read, and before a put that takes its version from the stored record.
+  readsState() {
     this.repeatable = false;
+    if (this.#rerun) this.#refuse(new UnrepeatableReadError());
+  }
+
+  // A conflict tells the callback the stored version or revision, so it counts as a read. In a
+  // re-run it is final.
+  conflict(error) {
+    this.repeatable = false;
+    if (this.#rerun) this.#refuse(error);
+    return error;
   }
 
   #refuse(error) {
@@ -162,11 +150,13 @@ class RerunGuard {
   }
 }
 
-// Never reaches a caller: it ends a re-run, and the earlier attempt's rejection is surfaced.
-class UnseenReadError extends Error {
+// Ends a re-run that reads state its first attempt had not got to. The caller receives the earlier
+// attempt's rejection, unless Core could not confirm this attempt's rollback: then Core's error
+// says so, with this one as its cause.
+class UnrepeatableReadError extends Error {
   constructor() {
-    super('a re-run transaction read something its first attempt had not');
-    this.name = 'UnseenReadError';
+    super('a transaction that was run again after an abort must not read stored state (ADR 0105)');
+    this.name = 'UnrepeatableReadError';
   }
 }
 
@@ -178,14 +168,13 @@ async function selectRecord(database, target) {
   return rows(result)[0] ?? null;
 }
 
-async function putRecord(database, collection, key, value, {expectedVersion} = {}, guard) {
+async function putRecord(database, collection, key, value, {expectedVersion} = {}, rule) {
   const target = collectionRecord(collection, key);
+  if (expectedVersion === undefined) rule.readsState();
   const current = await selectRecord(database, target);
   const actualVersion = current ? Number(current.version) : 0;
-  if (expectedVersion === undefined) guard.sawRecord(collection, key, actualVersion);
-  else guard.statedVersion(collection, key);
   if (expectedVersion !== undefined && expectedVersion !== actualVersion) {
-    throw new VersionConflictError({collection, key, expectedVersion, actualVersion});
+    throw rule.conflict(new VersionConflictError({collection, key, expectedVersion, actualVersion}));
   }
 
   const version = actualVersion + 1;
@@ -201,12 +190,12 @@ async function putRecord(database, collection, key, value, {expectedVersion} = {
       [payload, version, target.id, actualVersion],
     );
     if (!changed(result)) {
-      throw new VersionConflictError({
+      throw rule.conflict(new VersionConflictError({
         collection,
         key,
         expectedVersion: actualVersion,
         actualVersion: null,
-      });
+      }));
     }
   }
   return {...decodePayload(payload), _version: version};
@@ -233,7 +222,7 @@ async function scanRecords(database, collection, {prefix = ''} = {}) {
     .sort(({key: left}, {key: right}) => left.localeCompare(right));
 }
 
-async function appendEvent(database, stream, event, expectedRevision = undefined) {
+async function appendEvent(database, stream, event, rule, expectedRevision = undefined) {
   const route = streamRoute(stream);
   const result = await database.query(
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
@@ -242,7 +231,7 @@ async function appendEvent(database, stream, event, expectedRevision = undefined
   const current = rows(result)[0] ?? null;
   const actualRevision = current ? Number(current.revision) : 0;
   if (expectedRevision !== undefined && actualRevision !== expectedRevision) {
-    throw new StreamRevisionConflictError({stream, expectedRevision, actualRevision});
+    throw rule.conflict(new StreamRevisionConflictError({stream, expectedRevision, actualRevision}));
   }
   const revision = actualRevision + 1;
   if (current) {
@@ -254,7 +243,7 @@ async function appendEvent(database, stream, event, expectedRevision = undefined
       if (expectedRevision !== undefined) {
         // The conditional update lost after the read; do not invent a current
         // revision or retry the approved observation.
-        throw new StreamRevisionConflictError({stream, expectedRevision, actualRevision: null});
+        throw rule.conflict(new StreamRevisionConflictError({stream, expectedRevision, actualRevision: null}));
       }
       throw new Error(`stream revision conflict: ${stream}`);
     }
@@ -299,36 +288,35 @@ async function readStreamHead(database, stream) {
   return current ? Number(current.revision) : 0;
 }
 
-function transactionView(database, isActive, guard) {
+function transactionView(database, isActive, rule) {
   const activeDatabase = () => {
     if (!isActive()) throw new TypeError('backend transaction is no longer active');
     return database;
   };
   return Object.freeze({
     async get(collection, key) {
-      const record = await getRecord(activeDatabase(), collection, key);
-      guard.sawRecord(collection, key, record?._version ?? 0);
-      return record;
+      rule.readsState();
+      return await getRecord(activeDatabase(), collection, key);
     },
     async put(collection, key, value, options = {}) {
-      return await putRecord(activeDatabase(), collection, key, value, options, guard);
+      return await putRecord(activeDatabase(), collection, key, value, options, rule);
     },
     async scan(collection, options = {}) {
-      guard.readsMoreThanOneRecord();
+      rule.readsState();
       return await scanRecords(activeDatabase(), collection, options);
     },
     async append(stream, event) {
-      return await appendEvent(activeDatabase(), stream, event);
+      return await appendEvent(activeDatabase(), stream, event, rule);
     },
     async appendAtRevision(stream, expectedRevision, event) {
-      return await appendEvent(activeDatabase(), stream, event, assertAppendRevision(expectedRevision));
+      return await appendEvent(activeDatabase(), stream, event, rule, assertAppendRevision(expectedRevision));
     },
     async readStream(stream, options = {}) {
-      guard.readsMoreThanOneRecord();
+      rule.readsState();
       return await readEvents(activeDatabase(), stream, options);
     },
     async streamHead(stream) {
-      guard.readsMoreThanOneRecord();
+      rule.readsState();
       return await readStreamHead(activeDatabase(), stream);
     },
   });
@@ -466,28 +454,27 @@ class LagrangeBackend {
     const database = this.assertStarted();
     const {now, random, wait} = this.#retryTiming;
     const startedAt = now();
-    const guard = new RerunGuard();
+    const rule = new RerunRule();
     let previous = null;
     for (let attempt = 1; ; attempt += 1) {
-      const outcome = await this.#attemptTransaction(database, work, guard);
+      const outcome = await this.#attemptTransaction(database, work, rule);
       if (outcome.committed) {
         if (previous) this.#retries.recovered += 1;
         return outcome.result;
       }
-      // An attempt that issued nothing to be judged by (its callback never ran, or it was refused
-      // for a read the first attempt had not made) adds nothing to what is known of the call:
-      // that its last conclusive attempt committed nothing.
+      // A re-run that came to nothing (its callback never ran, or it was refused for reading stored
+      // state) adds nothing to what is known of the call: that its last conclusive attempt
+      // committed nothing.
       const error = previous && !outcome.conclusive ? previous.error : outcome.error;
-      const waitMs = outcome.conclusive && guard.repeatable && this.#mayRunAgain(error)
-        ? this.#retryWait(error, {attempt, elapsedMs: now() - startedAt, random})
+      const waitMs = outcome.conclusive && this.#mayRunAgain(error)
+        ? this.#retryWait(error, {attempt, repeatable: rule.repeatable, elapsedMs: now() - startedAt, random})
         : null;
       if (waitMs !== null) {
         if (!this.#stopping) await wait(waitMs, this.#waitsEnded);
-        const usable = !this.#stopping && this.state === 'started' && this.database === database;
-        if (usable && now() - startedAt <= RETRY_WINDOW_MS) {
+        if (!this.#stopping && now() - startedAt <= RETRY_WINDOW_MS) {
           this.#retries.reruns += 1;
           previous = outcome;
-          guard.startRerun();
+          rule.startRerun();
           continue;
         }
       }
@@ -507,12 +494,12 @@ class LagrangeBackend {
       && !UNTYPED_CORE_FAILURES.has(readOwnData(error, 'code'));
   }
 
-  // How long to wait before the next attempt, or null when the bounds allow none.
-  #retryWait(error, {attempt, elapsedMs, random}) {
+  // How long to wait before the next attempt, or null when the callback or the bounds allow none.
+  #retryWait(error, {attempt, repeatable, elapsedMs, random}) {
     const retryAfterMs = readOwnData(error, 'retryAfterMs') ?? 0;
     const ceiling = RETRY_WAIT_CEILINGS_MS[attempt - 1];
     let waitMs = null;
-    if (ceiling !== undefined) {
+    if (repeatable && ceiling !== undefined) {
       const candidate = Math.max(retryAfterMs, ceiling / 2 + random() * (ceiling / 2));
       if (elapsedMs + candidate <= RETRY_WINDOW_MS) waitMs = candidate;
     }
@@ -523,6 +510,7 @@ class LagrangeBackend {
       operation: readOwnData(error, 'operation'),
       provenance: readOwnData(error, 'provenance'),
       transactionSettlement: readOwnData(error, 'transactionSettlement'),
+      repeatable,
       elapsedMs,
       waitMs,
     }));
@@ -539,9 +527,9 @@ class LagrangeBackend {
   }
 
   // One attempt: `{committed: true, result}`, or `{committed: false, conclusive, error}`. It is not
-  // conclusive when Core never invoked the callback, or rolled back a re-run the guard refused
-  // for reading something the first attempt had not.
-  async #attemptTransaction(database, work, guard) {
+  // conclusive when Core never invoked the callback, or rolled back a re-run that was refused
+  // for reading stored state.
+  async #attemptTransaction(database, work, rule) {
     let ran = false;
     let callbackConflict;
     let callbackThrown = null;
@@ -550,13 +538,13 @@ class LagrangeBackend {
       const result = await database.transaction(async (sqlTransaction) => {
         ran = true;
         let active = true;
-        const transaction = transactionView(sqlTransaction, () => active, guard);
+        const transaction = transactionView(sqlTransaction, () => active, rule);
         try {
           const value = await work(transaction);
-          if (guard.refusal) throw guard.refusal;
+          if (rule.refusal) throw rule.refusal;
           return value;
         } catch (thrown) {
-          const error = guard.refusal ?? thrown;
+          const error = rule.refusal ?? thrown;
           hasCallbackThrown = true;
           callbackThrown = error;
           if (error instanceof StreamRevisionConflictError || error instanceof VersionConflictError) {
@@ -584,8 +572,8 @@ class LagrangeBackend {
       if (callbackConflict && recovery?.recovered === true && recovery.error === callbackConflict) {
         return {committed: false, conclusive: true, error: callbackConflict};
       }
-      const refusedUnseen = guard.refusal instanceof UnseenReadError
-        && recovery?.recovered === true && recovery.error === guard.refusal;
+      const refusedRead = rule.refusal instanceof UnrepeatableReadError
+        && recovery?.recovered === true && recovery.error === rule.refusal;
       // Record authentic Core errors that actually rejected this backend's
       // `database.transaction(...)` call (excluding an error thrown verbatim by
       // the callback on a non-wrapping runtime), so `nonCommitSettlement` and
@@ -594,7 +582,7 @@ class LagrangeBackend {
       if (recovery !== null && (!hasCallbackThrown || error !== callbackThrown)) {
         this.#rejectedTransactionErrors.add(error);
       }
-      return {committed: false, conclusive: ran && !refusedUnseen, error};
+      return {committed: false, conclusive: ran && !refusedRead, error};
     }
   }
 

@@ -125,46 +125,48 @@ export async function proveVersionConflicts(backend) {
   assert.equal(await backend.get(CONFLICTS, 'staged'), undefined);
 }
 
+const gate = () => {
+  let open;
+  const opened = new Promise((resolve) => { open = resolve; });
+  return {opened, open};
+};
+const settled = (call) => call.then((value) => ({value}), (error) => ({error}));
+
 // Two transactions that are open at the same time on real Core. `first(transaction)` writes and is
-// held open until `second(transaction)`, which writes the same thing, was refused once, so Core
-// settles the refusal before the first one commits. `holdTimeoutMs` ends the hold on a backend that
-// blocks the second writer instead; the proof then fails.
+// held open until the first run of `second(transaction)`, which writes the same thing, has ended,
+// so Core settles the refusal before the first one commits. `holdTimeoutMs` ends the hold on a
+// backend that blocks the second writer instead; the proof then fails.
 async function overlapped(backend, {first, second, holdTimeoutMs = 10_000}) {
-  const gate = () => {
-    let open;
-    const opened = new Promise((resolve) => { open = resolve; });
-    return {opened, open};
-  };
   const firstWrote = gate();
-  const secondRefused = gate();
-  const before = backend.transactionRetryStats();
+  const secondEnded = gate();
   let secondRuns = 0;
   let holdExpired = false;
-  const firstCall = backend.transaction(async (transaction) => {
+  const aborts = backend.transactionRetryStats().recentAborts;
+  const firstCall = settled(backend.transaction(async (transaction) => {
     const result = await first(transaction);
     firstWrote.open();
-    const timer = setTimeout(() => { holdExpired = true; secondRefused.open(); }, holdTimeoutMs);
-    await secondRefused.opened;
+    const timer = setTimeout(() => { holdExpired = true; secondEnded.open(); }, holdTimeoutMs);
+    await secondEnded.opened;
     clearTimeout(timer);
     return result;
-  });
-  firstCall.catch(() => firstWrote.open());
+  }));
+  firstCall.then(firstWrote.open);
   await firstWrote.opened;
-  const secondCall = backend.transaction(async (transaction) => {
+  const secondCall = settled(backend.transaction(async (transaction) => {
     secondRuns += 1;
     try {
       return await second(transaction);
-    } catch (error) {
-      secondRefused.open();
-      throw error;
+    } finally {
+      secondEnded.open();
     }
-  }).then((value) => ({value}), (error) => ({error}));
-  const firstResult = await firstCall;
-  const secondResult = await secondCall;
-  assert.equal(holdExpired, false, 'the second writer was not refused while the first was open');
-  const after = backend.transactionRetryStats();
-  return {firstResult, secondResult, secondRuns, reruns: after.reruns - before.reruns, aborts: after.recentAborts.slice(-secondRuns)};
+  }));
+  const [firstResult, secondResult] = await Promise.all([firstCall, secondCall]);
+  assert.equal(holdExpired, false, 'the second writer was neither refused nor done while the first was open');
+  return {firstResult, secondResult, secondRuns, aborts: abortsSince(backend, aborts)};
 }
+
+const abortsSince = (backend, earlier) => backend.transactionRetryStats().recentAborts
+  .filter((abort) => !earlier.includes(abort));
 
 // ADR 0105 on real Core. Two appends to one stream overlap: Core refuses the second writer, says
 // that nothing was committed and that a retry is storage-safe, and the adapter runs that writer's
@@ -173,40 +175,68 @@ async function overlapped(backend, {first, second, holdTimeoutMs = 10_000}) {
 const RETRIED = 'retried-appends';
 
 export async function proveRetrySafeAbortIsRunAgain(backend, options = {}) {
-  const {firstResult, secondResult, secondRuns, reruns, aborts} = await overlapped(backend, {
+  const before = backend.transactionRetryStats().reruns;
+  const {firstResult, secondResult, secondRuns, aborts} = await overlapped(backend, {
     first: (transaction) => transaction.append(RETRIED, {type: 'appended', by: 'first'}),
     second: (transaction) => transaction.append(RETRIED, {type: 'appended', by: 'second'}),
     ...options,
   });
-  assert.equal(secondResult.error, undefined, `the second append failed: ${secondResult.error?.message}`);
+  for (const {error} of [firstResult, secondResult]) assert.equal(error, undefined, `an append failed: ${error?.message}`);
   assert.ok(secondRuns >= 2, `the second writer's callback ran ${secondRuns} time(s)`);
   const stored = await backend.readStream(RETRIED);
   assert.deepEqual(stored.map(({by}) => by).sort(), ['first', 'second']);
-  assert.deepEqual([firstResult, secondResult.value].sort((left, right) => left.revision - right.revision), stored);
-  return {verified: true, secondRuns, reruns, aborts};
+  assert.deepEqual([firstResult.value, secondResult.value].sort((left, right) => left.revision - right.revision), stored);
+  return {verified: true, secondRuns, reruns: backend.transactionRetryStats().reruns - before, aborts};
 }
 
-// ADR 0105 on real Core. A put that states no version loses to a write that commits. Run again, it
-// would find the winner's version and replace the winner's record, so the adapter must not let it:
-// the winner's value stays, and the loser is told that it lost.
+// ADR 0105 on real Core. A put that states no version takes it from the stored record. Refused
+// because another writer got there first, it must not be run again: it would replace that writer's
+// committed record, and both callers would be told they succeeded. Two orders of events:
+//   - the other writer is still open when the put is refused, and commits afterwards;
+//   - the other writer commits after the transaction wrote something else and before it reads the
+//     record, so its first run can already see the version that a re-run would find.
 const OVERWRITTEN = 'retried-puts';
 
 export async function proveRerunDoesNotOverwriteTheWinner(backend, options = {}) {
-  await backend.put(OVERWRITTEN, 'account', {value: 100}, {expectedVersion: 0});
-  const {firstResult, secondResult, secondRuns, aborts} = await overlapped(backend, {
-    first: (transaction) => transaction.put(OVERWRITTEN, 'account', {value: 250}, {expectedVersion: 1}),
-    second: (transaction) => transaction.put(OVERWRITTEN, 'account', {value: 101}),
+  const overwrite = (key) => (transaction) => transaction.put(OVERWRITTEN, key, {value: 101});
+  // Of the two calls exactly one may be told it succeeded, and its record is the one stored.
+  const provedOneWinner = async (key, results, runs, aborts) => {
+    const winners = results.filter(({error}) => !error);
+    assert.equal(winners.length, 1, `${key}: ${winners.length} of two overlapping writers were told they succeeded`);
+    assert.deepEqual(await backend.get(OVERWRITTEN, key), winners[0].value, `${key}: the winner was overwritten`);
+    assert.equal(winners[0].value._version, 2);
+    const {error} = results.find((result) => result.error);
+    assert.notEqual(backend.nonCommitSettlement(error), null, `${key}: ${error.name}: ${error.message}`);
+    assert.equal(runs, 1, `${key}: the put was run again`);
+    return {loser: error.code, aborts};
+  };
+
+  await backend.put(OVERWRITTEN, 'open', {value: 100}, {expectedVersion: 0});
+  const open = await overlapped(backend, {
+    first: (transaction) => transaction.put(OVERWRITTEN, 'open', {value: 250}, {expectedVersion: 1}),
+    second: overwrite('open'),
     ...options,
   });
-  assert.deepEqual(firstResult, {value: 250, _version: 2});
-  assert.deepEqual(await backend.get(OVERWRITTEN, 'account'), firstResult, 'the winner was overwritten');
-  // Core may refuse the loser before it read the record; its confirmed abort then stands.
-  const {error} = secondResult;
-  assert.ok(
-    error?.name === 'VersionConflictError' || backend.nonCommitSettlement(error) !== null,
-    `the loser was not told that it lost: ${error?.name}: ${error?.message}`,
-  );
-  return {verified: true, secondRuns, loser: error.name, aborts};
+  const stillOpen = await provedOneWinner('open', [open.firstResult, open.secondResult], open.secondRuns, open.aborts);
+
+  await backend.put(OVERWRITTEN, 'committed', {value: 100}, {expectedVersion: 0});
+  const started = gate();
+  const committed = gate();
+  const earlier = backend.transactionRetryStats().recentAborts;
+  let runs = 0;
+  const overwriting = settled(backend.transaction(async (transaction) => {
+    runs += 1;
+    await transaction.put(OVERWRITTEN, 'other', {value: runs}, {expectedVersion: 0});
+    started.open();
+    await committed.opened;
+    return await overwrite('committed')(transaction);
+  }));
+  overwriting.then(started.open);
+  await started.opened;
+  const winner = await settled(backend.put(OVERWRITTEN, 'committed', {value: 250}, {expectedVersion: 1}));
+  committed.open();
+  const alreadyCommitted = await provedOneWinner('committed', [winner, await overwriting], runs, abortsSince(backend, earlier));
+  return {verified: true, stillOpen, alreadyCommitted};
 }
 
 export async function proveCoreOutcomeControls(backend) {

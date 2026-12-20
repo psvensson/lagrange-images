@@ -46,7 +46,7 @@ test('warm real Lagrange commits atomic state/history, publishes exactly one of 
     );
     assert.ok(
       report.transactionRetryWinner?.verified === true,
-      `no proof that a re-run leaves the winner's record: ${JSON.stringify(report.transactionRetryWinner)}`,
+      `no proof that a put without a stated version is not run again over the winner: ${JSON.stringify(report.transactionRetryWinner)}`,
     );
     assert.ok(
       report.coreOutcomeControls.negativeControlsRejected >= 5,
