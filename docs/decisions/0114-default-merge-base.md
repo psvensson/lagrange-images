@@ -64,8 +64,9 @@ repository only one test file did.
   makes the plan revert target work.
 - **A second merge of the same fork has no right base to state, and no choice is safe.** Both
   choices below can revert target work and report a clean merge (executed). With the fork point,
-  whatever the first merge brought over reads as new again: if the target has since removed such a
-  record or undone such a change, the second merge brings it back; if the source changed it again,
+  whatever the first merge brought over reads as new again. If the target has since removed such a
+  record or undone such a change, the second merge brings it back, and does so cleanly even when the
+  source changed it again. If the target still holds it and the source changed the same part again,
   the merge reports a conflict. With the target's frontier after the first merge, target work the
   fork never received is reverted. Read the plan (`apply: false`) before applying such a merge.
   Recording fork and merge ancestry durably is the Project sequencing question ADR 0071 leaves
