@@ -22,8 +22,9 @@ The retry of ADR 0105 recovers the aborted release. It removes neither the stall
    `Promise.resolve()` is not a turn.
 2. **Concurrent reads share the turn.** With one each, every chain would be released for a full interval
    within the same turn. After the turn all waiting reads are sent at once, so a wide fan-out still holds
-   the timers back for as long as its queries take, as before this rule. No
-   unbounded fan-out of reads was found in `src/`. Several backends on one runtime each keep their own interval.
+   the timers back for as long as its queries take, as before this rule. One place in `src/` was found that
+   fans out without a limit: promoting the new transient elements of one indexed write
+   (`src/execution/lexical-cells.js`). Several backends on one runtime each keep their own interval.
 3. **Never inside a transaction**, whose claims Core holds meanwhile.
 4. **The query is sent in the same step as the last check that the backend runs**, after any turn, with
    nothing awaited between the two. Once the backend began to stop, a read is refused and sends nothing,
@@ -40,8 +41,9 @@ This covers reads outside a transaction and nothing else. It does not claim a re
 What is read, the order of reads among themselves, authority, frontier checks, publication and ADR 0105 do
 not change. A turn lets other work of this process run between two reads of one caller. That was already so
 for every read a peer answers, and reads outside a transaction never had a common snapshot. One order is
-new: a write begun while an earlier read of the same backend has not been awaited may now be sent first. No
-caller in `src/` was found that does this.
+new: a write begun while an earlier read of the same backend has not been awaited may now be sent first. In
+`src/` only that promotion was found where it could happen, between different elements; this was read from
+the source, not run.
 
 ## Evidence
 
@@ -58,8 +60,8 @@ The mechanism, with the turns taken by the diagnostic's own loop and not by the 
 | First series | no timer ran for 3.3 to 4.9 s; leadership lost in 7 of 7 | longest gap 48 to 98 ms; kept in 16 of 16; 1.20 to 1.84 times the control's time |
 | Second series, after a warm-up | 3.8 to 4.9 s; lost in 5 of 5 | 43 to 80 ms; kept in 5 of 5; 1.08 to 1.23 times |
 
-The first series broke its own cost rule (at most 1.25 times) in 6 of 7 comparisons. Its turns ran first, on
-a cold process. In the second, the first arm of each formation took 1.45 to 1.57 times the control and was
+The first series broke its own cost rule (at most 1.25 times) in 6 of 7 comparisons. Its turns ran
+before the control, in 5 of the 7 as the first arm of a cold process. In the second, the first arm of each formation took 1.45 to 1.57 times the control and was
 set aside as warm-up, so run order probably explains much of that cost.
 
 This decision, as the backend of commit `d0e40da`, before point 4 was complete. Its turns were the same:
