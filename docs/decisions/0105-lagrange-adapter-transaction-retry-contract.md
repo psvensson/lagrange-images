@@ -107,7 +107,7 @@ These stay as they were, with no re-run:
 
 To add one, show that everything it depends on is immutable or compared in every run, and run it
 twice in `test/backend-transaction-reexecution.test.js`. That test lists every line in `src/` that
-names the declaration, what carries it, or `createRecordsAtFrontier`, and fails on a new one.
+names the declaration, what carries it, or the operation that makes it, and fails on a new one.
 
 A declaring callback must also be safe to run again: it writes only through its scoped transaction,
 changes nothing outside its run, and builds its result from fresh locals.

@@ -81,7 +81,7 @@ test('src/ declares in one place, the guarded creation batch, which has one call
     const name = relative(SRC, path).split(sep).join('/');
     for (const line of (await readFile(path, 'utf8')).split('\n')) {
       if (/^\s*(\/\/|\*)/.test(line)) continue;
-      if (/preconditionsStated|closedAtFrontier|createRecordsAtFrontier/.test(line)) found.push(`${name}: ${line.trim()}`);
+      if (/preconditionsStated|closedAtFrontier|createRecordsAtFrontier|createRecordBatch/.test(line)) found.push(`${name}: ${line.trim()}`);
     }
   }
   assert.deepEqual(found.sort(), [
@@ -92,6 +92,9 @@ test('src/ declares in one place, the guarded creation batch, which has one call
     'backend/lagrange-backend.js: this.repeatable = preconditionsStated;',
     // The batch owner declares for a batch that is closed at its frontier, and one batch says so.
     'image/graph-image-service.js: async createRecordsAtFrontier(imageId, inputs, expectedFrontier) {',
+    'image/graph-image-service.js: async function createRecordBatch(service, imageId, inputs, expectedFrontier = undefined) {',
+    'image/graph-image-service.js: return await createRecordBatch(this, imageId, inputs);',
+    'image/graph-image-service.js: return await createRecordBatch(this, imageId, inputs, assertAppendRevision(expectedFrontier));',
     'image/graph-image-service.js: async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier, closedAtFrontier = null} = {}) {',
     'image/graph-image-service.js: async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null, closedAtFrontier = null} = {}) {',
     'image/graph-image-service.js: closedAtFrontier: guarded ? () => requireLocalGuardedCreation(service) : null,',
