@@ -12,19 +12,22 @@ const READS = {
   streamHead: (backend) => backend.streamHead('stream'),
 };
 
-// `msPerQuery` is what one query adds to the clock.
-async function startedBackend(t, {msPerQuery}) {
-  const clock = {now: 1_000, queries: 0, turns: 0};
+// `msPerQuery` is what one query adds to the clock. With `stopRuntime` the backend owns its runtime,
+// whose stop is that function's promise.
+async function startedBackend(t, {msPerQuery, stopRuntime = null}) {
+  const clock = {now: 1_000, queries: 0, turns: 0, params: []};
   t.mock.method(performance, 'now', () => clock.now);
   const database = {
-    async query() {
+    async query(sql, params) {
       clock.queries++;
+      clock.params.push(params);
       clock.now += msPerQuery;
       return {rows: []};
     },
     async transaction(work) { return await work(database); },
   };
-  const backend = new LagrangeBackend({runtime: {openApplicationDatabase: () => database}, ownsRuntime: false});
+  const runtime = {async start() {}, openApplicationDatabase: () => database, stop: stopRuntime};
+  const backend = new LagrangeBackend({runtime, ownsRuntime: stopRuntime !== null});
   await backend.start();
   let counting = true;
   const count = () => { clock.turns++; if (counting) setImmediate(count); };
@@ -33,7 +36,7 @@ async function startedBackend(t, {msPerQuery}) {
   // This read is due a turn and takes it, so each test begins with none due.
   clock.now += 10;
   await backend.get('things', 'one');
-  Object.assign(clock, {queries: 0, turns: 0});
+  Object.assign(clock, {queries: 0, turns: 0, params: []});
   return {backend, clock};
 }
 
@@ -106,12 +109,79 @@ test('no turn is taken inside a transaction', async (t) => {
   assert.equal(clock.turns, 0);
 });
 
-test('a read that waits for a turn is refused if the backend stopped meanwhile', async (t) => {
-  const {backend, clock} = await startedBackend(t, {msPerQuery: 0});
-  clock.now += 10;
-  const read = backend.get('things', 'one');
+for (const [name, read] of Object.entries(READS)) {
+  // As before this rule: a read that need not wait is with Core when the call returns, so a stop that
+  // follows in the same turn cannot come between the check of the state and the query.
+  test(`${name} issues its query at once when no turn is due, also when a stop follows`, async (t) => {
+    const {backend, clock} = await startedBackend(t, {msPerQuery: 0});
+    const pending = read(backend);
+    assert.equal(clock.queries, 1);
+    const stopped = backend.stop();
+    await pending;
+    await stopped;
+    assert.equal(clock.queries, 1);
+  });
+
+  test(`${name} that waits for a turn issues nothing once an attached backend stopped`, async (t) => {
+    const {backend, clock} = await startedBackend(t, {msPerQuery: 0});
+    clock.now += 10;
+    const pending = read(backend);
+    assert.equal(clock.queries, 0);
+    const stopped = backend.stop();
+    await assert.rejects(pending, {name: 'TypeError', message: 'Lagrange backend is not started'});
+    await stopped;
+    assert.equal(clock.queries, 0);
+  });
+
+  test(`${name} that waits for a turn issues nothing while an owned runtime is stopping`, async (t) => {
+    let finishStop;
+    const runtimeStopped = new Promise((resolve) => { finishStop = resolve; });
+    t.after(finishStop); // also when an assertion below fails
+    const {backend, clock} = await startedBackend(t, {msPerQuery: 0, stopRuntime: () => runtimeStopped});
+    clock.now += 10;
+    const pending = read(backend);
+    const stopped = backend.stop();
+    // Core has not finished stopping when the read is refused.
+    await assert.rejects(pending, {name: 'TypeError', message: 'Lagrange backend is stopping'});
+    assert.equal(backend.state, 'started');
+    assert.equal(clock.queries, 0);
+    finishStop();
+    await stopped;
+  });
+}
+
+test('a read that need not wait is refused as well once the backend began to stop', async (t) => {
+  let finishStop;
+  const runtimeStopped = new Promise((resolve) => { finishStop = resolve; });
+  t.after(finishStop);
+  const {backend, clock} = await startedBackend(t, {msPerQuery: 0, stopRuntime: () => runtimeStopped});
   const stopped = backend.stop();
-  await assert.rejects(read, /not started/);
-  await stopped;
+  for (const read of Object.values(READS)) {
+    await assert.rejects(read(backend), {name: 'TypeError', message: 'Lagrange backend is stopping'});
+  }
   assert.equal(clock.queries, 0);
+  assert.equal(clock.turns, 0);
+  finishStop();
+  await stopped;
+});
+
+test('a read uses the options it was called with, also when it waits for a turn', async (t) => {
+  const {backend, clock} = await startedBackend(t, {msPerQuery: 0});
+  const calls = [
+    [(options) => backend.scan('things', options), {prefix: 'a/'}, {prefix: 'b/'}],
+    [(options) => backend.readStream('stream', options), {afterRevision: 3}, {afterRevision: 7}],
+  ];
+  for (const [call, given, changed] of calls) {
+    clock.params = [];
+    await call({...given});
+    const [expected] = clock.params;
+    clock.params = [];
+    clock.now += 10;
+    const options = {...given};
+    const pending = call(options);
+    assert.equal(clock.params.length, 0, 'the read waits');
+    Object.assign(options, changed);
+    await pending;
+    assert.deepEqual(clock.params, [expected]);
+  }
 });

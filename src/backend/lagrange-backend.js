@@ -469,36 +469,40 @@ class LagrangeBackend {
     }
   }
 
-  // Every read outside a transaction takes the session from here (`ReadTurns`). The state is checked
-  // after the turn, in which the backend may have been stopped.
-  async #readSession() {
+  // Every read outside a transaction goes through here (`ReadTurns`). `issue` sends the query in the
+  // same step as the check of the state: a stop may come during the turn, and nothing may be awaited
+  // between the two. A read that need not wait is sent before this returns to the caller.
+  async #read(issue) {
     const turn = this.#readTurns.due();
     if (turn) await turn;
-    return this.assertStarted();
+    const database = this.assertStarted();
+    if (this.#stopping) throw new TypeError('Lagrange backend is stopping');
+    return await issue(database);
   }
 
   async get(collection, key) {
-    return await getRecord(await this.#readSession(), collection, key);
+    return await this.#read((database) => getRecord(database, collection, key));
   }
 
   async put(collection, key, value, options = {}) {
     return await this.transaction((transaction) => transaction.put(collection, key, value, options));
   }
 
-  async scan(collection, options = {}) {
-    return await scanRecords(await this.#readSession(), collection, options);
+  // The options are read at the call, not after a turn.
+  async scan(collection, {prefix} = {}) {
+    return await this.#read((database) => scanRecords(database, collection, {prefix}));
   }
 
   async append(stream, event) {
     return await this.transaction((transaction) => transaction.append(stream, event));
   }
 
-  async readStream(stream, options = {}) {
-    return await readEvents(await this.#readSession(), stream, options);
+  async readStream(stream, {afterRevision} = {}) {
+    return await this.#read((database) => readEvents(database, stream, {afterRevision}));
   }
 
   async streamHead(stream) {
-    return await readStreamHead(await this.#readSession(), stream);
+    return await this.#read((database) => readStreamHead(database, stream));
   }
 
   // ADR 0105. Runs the WHOLE callback again, in a new transaction, when the caller declared
