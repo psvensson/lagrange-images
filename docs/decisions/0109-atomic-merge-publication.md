@@ -575,7 +575,6 @@ instances are unbranded and forced to `unknown` / `unresolved` / `storageRetrySa
      participant rollback failures to trigger `abort_decided_cleanup_pending` on the 3-process
      cluster.
 
-Later: ADR 0105 (2026-12-20) runs a transaction callback again after an abort Core declares
-storage-safe to retry, so item 4's last sentence now holds for callback conflicts only. A loser of
-an overlap is therefore told of the conflict it lost to, where this ADR's witnesses saw a confirmed
-non-commit.
+Later: ADR 0105 (2026-12-20) runs a transaction that declares its preconditions again after an abort
+Core declares storage-safe to retry. The mixed publication of this ADR does not declare them, so
+item 4's last sentence still holds for it.

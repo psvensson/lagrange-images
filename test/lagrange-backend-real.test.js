@@ -39,14 +39,12 @@ test('warm real Lagrange commits atomic state/history, publishes exactly one of 
       true,
       `Core v0.4.4 outcome & negative-control checks did not run: ${JSON.stringify(report.coreOutcomeControls)}`,
     );
-    // ADR 0105: Core refused a writer as retry-safe, and the adapter ran it again to one commit.
+    // ADR 0105: what real Core refused because of another writer was not run again, and a guarded
+    // creation that real Core aborted was, to exactly one commit.
+    assert.equal(report.overlapNotRunAgain?.verified, true, JSON.stringify(report.overlapNotRunAgain));
     assert.ok(
-      report.transactionRetry?.verified === true && report.transactionRetry.reruns >= 1,
-      `no retry-safe abort of real Core was run again: ${JSON.stringify(report.transactionRetry)}`,
-    );
-    assert.ok(
-      report.transactionRetryWinner?.verified === true,
-      `no proof that a put without a stated version is not run again over the winner: ${JSON.stringify(report.transactionRetryWinner)}`,
+      report.guardedCreationRunAgain?.verified === true && report.guardedCreationRunAgain.reruns >= 1,
+      `no guarded creation was run again: ${JSON.stringify(report.guardedCreationRunAgain)}`,
     );
     assert.ok(
       report.coreOutcomeControls.negativeControlsRejected >= 5,

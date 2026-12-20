@@ -149,12 +149,18 @@ function putEventForRecord(saved, at) {
 // stored entry must have (0 for none; `undefined` leaves the put unconditional), and the history
 // event built from the stored entry. With `expectedFrontier` every event is appended
 // conditionally, the i-th at `expectedFrontier + i`, so the whole batch is published at that
-// frontier or not at all. `onStage` is called before the first put is issued, once
-// in every run of the transaction (ADR 0105).
-async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null} = {}) {
+// frontier or not at all. `onStage` is called once, before the first put is issued.
+//
+// `closedAtFrontier` is for a batch that depends on nothing outside this Image but immutable input.
+// Every history event of the Image moves its frontier, so the conditional appends then compare
+// everything the batch depends on with what the caller observed, and the backend may run the
+// transaction again after an abort (ADR 0105). It is called at the start of every run, to check
+// again what no frontier covers.
+async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null, closedAtFrontier = null} = {}) {
   return await backend.transaction(async (candidate) => {
     const transaction = assertBackendTransaction(candidate);
     const guarded = expectedFrontier !== undefined;
+    closedAtFrontier?.();
     if (guarded && typeof transaction.appendAtRevision !== 'function') {
       throw new BackendContractError('guarded publication requires backend conditional append capability');
     }
@@ -171,18 +177,18 @@ async function commitRecordChanges(backend, imageId, changes, {expectedFrontier,
       results.push(stored);
     }
     return results;
-  });
+  }, {preconditionsStated: expectedFrontier !== undefined && closedAtFrontier !== null});
 }
 
 // N prepared candidate records at one uniform expected version: the creation batches' use of the
 // commit owner above. expectedVersion is insert-only 0 unless a caller deliberately overrides
 // (the ADR 0067 batch's CAS-retry contract).
-async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier} = {}) {
+async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier, closedAtFrontier = null} = {}) {
   return await commitRecordChanges(
     backend,
     imageId,
     candidates.map((record) => ({value: record, expectedVersion, event: (stored) => putEventForRecord(stored, at)})),
-    {expectedFrontier},
+    {expectedFrontier, closedAtFrontier},
   );
 }
 
@@ -425,7 +431,14 @@ async function createRecordBatch(service, imageId, inputs, expectedFrontier = un
   // (expectedVersion: 0) + the EXACT per-kind history event the single-record path
   // would emit. Any put/append/backend failure aborts the whole transaction.
   if (guarded) requireLocalGuardedCreation(service);
-  return await commitCandidateRecords(service.backend, imageId, candidates, {at, expectedVersion: 0, expectedFrontier});
+  // A guarded batch was refused above if it has an edge into another Image, so its frontier covers
+  // all it depends on. That the Image is local is checked again in every run.
+  return await commitCandidateRecords(service.backend, imageId, candidates, {
+    at,
+    expectedVersion: 0,
+    expectedFrontier,
+    closedAtFrontier: guarded ? () => requireLocalGuardedCreation(service) : null,
+  });
 }
 
 // ADR 0109. The outcome of a publication is unknown: the backend failed after the publication's

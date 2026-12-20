@@ -6,9 +6,9 @@ import {
   assertKernelResult,
   assertTransactionResult,
   proveCoreOutcomeControls,
+  proveGuardedCreationIsRunAgain,
   proveKernel,
-  proveRerunDoesNotOverwriteTheWinner,
-  proveRetrySafeAbortIsRunAgain,
+  proveOverlapIsNotRunAgain,
   proveTransaction,
 } from './real-lagrange-backend-scenarios.js';
 import {loadSharedLifeFixture, proveSharedLife} from './real-lagrange-m6-scenario.js';
@@ -80,19 +80,19 @@ let publicationOverlap = null;
 let publicationOverlapDisjoint = null;
 let publicationLostAnswer = null;
 let coreOutcomeControls = null;
-// ADR 0105: a writer real Core aborts as retry-safe is run again and commits once.
-let transactionRetry = null;
-// ADR 0105: a put without a stated version that lost is not run again.
-let transactionRetryWinner = null;
+// ADR 0105: an overlap with another writer is not run again; a guarded creation that real Core
+// aborted is, and commits once.
+let overlapNotRunAgain = null;
+let guardedCreationRunAgain = null;
 const cases = {
   transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: async (backend) => {
     await proveTransaction(backend);
     coreOutcomeControls = await proveCoreOutcomeControls(backend);
     mark('core-outcome-controls', coreOutcomeControls);
-    transactionRetry = await proveRetrySafeAbortIsRunAgain(backend);
-    mark('transaction-retry', transactionRetry);
-    transactionRetryWinner = await proveRerunDoesNotOverwriteTheWinner(backend);
-    mark('transaction-retry-winner', transactionRetryWinner);
+    overlapNotRunAgain = await proveOverlapIsNotRunAgain(backend);
+    mark('overlap-not-run-again', overlapNotRunAgain);
+    guardedCreationRunAgain = await proveGuardedCreationIsRunAgain(backend);
+    mark('guarded-creation-run-again', guardedCreationRunAgain);
     publicationOverlap = await proveOverlappingPublications(backend, {requireOverlap: true, requireConfirmedLoser: true});
     mark('publication-overlap', publicationOverlap);
     publicationOverlapDisjoint = await proveOverlappingPublications(backend, {
@@ -127,8 +127,8 @@ console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({
   ...report,
   topology: formation.topology,
   coreOutcomeControls,
-  transactionRetry,
-  transactionRetryWinner,
+  overlapNotRunAgain,
+  guardedCreationRunAgain,
   publicationOverlap,
   publicationOverlapDisjoint,
   publicationLostAnswer,

@@ -97,8 +97,9 @@ function inspectCoreError(backend, error) {
 const RETRY_WAIT_CEILINGS_MS = Object.freeze([500, 3_000]);
 // A re-run starts only if the time since the first attempt began, its wait included, fits.
 const RETRY_WINDOW_MS = 10_000;
-// Core's codes for a failure it could not type. They stay visible even after a clean rollback.
-const UNTYPED_CORE_FAILURES = new Set(['INTERNAL_ERROR', 'QUERY_FAILED']);
+// Codes that are left to the caller even after a clean rollback: the two Core uses for a failure it
+// could not type, and a write that lost to another writer, whose stated expectation is then stale.
+const SURFACED_CORE_FAILURES = new Set(['INTERNAL_ERROR', 'QUERY_FAILED', 'WRITE_CONFLICT']);
 // Where Core says the failure lies with what it was asked, not with the state it met.
 const CALLER_FAILURE_PROVENANCES = new Set(['application_callback', 'transaction_admission']);
 const RECENT_ABORTS_KEPT = 20;
@@ -112,36 +113,50 @@ const REAL_RETRY_TIMING = Object.freeze({
   }),
 });
 
-// ADR 0105. Decides whether a `transaction()` call may be run again at all. Core refuses a write
-// that lost to another writer. Run again, a write that rests on something the callback read itself
-// would rest on the winner's version and replace the winner's committed record, and both callers
-// would be told they succeeded. What the first attempt read is no protection: on Core a read can
-// already return what another writer committed after the transaction began. So a callback is run
-// again only while everything it did rests on what its caller knew before the call: puts that state
-// their version, and appends, which replace nothing.
+// ADR 0105. Whether a `transaction()` call may be run again at all. What the caller checked before
+// the call is not checked again by a re-run, so by default nothing is run again. A caller that
+// passes `preconditionsStated` declares that everything its work depends on is immutable or is
+// compared, in every run, with what it observed ORIGINALLY: each put states its version and each
+// append its revision. This holds the callback to that. Anything else it does (a read, a put or an
+// append without an expectation, going on after a conflict) ends the permission, and a re-run that
+// does it commits nothing.
 class RerunRule {
   #rerun = false;
-  // False once the callback has learned something about stored state.
-  repeatable = true;
+  #statedRevision = false;
   // Why a re-run must not commit, whatever its callback makes of the error it was given.
   refusal = null;
 
+  constructor(preconditionsStated) {
+    this.repeatable = preconditionsStated;
+  }
+
   startRerun() {
     this.#rerun = true;
+    this.#statedRevision = false;
   }
 
-  // Called before a read, and before a put that takes its version from the stored record.
-  readsState() {
+  // Called before a read, and before a write that takes its expectation from stored state.
+  usesStoredState() {
     this.repeatable = false;
-    if (this.#rerun) this.#refuse(new UnrepeatableReadError());
+    if (this.#rerun) this.#refuse(new UnstatedPreconditionError());
   }
 
-  // A conflict tells the callback the stored version or revision, so it counts as a read. In a
-  // re-run it is final.
+  // A conflict tells the callback what is stored. In a re-run it is final.
   conflict(error) {
     this.repeatable = false;
     if (this.#rerun) this.#refuse(error);
     return error;
+  }
+
+  appendedAtStatedRevision() {
+    this.#statedRevision = true;
+  }
+
+  // The stream revision is what covers the records a re-run depends on and does not write, so a
+  // re-run that compared none must not commit.
+  beforeCommit() {
+    if (this.#rerun && !this.#statedRevision) this.refusal ??= new UnstatedPreconditionError();
+    if (this.refusal) throw this.refusal;
   }
 
   #refuse(error) {
@@ -150,13 +165,13 @@ class RerunRule {
   }
 }
 
-// Ends a re-run that reads state its first attempt had not got to. The caller receives the earlier
-// attempt's rejection, unless Core could not confirm this attempt's rollback: then Core's error
-// says so, with this one as its cause.
-class UnrepeatableReadError extends Error {
+// Ends a re-run that its declaration does not cover. The caller receives the earlier attempt's
+// rejection, unless Core could not confirm this attempt's rollback: then Core's error says so,
+// with this one as its cause.
+class UnstatedPreconditionError extends Error {
   constructor() {
-    super('a transaction that was run again after an abort must not read stored state (ADR 0105)');
-    this.name = 'UnrepeatableReadError';
+    super('a transaction that was run again used stored state it stated no expectation of (ADR 0105)');
+    this.name = 'UnstatedPreconditionError';
   }
 }
 
@@ -170,7 +185,7 @@ async function selectRecord(database, target) {
 
 async function putRecord(database, collection, key, value, {expectedVersion} = {}, rule) {
   const target = collectionRecord(collection, key);
-  if (expectedVersion === undefined) rule.readsState();
+  if (expectedVersion === undefined) rule.usesStoredState();
   const current = await selectRecord(database, target);
   const actualVersion = current ? Number(current.version) : 0;
   if (expectedVersion !== undefined && expectedVersion !== actualVersion) {
@@ -223,6 +238,7 @@ async function scanRecords(database, collection, {prefix = ''} = {}) {
 }
 
 async function appendEvent(database, stream, event, rule, expectedRevision = undefined) {
+  if (expectedRevision === undefined) rule.usesStoredState();
   const route = streamRoute(stream);
   const result = await database.query(
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
@@ -259,6 +275,7 @@ async function appendEvent(database, stream, event, rule, expectedRevision = und
     `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
     [eventId(route.id, revision), route.id, revision, payload],
   );
+  if (expectedRevision !== undefined) rule.appendedAtStatedRevision();
   return {...decodePayload(payload), revision};
 }
 
@@ -295,15 +312,17 @@ function transactionView(database, isActive, rule) {
   };
   return Object.freeze({
     async get(collection, key) {
-      rule.readsState();
-      return await getRecord(activeDatabase(), collection, key);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await getRecord(database, collection, key);
     },
     async put(collection, key, value, options = {}) {
       return await putRecord(activeDatabase(), collection, key, value, options, rule);
     },
     async scan(collection, options = {}) {
-      rule.readsState();
-      return await scanRecords(activeDatabase(), collection, options);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await scanRecords(database, collection, options);
     },
     async append(stream, event) {
       return await appendEvent(activeDatabase(), stream, event, rule);
@@ -312,12 +331,14 @@ function transactionView(database, isActive, rule) {
       return await appendEvent(activeDatabase(), stream, event, rule, assertAppendRevision(expectedRevision));
     },
     async readStream(stream, options = {}) {
-      rule.readsState();
-      return await readEvents(activeDatabase(), stream, options);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await readEvents(database, stream, options);
     },
     async streamHead(stream) {
-      rule.readsState();
-      return await readStreamHead(activeDatabase(), stream);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await readStreamHead(database, stream);
     },
   });
 }
@@ -444,17 +465,18 @@ class LagrangeBackend {
     return await readStreamHead(this.assertStarted(), stream);
   }
 
-  // ADR 0105. Runs the WHOLE callback again, in a new transaction, when Core's final rejection
-  // says that a retry is storage-safe (`#mayRunAgain`), within the fixed bounds above. At most one
-  // attempt commits, and its result is the one returned. Otherwise the caller receives exactly
-  // what the last attempt that ran the callback was rejected with: Core's own error, unchanged,
-  // or the callback's contract conflict.
-  async transaction(work) {
+  // ADR 0105. Runs the WHOLE callback again, in a new transaction, when the caller declared
+  // `preconditionsStated` (`RerunRule`) and Core's final rejection says that a retry is
+  // storage-safe (`#mayRunAgain`), within the fixed bounds above. At most one attempt commits, and
+  // its result is the one returned. Otherwise the caller receives exactly what the last attempt
+  // that ran the callback was rejected with: Core's own error, unchanged, or the callback's
+  // contract conflict.
+  async transaction(work, {preconditionsStated = false} = {}) {
     assertWork(work);
     const database = this.assertStarted();
     const {now, random, wait} = this.#retryTiming;
     const startedAt = now();
-    const rule = new RerunRule();
+    const rule = new RerunRule(preconditionsStated === true);
     let previous = null;
     for (let attempt = 1; ; attempt += 1) {
       const outcome = await this.#attemptTransaction(database, work, rule);
@@ -462,8 +484,8 @@ class LagrangeBackend {
         if (previous) this.#retries.recovered += 1;
         return outcome.result;
       }
-      // A re-run that came to nothing (its callback never ran, or it was refused for reading stored
-      // state) adds nothing to what is known of the call: that its last conclusive attempt
+      // A re-run that came to nothing (its callback never ran, or its declaration did not cover
+      // what it did) adds nothing to what is known of the call: that its last conclusive attempt
       // committed nothing.
       const error = previous && !outcome.conclusive ? previous.error : outcome.error;
       const waitMs = outcome.conclusive && this.#mayRunAgain(error)
@@ -483,15 +505,16 @@ class LagrangeBackend {
     }
   }
 
-  // Core's declaration decides, never the cause: the rejection is this backend's own, storage did
-  // not commit and a retry is storage-safe (`nonCommitSettlement`). That declaration is also made
-  // after a callback failed by itself or a statement was refused before it reached storage, which
-  // running it again would only repeat, and it says nothing about a failure Core could not type.
-  // Those are left to the caller.
+  // Whether an abort may be followed by another attempt: the rejection is this backend's own,
+  // storage did not commit and a retry is storage-safe (`nonCommitSettlement`). Core declares that
+  // also after a callback failed by itself or a statement was refused before it reached storage,
+  // which running it again would only repeat. The code is never read as the cause: Core reports a
+  // lost session and a conflict found at COMMIT both as TRANSACTION_CONFLICT, so what makes a
+  // re-run correct is the caller's stated expectations, not the kind of abort.
   #mayRunAgain(error) {
     return this.nonCommitSettlement(error) !== null
       && !CALLER_FAILURE_PROVENANCES.has(readOwnData(error, 'provenance'))
-      && !UNTYPED_CORE_FAILURES.has(readOwnData(error, 'code'));
+      && !SURFACED_CORE_FAILURES.has(readOwnData(error, 'code'));
   }
 
   // How long to wait before the next attempt, or null when the callback or the bounds allow none.
@@ -527,8 +550,8 @@ class LagrangeBackend {
   }
 
   // One attempt: `{committed: true, result}`, or `{committed: false, conclusive, error}`. It is not
-  // conclusive when Core never invoked the callback, or rolled back a re-run that was refused
-  // for reading stored state.
+  // conclusive when Core never invoked the callback, or rolled back a re-run that its
+  // declaration did not cover.
   async #attemptTransaction(database, work, rule) {
     let ran = false;
     let callbackConflict;
@@ -541,7 +564,7 @@ class LagrangeBackend {
         const transaction = transactionView(sqlTransaction, () => active, rule);
         try {
           const value = await work(transaction);
-          if (rule.refusal) throw rule.refusal;
+          rule.beforeCommit();
           return value;
         } catch (thrown) {
           const error = rule.refusal ?? thrown;
@@ -572,7 +595,7 @@ class LagrangeBackend {
       if (callbackConflict && recovery?.recovered === true && recovery.error === callbackConflict) {
         return {committed: false, conclusive: true, error: callbackConflict};
       }
-      const refusedRead = rule.refusal instanceof UnrepeatableReadError
+      const refusedByRule = rule.refusal instanceof UnstatedPreconditionError
         && recovery?.recovered === true && recovery.error === rule.refusal;
       // Record authentic Core errors that actually rejected this backend's
       // `database.transaction(...)` call (excluding an error thrown verbatim by
@@ -582,7 +605,7 @@ class LagrangeBackend {
       if (recovery !== null && (!hasCallbackThrown || error !== callbackThrown)) {
         this.#rejectedTransactionErrors.add(error);
       }
-      return {committed: false, conclusive: ran && !refusedRead, error};
+      return {committed: false, conclusive: ran && !refusedByRule, error};
     }
   }
 
