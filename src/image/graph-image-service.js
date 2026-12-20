@@ -149,7 +149,8 @@ function putEventForRecord(saved, at) {
 // stored entry must have (0 for none; `undefined` leaves the put unconditional), and the history
 // event built from the stored entry. With `expectedFrontier` every event is appended
 // conditionally, the i-th at `expectedFrontier + i`, so the whole batch is published at that
-// frontier or not at all. `onStage` is called once, before the first put is issued.
+// frontier or not at all. `onStage` is called before the first put is issued, once
+// in every run of the transaction (ADR 0105).
 async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null} = {}) {
   return await backend.transaction(async (candidate) => {
     const transaction = assertBackendTransaction(candidate);

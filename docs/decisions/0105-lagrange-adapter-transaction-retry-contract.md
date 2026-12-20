@@ -29,7 +29,8 @@ Core `dee0bcb7` (`architecture/application-database-sessions.md`, `docs/executio
   participant can still commit and "beginning a fresh transaction cannot violate storage
   correctness".
 - It "never implies callback replay safety for external side effects, and Core never auto-replays
-  user callbacks". That part is Images' to establish (decision 3).
+  user callbacks" (`docs/current-capabilities-and-limitations.md`). That part is Images' to
+  establish (decisions 3 and 4).
 
 Core's own tests at that revision (`test/query/application-database-transaction-outcome-contract.test.js`,
 `test/query/distributed-transaction-outcome-settlement-and-liveness.test.js`) cover a leader change
@@ -60,33 +61,64 @@ A failed attempt is run again when all of these hold:
 - the rejection is authentic and is the one this backend's own `transaction()` received, storage
   did not commit, and Core says a retry is storage-safe. This is exactly `nonCommitSettlement`
   (ADR 0109 amendment), so there is one reading of Core's envelope, not two;
-- Core does not trace the failure to the callback (`provenance` is not `application_callback`).
-  This includes the backend contract's own conflicts: they refuse the caller's observation, and
-  running again would only repeat or, with a refreshed expectation, falsify it (ADR 0032);
+- Core does not trace the failure to what it was asked (`provenance` is neither
+  `application_callback` nor `transaction_admission`). The first includes the backend contract's
+  own conflicts: they refuse the caller's observation, and running again would only repeat or,
+  with a refreshed expectation, falsify it (ADR 0032). The second is a statement Core refused to
+  admit, such as a payload over its size limit;
 - Core could type the failure: the code is neither `INTERNAL_ERROR` nor `QUERY_FAILED`. An untyped
   fault stays visible even after a clean rollback.
 
 `DISTRIBUTED_PARTICIPANT_FAILURE` is run again only with the declaration, never for its code, and
 `deferred` is not read at all. A transaction Core never started (`not_started`) is not run again.
 
+Some plain SQL errors that running again cannot cure, such as a missing table, satisfy all of this
+and are run three times before they are reported. That costs a few seconds and no data.
+
 The unit is the whole callback in a new transaction. A single statement is never sent again: Core
 dooms the transaction at its first failed statement.
 
-### 3. A callback must be safe to run again
+### 3. A re-run may not write over work the call never saw
+
+Core refuses a write that lost to another writer. Run again as it stands, the same write would read
+the winner's version and replace the winner's committed record, and both callers would be told they
+succeeded. A put that states its expected version cannot do that. One that states none can, and so
+can a callback that reads a record inside its transaction and writes what it found plus one. Images
+has both: shape migration, Project membership, Smalltalk class redefinition, `sweepRecords`, and
+any `putObject` whose caller states no version.
+
+So the adapter remembers the record versions the first attempt read. In a re-run:
+
+- a record whose version has changed since is refused with a `VersionConflictError`, whose expected
+  version is the one the first attempt found;
+- a record the first attempt did not get to read ends the call with the first attempt's rejection,
+  because nothing can tell whether it changed in between;
+- a callback that scans, reads a stream or reads a stream's head is not run again at all. No
+  callback in `src/` does;
+- a callback that swallows or replaces the refusal still does not commit.
+
+An `append` needs none of this: it adds after the winner's event and replaces nothing.
+
+This covers one call. A caller that reads a record, waits, and then puts it without a version can
+still overwrite what was committed before its transaction began, as it could before this decision
+(bead `lagrange-images-inkr`).
+
+### 4. A callback must be safe to run again
 
 This is an obligation of the backend transaction contract, for every backend, because a caller does
 not know which backend it has. The callback writes only through its scoped transaction; changes
 nothing outside its own run; takes clock values, minted ids, expected versions and expected
 frontiers from before the call; and builds its result from fresh locals.
 
-All call sites in `src/` satisfy it. `test/backend-transaction-reexecution.test.js` runs each of
-them twice, the first time into a discarded transaction, and compares state, history and answers
-with a single run. It fails when a new call site appears that it does not run twice.
+`test/backend-transaction-reexecution.test.js` runs each call site in `src/` twice, the first time
+into a discarded transaction and with the clock moved on in between, and compares state, history
+and answers with a single run. It fails when a new call site appears that it does not run twice.
+Section 3 covers the one thing it cannot see: a put that states no version.
 
 One callback changes something outside its run: the publication owner's `onStage` sets a flag that
 says a write was issued. Setting it twice is the same as once, and it stays true of the call.
 
-### 4. Bounds
+### 5. Bounds
 
 Constants in the adapter. No option, environment variable or caller changes them.
 
@@ -94,12 +126,17 @@ Constants in the adapter. No option, environment variable or caller changes them
 - The first re-run waits 250 to 500 ms and the second 1.5 to 3 s, at random. Core elects a new
   leader after 1 to 3 s by default, so shorter waits could spend every attempt inside one election.
   A longer `retryAfterMs` from Core is honoured.
-- A re-run starts only within 10 s of the start of the first attempt, its wait included.
+- A re-run starts only within 10 s of the start of the first attempt. This is checked before the
+  wait and again after it, because a blocked event loop ends a wait late.
 
-No transaction is open during a wait. No deadline, phase budget or watchdog is extended. A backend
-that is stopped during the wait does not run the callback again.
+The bounds limit when an attempt starts, not how long it runs. In the real lane Core took about 3 s
+to refuse an overlapping write, so a writer that keeps losing can wait 10 s or more for its answer,
+where it used to wait 3.
 
-### 5. What the caller receives
+No transaction is open during a wait. No deadline, phase budget or watchdog is extended. Stopping
+the backend ends every wait at once, and no attempt starts on a backend that has begun to stop.
+
+### 6. What the caller receives
 
 - The result of the attempt that committed. At most one does.
 - Otherwise Core's own last rejection, the same object, or the callback's contract conflict. There
@@ -113,13 +150,13 @@ that is stopped during the wait does not run the callback again.
 
 A consequence for writers that overlap: the loser used to be told "not committed, confirmed by the
 backend". It is now run again and told what it lost to, as a `StreamRevisionConflictError` or
-`VersionConflictError`. An unconditional `put` or `append` that lost now succeeds after the winner.
+`VersionConflictError`. An `append` that lost now succeeds after the winner's.
 
 `transactionRetryStats()` reports re-runs, calls a re-run completed, calls abandoned after a
 retry-safe abort, and the latest aborts with code, provenance, settlement, elapsed time and wait.
 It is evidence: nothing decides anything from it.
 
-### 6. Scope
+### 7. Scope
 
 `LagrangeBackend.transaction()`, and `put` and `append`, which go through it. Not direct reads, not
 startup DDL, not the mock, not a backend an embedder supplies, and not the placement owner's opt-in
@@ -148,3 +185,6 @@ dispatch retry, which repeats a send and is a different thing.
    the error Core rejected with. The counts are in `transactionRetryStats()`.
 5. **Disable splitting, pin leaders, or extend deadlines.** Rejected by the owner.
 6. **Bounds a caller can set.** Rejected: a deadline extension by configuration.
+7. **Make every caller state its expected version, and guard nothing here.** Rejected as the only
+   protection: one forgotten version would silently lose a committed write. The independent review
+   of this change found four such callers, and reproduced the loss on real Core.

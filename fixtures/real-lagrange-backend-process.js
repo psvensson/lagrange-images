@@ -7,6 +7,7 @@ import {
   assertTransactionResult,
   proveCoreOutcomeControls,
   proveKernel,
+  proveRerunDoesNotOverwriteTheWinner,
   proveRetrySafeAbortIsRunAgain,
   proveTransaction,
 } from './real-lagrange-backend-scenarios.js';
@@ -81,6 +82,8 @@ let publicationLostAnswer = null;
 let coreOutcomeControls = null;
 // ADR 0105: a writer real Core aborts as retry-safe is run again and commits once.
 let transactionRetry = null;
+// ADR 0105: a put without a stated version that lost is not run again over the winner.
+let transactionRetryWinner = null;
 const cases = {
   transaction: {name: 'transaction', timeoutMs: REAL_LAGRANGE_BUDGETS.transaction, run: async (backend) => {
     await proveTransaction(backend);
@@ -88,6 +91,8 @@ const cases = {
     mark('core-outcome-controls', coreOutcomeControls);
     transactionRetry = await proveRetrySafeAbortIsRunAgain(backend);
     mark('transaction-retry', transactionRetry);
+    transactionRetryWinner = await proveRerunDoesNotOverwriteTheWinner(backend);
+    mark('transaction-retry-winner', transactionRetryWinner);
     publicationOverlap = await proveOverlappingPublications(backend, {requireOverlap: true, requireConfirmedLoser: true});
     mark('publication-overlap', publicationOverlap);
     publicationOverlapDisjoint = await proveOverlappingPublications(backend, {
@@ -123,6 +128,7 @@ console.log(REAL_LAGRANGE_REPORT_PREFIX + JSON.stringify({
   topology: formation.topology,
   coreOutcomeControls,
   transactionRetry,
+  transactionRetryWinner,
   publicationOverlap,
   publicationOverlapDisjoint,
   publicationLostAnswer,

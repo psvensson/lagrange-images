@@ -45,6 +45,10 @@ test('warm real Lagrange commits atomic state/history, publishes exactly one of 
       `no retry-safe abort of real Core was run again: ${JSON.stringify(report.transactionRetry)}`,
     );
     assert.ok(
+      report.transactionRetryWinner?.verified === true,
+      `no proof that a re-run leaves the winner's record: ${JSON.stringify(report.transactionRetryWinner)}`,
+    );
+    assert.ok(
       report.coreOutcomeControls.negativeControlsRejected >= 5,
       `expected all Core v0.4.4 negative controls to be rejected: ${JSON.stringify(report.coreOutcomeControls)}`,
     );

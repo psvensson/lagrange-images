@@ -6,14 +6,15 @@ import {fileURLToPath} from 'node:url';
 import {MockBackend} from '../src/backend/index.js';
 import {PlacementPolicy} from '../src/graph/index.js';
 import {ImageService} from '../src/image/graph-image-service.js';
-import {records} from '../src/image/storage-layout.js';
+import {history, records} from '../src/image/storage-layout.js';
 import {integerValue, objectRef} from '../src/value/index.js';
 
 // ADR 0105. A backend may run a transaction callback again after an attempt that left nothing
 // behind, so every callback in src/ must be safe to run again: it writes only through its scoped
 // transaction, takes every outside input from before the call, and builds its result afresh.
 // Here every callback of one scenario runs twice, the first time into a discarded transaction,
-// and the stored state, history and answers must equal those of running each once.
+// and the stored state, history and answers must equal those of running each once. The clock moves
+// on between the two runs, so a callback that reads it is seen.
 
 const SRC = fileURLToPath(new URL('../src/', import.meta.url));
 const DISCARDED = Symbol('discarded attempt');
@@ -26,17 +27,26 @@ function callSite() {
   return match ? `${match[1]}:${match[2]}` : 'outside src/';
 }
 
+let seconds = 0;
+const clock = () => new Date(Date.UTC(2026, 11, 20) + seconds * 1_000);
+
 class CountingBackend extends MockBackend {
   sites = new Set();
 
   async transaction(work) {
     this.sites.add(callSite());
-    return await super.transaction(work);
+    try {
+      return await super.transaction(work);
+    } finally {
+      seconds += 1;
+    }
   }
 }
 
 class RerunningBackend extends MockBackend {
   sites = new Set();
+  // What another writer commits between the two runs, once.
+  between = null;
 
   async transaction(work) {
     this.sites.add(callSite());
@@ -44,18 +54,21 @@ class RerunningBackend extends MockBackend {
       await work(transaction);
       throw DISCARDED;
     }).then(() => null, (error) => error);
+    seconds += 1;
     if (aborted !== DISCARDED) throw aborted;
+    const {between} = this;
+    this.between = null;
+    await between?.((other) => super.transaction(other));
     return await super.transaction(work);
   }
 }
 
 const IMAGE = 'app';
-const at = '2026-12-20T00:00:00.000Z';
-const clock = () => new Date(at);
 const ref = (id) => objectRef(IMAGE, id);
 const counter = (id, n) => ({kind: 'object', id, shape: ref('shape'), slots: {n: integerValue(n)}});
 
 async function scenario(Backend) {
+  seconds = 0;
   const backends = {a: new Backend(), b: new Backend(), c: new Backend()};
   for (const backend of Object.values(backends)) await backend.start();
   const answers = [];
@@ -125,4 +138,30 @@ test('running every transaction callback of src/ twice leaves exactly what runni
   const declared = await transactionCallSites();
   assert.ok(declared.size >= 8, `the scan of src/ found only ${[...declared]}`);
   assert.deepEqual([...twice.sites].sort(), [...declared].sort());
+});
+
+test('a publication at a frontier is refused when another writer commits between its two runs', async () => {
+  const backend = new RerunningBackend();
+  await backend.start();
+  try {
+    const images = new ImageService({backend, clock});
+    await images.createImage({id: IMAGE});
+    await images.putShape(IMAGE, {id: 'shape', slots: [{id: 'n', name: 'n'}]});
+    for (const publish of [
+      (frontier) => images.createRecordsAtFrontier(IMAGE, [counter('one', 1)], frontier),
+      (frontier) => images.publishRecordChangesAtFrontier(IMAGE, [{insert: counter('one', 1)}], frontier),
+    ]) {
+      const frontier = await images.frontier(IMAGE);
+      backend.between = (commit) => commit((tx) => tx.append(history(IMAGE), {type: 'another.writer'}));
+      const error = await publish(frontier).then(() => null, (thrown) => thrown);
+      assert.equal(backend.between, null, 'the other writer committed');
+      // A run that looked the frontier up again would have published over a history its caller
+      // never saw.
+      assert.equal(error?.name, 'StreamRevisionConflictError', error?.message);
+      assert.equal(await images.getObject(IMAGE, 'one'), null);
+      assert.equal(await images.frontier(IMAGE), frontier + 1);
+    }
+  } finally {
+    await backend.stop();
+  }
 });

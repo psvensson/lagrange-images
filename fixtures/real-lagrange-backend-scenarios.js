@@ -125,15 +125,11 @@ export async function proveVersionConflicts(backend) {
   assert.equal(await backend.get(CONFLICTS, 'staged'), undefined);
 }
 
-// ADR 0105 on real Core. Two transactions append to one stream while both are open: Core refuses
-// the second writer, says that nothing was committed and that a retry is storage-safe, and the
-// adapter runs that writer's callback again after the first one committed. Both appends land, each
-// exactly once, and neither caller sees a failure. The first writer is held open until the second
-// one's first run was refused, so a pass always includes a re-run; `holdTimeoutMs` ends the hold on
-// a backend that blocks the second writer instead, and the proof then fails.
-const RETRIED = 'retried-appends';
-
-export async function proveRetrySafeAbortIsRunAgain(backend, {holdTimeoutMs = 10_000} = {}) {
+// Two transactions that are open at the same time on real Core. `first(transaction)` writes and is
+// held open until `second(transaction)`, which writes the same thing, was refused once, so Core
+// settles the refusal before the first one commits. `holdTimeoutMs` ends the hold on a backend that
+// blocks the second writer instead; the proof then fails.
+async function overlapped(backend, {first, second, holdTimeoutMs = 10_000}) {
   const gate = () => {
     let open;
     const opened = new Promise((resolve) => { open = resolve; });
@@ -144,39 +140,73 @@ export async function proveRetrySafeAbortIsRunAgain(backend, {holdTimeoutMs = 10
   const before = backend.transactionRetryStats();
   let secondRuns = 0;
   let holdExpired = false;
-  const first = backend.transaction(async (transaction) => {
-    const event = await transaction.append(RETRIED, {type: 'appended', by: 'first'});
+  const firstCall = backend.transaction(async (transaction) => {
+    const result = await first(transaction);
     firstWrote.open();
     const timer = setTimeout(() => { holdExpired = true; secondRefused.open(); }, holdTimeoutMs);
     await secondRefused.opened;
     clearTimeout(timer);
-    return event;
+    return result;
   });
-  first.catch(() => firstWrote.open());
+  firstCall.catch(() => firstWrote.open());
   await firstWrote.opened;
-  const second = backend.transaction(async (transaction) => {
+  const secondCall = backend.transaction(async (transaction) => {
     secondRuns += 1;
     try {
-      return await transaction.append(RETRIED, {type: 'appended', by: 'second'});
+      return await second(transaction);
     } catch (error) {
       secondRefused.open();
       throw error;
     }
-  });
-  const [firstEvent, secondEvent] = await Promise.all([first, second]);
-  assert.equal(holdExpired, false, 'the second writer was not refused while the first was open: nothing was retried');
-  assert.ok(secondRuns >= 2, `the second writer's callback ran ${secondRuns} time(s)`);
-  assert.deepEqual(firstEvent, {type: 'appended', by: 'first', revision: 1});
-  assert.deepEqual(secondEvent, {type: 'appended', by: 'second', revision: 2});
-  assert.deepEqual(await backend.readStream(RETRIED), [firstEvent, secondEvent]);
+  }).then((value) => ({value}), (error) => ({error}));
+  const firstResult = await firstCall;
+  const secondResult = await secondCall;
+  assert.equal(holdExpired, false, 'the second writer was not refused while the first was open');
   const after = backend.transactionRetryStats();
-  assert.equal(after.recovered - before.recovered, 1);
-  return {
-    verified: true,
-    secondRuns,
-    reruns: after.reruns - before.reruns,
-    aborts: after.recentAborts.slice(-(secondRuns - 1)),
-  };
+  return {firstResult, secondResult, secondRuns, reruns: after.reruns - before.reruns, aborts: after.recentAborts.slice(-secondRuns)};
+}
+
+// ADR 0105 on real Core. Two appends to one stream overlap: Core refuses the second writer, says
+// that nothing was committed and that a retry is storage-safe, and the adapter runs that writer's
+// callback again. Both appends land, each exactly once, and neither caller sees a failure. Which
+// of them comes first is not part of the claim: the first writer may itself have been aborted.
+const RETRIED = 'retried-appends';
+
+export async function proveRetrySafeAbortIsRunAgain(backend, options = {}) {
+  const {firstResult, secondResult, secondRuns, reruns, aborts} = await overlapped(backend, {
+    first: (transaction) => transaction.append(RETRIED, {type: 'appended', by: 'first'}),
+    second: (transaction) => transaction.append(RETRIED, {type: 'appended', by: 'second'}),
+    ...options,
+  });
+  assert.equal(secondResult.error, undefined, `the second append failed: ${secondResult.error?.message}`);
+  assert.ok(secondRuns >= 2, `the second writer's callback ran ${secondRuns} time(s)`);
+  const stored = await backend.readStream(RETRIED);
+  assert.deepEqual(stored.map(({by}) => by).sort(), ['first', 'second']);
+  assert.deepEqual([firstResult, secondResult.value].sort((left, right) => left.revision - right.revision), stored);
+  return {verified: true, secondRuns, reruns, aborts};
+}
+
+// ADR 0105 on real Core. A put that states no version loses to a write that commits. Run again, it
+// would find the winner's version and replace the winner's record, so the adapter must not let it:
+// the winner's value stays, and the loser is told that it lost.
+const OVERWRITTEN = 'retried-puts';
+
+export async function proveRerunDoesNotOverwriteTheWinner(backend, options = {}) {
+  await backend.put(OVERWRITTEN, 'account', {value: 100}, {expectedVersion: 0});
+  const {firstResult, secondResult, secondRuns, aborts} = await overlapped(backend, {
+    first: (transaction) => transaction.put(OVERWRITTEN, 'account', {value: 250}, {expectedVersion: 1}),
+    second: (transaction) => transaction.put(OVERWRITTEN, 'account', {value: 101}),
+    ...options,
+  });
+  assert.deepEqual(firstResult, {value: 250, _version: 2});
+  assert.deepEqual(await backend.get(OVERWRITTEN, 'account'), firstResult, 'the winner was overwritten');
+  // Core may refuse the loser before it read the record; its confirmed abort then stands.
+  const {error} = secondResult;
+  assert.ok(
+    error?.name === 'VersionConflictError' || backend.nonCommitSettlement(error) !== null,
+    `the loser was not told that it lost: ${error?.name}: ${error?.message}`,
+  );
+  return {verified: true, secondRuns, loser: error.name, aborts};
 }
 
 export async function proveCoreOutcomeControls(backend) {

@@ -7,6 +7,8 @@ import {
   VersionConflictError,
 } from '../src/backend/index.js';
 import {ImageService} from '../src/image/graph-image-service.js';
+import {records} from '../src/image/storage-layout.js';
+import {migrateImageObjectsToShape} from '../src/object/migration.js';
 import {integerValue, objectRef} from '../src/value/index.js';
 import {
   CORE_OUTCOME,
@@ -34,10 +36,11 @@ const SAFE = Object.freeze({
 //   - 'statement' at the callback's first write. As Core v0.4.4 does, the callback sees a
 //                 statement error whose outcome is still unknown, and the transaction then
 //                 rejects with a DIFFERENT object that carries the settled outcome;
+//   - 'read'      the same, at the callback's first statement, which is always a read;
 //   - 'commit'    after the callback returned, without committing;
 //   - 'answer'    after the commit: the transaction IS committed and its answer is lost.
 // `code` and `fields` are those of the final rejection. An attempt without a script commits.
-function scriptedBackend(script, {random = () => 0} = {}) {
+function scriptedBackend(script, {random = () => 0, realTiming = false} = {}) {
   const contract = createCoreV044ErrorContract();
   const sqlite = createSqliteApplicationRuntime();
   const steps = [...script];
@@ -69,7 +72,8 @@ function scriptedBackend(script, {random = () => 0} = {}) {
               try {
                 value = await work(Object.freeze({
                   async query(sql, params) {
-                    if (step?.at === 'statement' && (statementFailed || !sql.startsWith('SELECT'))) {
+                    const failsHere = step?.at === 'read' || (step?.at === 'statement' && !sql.startsWith('SELECT'));
+                    if (statementFailed || failsHere) {
                       statementFailed = true;
                       throw contract.createCoreError(step.code ?? 'TRANSACTION_CONFLICT', 'scripted statement failure', {
                         operation: 'query', provenance: CORE_PROVENANCE.SQL_STATEMENT,
@@ -107,7 +111,7 @@ function scriptedBackend(script, {random = () => 0} = {}) {
     runtime,
     ApplicationDatabaseError: contract.ApplicationDatabaseError,
     recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
-    transactionRetryTiming: {
+    ...(realTiming ? {} : {transactionRetryTiming: {
       now: () => clock.now,
       random,
       async wait(ms) {
@@ -115,7 +119,7 @@ function scriptedBackend(script, {random = () => 0} = {}) {
         clock.now += ms;
         await hooks.onWait?.(ms);
       },
-    },
+    }}),
   });
   return {backend, contract, log, clock, hooks, script: (...next) => steps.push(...next)};
 }
@@ -217,6 +221,7 @@ const NEVER_AGAIN = {
   'an untyped INTERNAL_ERROR, even when its rollback completed': {at: 'statement', code: 'INTERNAL_ERROR', fields: {deferred: true}},
   'an untyped QUERY_FAILED, even when its rollback completed': {at: 'statement', code: 'QUERY_FAILED'},
   'a failure Core traces to the callback, under any code': {at: 'statement', fields: {provenance: CORE_PROVENANCE.APPLICATION_CALLBACK}},
+  'a statement Core refused to admit': {at: 'statement', code: 'INVALID_ARGUMENT', fields: {provenance: CORE_PROVENANCE.TRANSACTION_ADMISSION}},
   'a BEGIN that never started': {at: 'begin', fields: {transactionSettlement: CORE_SETTLEMENT.NOT_STARTED}},
 };
 
@@ -356,6 +361,7 @@ test('no re-run starts outside the retry window', async () => {
   await started([{at: 'statement'}, {at: 'statement'}], {}, async ({backend, log, clock}) => {
     const error = await rejection(writePair(backend, 1, () => { clock.now += 9_000; }));
     assert.equal(log.attempts, 2);
+    assert.equal(log.waits.length, 1, 'it did not wait for an attempt that could not start');
     assert.equal(error, log.rejections[1]);
   });
 });
@@ -464,4 +470,169 @@ test('a re-run that never started leaves the confirmed non-commit of the attempt
     assert.equal(error.cause, log.rejections[before]);
     assert.deepEqual(await stored(), {head: frontier, kept: integerValue(0), added: false});
   });
+});
+
+// A re-run may only write over what an earlier attempt of the same call saw. Otherwise a write
+// that Core refused because another writer got there first would be run again over that writer's
+// committed work, and both would be told it succeeded.
+async function counterImage(backend) {
+  const images = new ImageService({backend});
+  const imageId = 'overlap';
+  const shape = objectRef(imageId, 'shape');
+  const counter = (n) => ({kind: 'object', id: 'counter', shape, slots: {n: integerValue(n)}});
+  await images.createImage({id: imageId});
+  await images.putShape(imageId, {id: 'shape', slots: [{id: 'n', name: 'n'}]});
+  await images.putObject(imageId, counter(100), {expectedVersion: 0});
+  const current = async () => {
+    const record = await backend.get(records(imageId), 'counter');
+    return {kind: record.kind, version: record._version, n: record.slots?.n};
+  };
+  return {images, imageId, counter, current};
+}
+
+const OVERWRITING_CALLS = {
+  'a put that states no version': ({images, imageId, counter}) => images.putObject(imageId, counter(101)),
+  'a sweep, which reads the record inside its transaction': ({images, imageId}) => images.sweepRecords(imageId, ['counter']),
+  'a migration planned from an earlier read': ({images, imageId}) => migrateImageObjectsToShape({
+    images, imageId, fromShapeId: 'shape', toShapeId: 'shape-2',
+    defaultSlotValues: {m: integerValue(0)},
+  }),
+};
+
+for (const [label, overwrite] of Object.entries(OVERWRITING_CALLS)) {
+  test(`${label} is not run again over another writer's committed change`, async () => {
+    for (const intervenes of [true, false]) {
+      await started([], {}, async ({backend, script, hooks, log}) => {
+        const fixture = await counterImage(backend);
+        const {images, imageId, counter, current} = fixture;
+        await images.putShape(imageId, {id: 'shape-2', slots: [{id: 'n', name: 'n'}, {id: 'm', name: 'm'}]}, {expectedVersion: 0});
+        script({at: 'statement', code: 'WRITE_CONFLICT'});
+        const before = log.attempts;
+        hooks.onWait = async () => {
+          hooks.onWait = null;
+          if (intervenes) await images.putObject(imageId, counter(250), {expectedVersion: 1});
+        };
+        const error = await rejection(Promise.resolve().then(() => overwrite(fixture)));
+        assert.equal(hooks.onWait, null, `the first attempt was not aborted: ${error?.message}`);
+        assert.equal(log.attempts - before, intervenes ? 3 : 2);
+        if (intervenes) {
+          assert.ok(error instanceof VersionConflictError, `got ${error?.name}: ${error?.message}`);
+          assert.deepEqual(await current(), {kind: 'object', version: 2, n: integerValue(250)});
+        } else {
+          // Control: with nobody else writing, the same call is completed by the re-run.
+          assert.equal(error, null);
+          assert.equal((await current()).version, 2);
+        }
+      });
+    }
+  });
+}
+
+test('a re-run never writes unguarded over a record no earlier attempt saw', async () => {
+  for (const [label, work] of [
+    ['a put without a stated version', (tx) => tx.put('things', 'one', {value: 'mine'})],
+    ['a read that decides a write', async (tx) => {
+      const current = await tx.get('things', 'one');
+      return await tx.put('things', 'one', {value: 'mine'}, {expectedVersion: current?._version ?? 0});
+    }],
+    ['a callback that hides the refusal', async (tx) => {
+      await tx.put('things', 'two', {value: 'mine'}, {expectedVersion: 0});
+      await tx.put('things', 'one', {value: 'mine'}).catch(() => {});
+    }],
+    ['a callback that reports the refusal as its own failure', (tx) => tx.put('things', 'one', {value: 'mine'})
+      .catch(() => { throw new Error('the callback says something else'); })],
+  ]) {
+    await started([], {}, async ({backend, script, hooks, log}) => {
+      await backend.put('things', 'one', {value: 'before'}, {expectedVersion: 0});
+      const earlier = log.rejections.length;
+      script({at: 'read'});
+      hooks.onWait = async () => { hooks.onWait = null; await backend.put('things', 'one', {value: 'theirs'}, {expectedVersion: 1}); };
+      const error = await rejection(backend.transaction(work));
+      assert.equal(error, log.rejections[earlier], `${label}: the confirmed abort of the first attempt stands`);
+      assert.equal(backend.nonCommitSettlement(error), PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK, label);
+      assert.equal((await backend.get('things', 'one')).value, 'theirs', label);
+      assert.equal(await backend.get('things', 'two'), undefined, label);
+    });
+  }
+});
+
+test('a stated version needs no earlier sighting, and a record written twice in one run is one sighting', async () => {
+  await started([{at: 'read'}], {}, async ({backend}) => {
+    assert.deepEqual(await backend.put('things', 'one', {value: 1}, {expectedVersion: 0}), {value: 1, _version: 1});
+  });
+  await started([{at: 'commit'}], {}, async ({backend}) => {
+    const stored = await backend.transaction(async (tx) => {
+      await tx.put('things', 'one', {value: 1});
+      await tx.get('things', 'one');
+      return await tx.put('things', 'one', {value: 2});
+    });
+    assert.deepEqual(stored, {value: 2, _version: 2});
+  });
+  // The first attempt reached nothing, and the re-run reads back only what it wrote itself.
+  await started([{at: 'read'}], {}, async ({backend}) => {
+    const stored = await backend.transaction(async (tx) => {
+      await tx.put('things', 'one', {value: 1}, {expectedVersion: 0});
+      return await tx.get('things', 'one');
+    });
+    assert.deepEqual(stored, {value: 1, _version: 1});
+  });
+});
+
+test('a callback that scans, or reads a stream or its head, is not run again', async () => {
+  // What such a read returned cannot be compared between attempts.
+  for (const [label, read] of [
+    ['scan', (tx) => tx.scan('things')],
+    ['readStream', (tx) => tx.readStream('events')],
+    ['streamHead', (tx) => tx.streamHead('events')],
+  ]) {
+    await started([{at: 'commit'}], {}, async ({backend, log}) => {
+      const error = await rejection(backend.transaction(async (tx) => {
+        await read(tx);
+        await tx.append('events', {type: 'decided'});
+      }));
+      assert.equal(error, log.rejections[0], label);
+      assert.equal(log.attempts, 1, label);
+    });
+  }
+});
+
+test('the window is measured when the re-run would start, not when its wait was chosen', async () => {
+  await started([{at: 'statement'}], {}, async ({backend, log, clock, hooks}) => {
+    hooks.onWait = () => { clock.now += 20_000; };
+    assert.equal(await rejection(writePair(backend)), log.rejections[0]);
+    assert.equal(log.attempts, 1);
+  });
+});
+
+test('stopping the backend ends a wait at once', async () => {
+  const harness = scriptedBackend([], {realTiming: true});
+  await harness.backend.start();
+  harness.script({at: 'statement', fields: {retryAfterMs: 8_000}});
+  const startedAt = performance.now();
+  const call = rejection(writePair(harness.backend));
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  assert.equal(harness.log.rejections.length, 1, 'the call is waiting');
+  await harness.backend.stop();
+  assert.equal(await call, harness.log.rejections[0]);
+  assert.ok(performance.now() - startedAt < 4_000, 'the call settled long before its wait was over');
+  assert.equal(harness.log.attempts, 1);
+});
+
+test('a call does not start an attempt on a backend that has begun to stop', async () => {
+  const harness = scriptedBackend([]);
+  const {backend, log, hooks} = harness;
+  await backend.start();
+  const {runtime} = backend;
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  backend.runtime = {stop: async () => { await released; await runtime.stop(); }};
+  harness.script({at: 'statement'});
+  let stopped;
+  hooks.onWait = () => { stopped = backend.stop(); };
+  const error = await rejection(writePair(backend));
+  assert.equal(backend.state, 'started', 'the runtime is still stopping');
+  assert.equal(error, log.rejections[0]);
+  assert.equal(log.attempts, 1);
+  release();
+  await stopped;
 });
