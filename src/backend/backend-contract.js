@@ -50,6 +50,12 @@ class StreamRevisionConflictError extends Error {
   }
 }
 
+// `transaction(work, {preconditionsStated: true})` declares that everything `work` depends on is
+// immutable or is compared, in every run, with what the caller observed originally, and that `work`
+// is safe to run again (ADR 0105). A backend may then run it again after an attempt that committed
+// nothing. At most one attempt commits, and its result is the one returned. Without the declaration
+// `work` runs at most once.
+//
 // What a rejected transaction establishes is an explicit optional backend capability (ADR 0109):
 // `confirmsNoCommit(error)` answers true only when `error`, as this backend's `transaction()`
 // rejected with it, authoritatively establishes that the transaction committed nothing. A backend

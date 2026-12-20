@@ -75,6 +75,23 @@ function registerBackendConformanceTests({
     });
   });
 
+  test(`${name} backend runs a callback that fails by itself exactly once`, async () => {
+    await withBackend(createBackend, async (backend) => {
+      let runs = 0;
+      await assert.rejects(backend.transaction(async (transaction) => {
+        runs += 1;
+        await transaction.append('events', {type: 'must-not-commit'});
+        throw new Error('abort transaction');
+      }), /abort transaction/);
+      await assert.rejects(backend.transaction(async (transaction) => {
+        runs += 1;
+        await transaction.put('things', 'absent', {value: 1}, {expectedVersion: 3});
+      }), VersionConflictError);
+      assert.equal(runs, 2);
+      assert.deepEqual(await backend.readStream('events'), []);
+    });
+  });
+
   test(`${name} backend rolls back earlier operations when a version check fails`, async () => {
     await withBackend(createBackend, async (backend) => {
       const original = await backend.put('things', 'one', {value: 1}, {expectedVersion: 0});

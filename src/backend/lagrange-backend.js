@@ -90,6 +90,91 @@ function inspectCoreError(backend, error) {
   return null;
 }
 
+// ADR 0105. When, how often and how long after a failed transaction its whole callback is run
+// again. Fixed here: no option, environment variable or caller changes them.
+// One entry per re-run, so three attempts at most. Each wait is drawn from the upper half of its
+// entry, so that together they can outlast a Core leader election (1 to 3 s by default).
+const RETRY_WAIT_CEILINGS_MS = Object.freeze([500, 3_000]);
+// A re-run starts only if the time since the first attempt began, its wait included, fits.
+const RETRY_WINDOW_MS = 10_000;
+// Codes that are left to the caller even after a clean rollback: the two Core uses for a failure it
+// could not type, and a write that lost to another writer, whose stated expectation is then stale.
+const SURFACED_CORE_FAILURES = new Set(['INTERNAL_ERROR', 'QUERY_FAILED', 'WRITE_CONFLICT']);
+// Where Core says the failure lies with what it was asked, not with the state it met.
+const CALLER_FAILURE_PROVENANCES = new Set(['application_callback', 'transaction_admission']);
+const RECENT_ABORTS_KEPT = 20;
+
+const REAL_RETRY_TIMING = Object.freeze({
+  now: () => performance.now(),
+  random: () => Math.random(),
+  wait: (ms, ended) => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    ended.then(() => { clearTimeout(timer); resolve(); });
+  }),
+});
+
+// ADR 0105. Whether a `transaction()` call may be run again at all. What the caller checked before
+// the call is not checked again by a re-run, so by default nothing is run again. A caller that
+// passes `preconditionsStated` declares that everything its work depends on is immutable or is
+// compared, in every run, with what it observed ORIGINALLY: each put states its version and each
+// append its revision. This holds the callback to that. Anything else it does (a read, a put or an
+// append without an expectation, going on after a conflict) ends the permission, and a re-run that
+// does it commits nothing.
+class RerunRule {
+  #rerun = false;
+  #statedRevision = false;
+  // Why a re-run must not commit, whatever its callback makes of the error it was given.
+  refusal = null;
+
+  constructor(preconditionsStated) {
+    this.repeatable = preconditionsStated;
+  }
+
+  startRerun() {
+    this.#rerun = true;
+    this.#statedRevision = false;
+  }
+
+  // Called before a read, and before a write that takes its expectation from stored state.
+  usesStoredState() {
+    this.repeatable = false;
+    if (this.#rerun) this.#refuse(new UnstatedPreconditionError());
+  }
+
+  // A conflict tells the callback what is stored. In a re-run it is final.
+  conflict(error) {
+    this.repeatable = false;
+    if (this.#rerun) this.#refuse(error);
+    return error;
+  }
+
+  appendedAtStatedRevision() {
+    this.#statedRevision = true;
+  }
+
+  // The stream revision is what covers the records a re-run depends on and does not write, so a
+  // re-run that compared none must not commit.
+  beforeCommit() {
+    if (this.#rerun && !this.#statedRevision) this.refusal ??= new UnstatedPreconditionError();
+    if (this.refusal) throw this.refusal;
+  }
+
+  #refuse(error) {
+    this.refusal ??= error;
+    throw this.refusal;
+  }
+}
+
+// Ends a re-run that its declaration does not cover. The caller receives the earlier attempt's
+// rejection, unless Core could not confirm this attempt's rollback: then Core's error says so,
+// with this one as its cause.
+class UnstatedPreconditionError extends Error {
+  constructor() {
+    super('a transaction that was run again used stored state it stated no expectation of (ADR 0105)');
+    this.name = 'UnstatedPreconditionError';
+  }
+}
+
 async function selectRecord(database, target) {
   const result = await database.query(
     `SELECT version, payload FROM ${target.table} WHERE id = ?`,
@@ -98,12 +183,13 @@ async function selectRecord(database, target) {
   return rows(result)[0] ?? null;
 }
 
-async function putRecord(database, collection, key, value, {expectedVersion} = {}) {
+async function putRecord(database, collection, key, value, {expectedVersion} = {}, rule) {
   const target = collectionRecord(collection, key);
+  if (expectedVersion === undefined) rule.usesStoredState();
   const current = await selectRecord(database, target);
   const actualVersion = current ? Number(current.version) : 0;
   if (expectedVersion !== undefined && expectedVersion !== actualVersion) {
-    throw new VersionConflictError({collection, key, expectedVersion, actualVersion});
+    throw rule.conflict(new VersionConflictError({collection, key, expectedVersion, actualVersion}));
   }
 
   const version = actualVersion + 1;
@@ -119,12 +205,12 @@ async function putRecord(database, collection, key, value, {expectedVersion} = {
       [payload, version, target.id, actualVersion],
     );
     if (!changed(result)) {
-      throw new VersionConflictError({
+      throw rule.conflict(new VersionConflictError({
         collection,
         key,
         expectedVersion: actualVersion,
         actualVersion: null,
-      });
+      }));
     }
   }
   return {...decodePayload(payload), _version: version};
@@ -151,7 +237,8 @@ async function scanRecords(database, collection, {prefix = ''} = {}) {
     .sort(({key: left}, {key: right}) => left.localeCompare(right));
 }
 
-async function appendEvent(database, stream, event, expectedRevision = undefined) {
+async function appendEvent(database, stream, event, rule, expectedRevision = undefined) {
+  if (expectedRevision === undefined) rule.usesStoredState();
   const route = streamRoute(stream);
   const result = await database.query(
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
@@ -160,7 +247,7 @@ async function appendEvent(database, stream, event, expectedRevision = undefined
   const current = rows(result)[0] ?? null;
   const actualRevision = current ? Number(current.revision) : 0;
   if (expectedRevision !== undefined && actualRevision !== expectedRevision) {
-    throw new StreamRevisionConflictError({stream, expectedRevision, actualRevision});
+    throw rule.conflict(new StreamRevisionConflictError({stream, expectedRevision, actualRevision}));
   }
   const revision = actualRevision + 1;
   if (current) {
@@ -172,7 +259,7 @@ async function appendEvent(database, stream, event, expectedRevision = undefined
       if (expectedRevision !== undefined) {
         // The conditional update lost after the read; do not invent a current
         // revision or retry the approved observation.
-        throw new StreamRevisionConflictError({stream, expectedRevision, actualRevision: null});
+        throw rule.conflict(new StreamRevisionConflictError({stream, expectedRevision, actualRevision: null}));
       }
       throw new Error(`stream revision conflict: ${stream}`);
     }
@@ -188,6 +275,7 @@ async function appendEvent(database, stream, event, expectedRevision = undefined
     `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
     [eventId(route.id, revision), route.id, revision, payload],
   );
+  if (expectedRevision !== undefined) rule.appendedAtStatedRevision();
   return {...decodePayload(payload), revision};
 }
 
@@ -217,38 +305,52 @@ async function readStreamHead(database, stream) {
   return current ? Number(current.revision) : 0;
 }
 
-function transactionView(database, isActive) {
+function transactionView(database, isActive, rule) {
   const activeDatabase = () => {
     if (!isActive()) throw new TypeError('backend transaction is no longer active');
     return database;
   };
   return Object.freeze({
     async get(collection, key) {
-      return await getRecord(activeDatabase(), collection, key);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await getRecord(database, collection, key);
     },
     async put(collection, key, value, options = {}) {
-      return await putRecord(activeDatabase(), collection, key, value, options);
+      return await putRecord(activeDatabase(), collection, key, value, options, rule);
     },
     async scan(collection, options = {}) {
-      return await scanRecords(activeDatabase(), collection, options);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await scanRecords(database, collection, options);
     },
     async append(stream, event) {
-      return await appendEvent(activeDatabase(), stream, event);
+      return await appendEvent(activeDatabase(), stream, event, rule);
     },
     async appendAtRevision(stream, expectedRevision, event) {
-      return await appendEvent(activeDatabase(), stream, event, assertAppendRevision(expectedRevision));
+      return await appendEvent(activeDatabase(), stream, event, rule, assertAppendRevision(expectedRevision));
     },
     async readStream(stream, options = {}) {
-      return await readEvents(activeDatabase(), stream, options);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await readEvents(database, stream, options);
     },
     async streamHead(stream) {
-      return await readStreamHead(activeDatabase(), stream);
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await readStreamHead(database, stream);
     },
   });
 }
 
 class LagrangeBackend {
   #rejectedTransactionErrors = new WeakSet();
+  #retryTiming;
+  #retries = {reruns: 0, recovered: 0, abandoned: 0, recentAborts: []};
+  #stopping = false;
+  #endWaits;
+  // Resolves when the backend starts to stop, so that no call waits for an attempt it cannot make.
+  #waitsEnded = new Promise((resolve) => { this.#endWaits = resolve; });
 
   constructor({
     createEmbeddedLagrange,
@@ -258,6 +360,8 @@ class LagrangeBackend {
     ownsRuntime = true,
     ApplicationDatabaseError = null,
     recoverApplicationCallbackError = null,
+    // The clock, jitter and timer of the transaction retry, for tests. Not its policy.
+    transactionRetryTiming = REAL_RETRY_TIMING,
   } = {}) {
     if (!runtime && typeof createEmbeddedLagrange !== 'function') {
       throw new TypeError('createEmbeddedLagrange must be a function');
@@ -277,6 +381,7 @@ class LagrangeBackend {
     if (recoverApplicationCallbackError !== null && typeof recoverApplicationCallbackError !== 'function') {
       throw new TypeError('recoverApplicationCallbackError must be a function or null');
     }
+    this.#retryTiming = transactionRetryTiming;
     this.kind = 'lagrange';
     this.durable = true;
     this.integration = Object.freeze({namespace});
@@ -322,6 +427,8 @@ class LagrangeBackend {
 
   async stop() {
     if (this.state === 'stopped') return;
+    this.#stopping = true;
+    this.#endWaits();
     if (this.state === 'created') {
       this.state = 'stopped';
       return;
@@ -358,19 +465,109 @@ class LagrangeBackend {
     return await readStreamHead(this.assertStarted(), stream);
   }
 
-  async transaction(work) {
+  // ADR 0105. Runs the WHOLE callback again, in a new transaction, when the caller declared
+  // `preconditionsStated` (`RerunRule`) and Core's final rejection says that a retry is
+  // storage-safe (`#mayRunAgain`), within the fixed bounds above. At most one attempt commits, and
+  // its result is the one returned. Otherwise the caller receives exactly what the last attempt
+  // that ran the callback was rejected with: Core's own error, unchanged, or the callback's
+  // contract conflict.
+  async transaction(work, {preconditionsStated = false} = {}) {
     assertWork(work);
     const database = this.assertStarted();
+    const {now, random, wait} = this.#retryTiming;
+    const startedAt = now();
+    const rule = new RerunRule(preconditionsStated === true);
+    let previous = null;
+    for (let attempt = 1; ; attempt += 1) {
+      const outcome = await this.#attemptTransaction(database, work, rule);
+      if (outcome.committed) {
+        if (previous) this.#retries.recovered += 1;
+        return outcome.result;
+      }
+      // A re-run that came to nothing (its callback never ran, or its declaration did not cover
+      // what it did) adds nothing to what is known of the call: that its last conclusive attempt
+      // committed nothing.
+      const error = previous && !outcome.conclusive ? previous.error : outcome.error;
+      const waitMs = outcome.conclusive && this.#mayRunAgain(error)
+        ? this.#retryWait(error, {attempt, repeatable: rule.repeatable, elapsedMs: now() - startedAt, random})
+        : null;
+      if (waitMs !== null) {
+        if (!this.#stopping) await wait(waitMs, this.#waitsEnded);
+        if (!this.#stopping && now() - startedAt <= RETRY_WINDOW_MS) {
+          this.#retries.reruns += 1;
+          previous = outcome;
+          rule.startRerun();
+          continue;
+        }
+      }
+      if (previous || waitMs !== null) this.#retries.abandoned += 1;
+      throw error;
+    }
+  }
+
+  // Whether an abort may be followed by another attempt: the rejection is this backend's own,
+  // storage did not commit and a retry is storage-safe (`nonCommitSettlement`). Core declares that
+  // also after a callback failed by itself or a statement was refused before it reached storage,
+  // which running it again would only repeat. The code is never read as the cause: Core reports a
+  // lost session and a conflict found at COMMIT both as TRANSACTION_CONFLICT, so what makes a
+  // re-run correct is the caller's stated expectations, not the kind of abort.
+  #mayRunAgain(error) {
+    return this.nonCommitSettlement(error) !== null
+      && !CALLER_FAILURE_PROVENANCES.has(readOwnData(error, 'provenance'))
+      && !SURFACED_CORE_FAILURES.has(readOwnData(error, 'code'));
+  }
+
+  // How long to wait before the next attempt, or null when the callback or the bounds allow none.
+  #retryWait(error, {attempt, repeatable, elapsedMs, random}) {
+    const retryAfterMs = readOwnData(error, 'retryAfterMs') ?? 0;
+    const ceiling = RETRY_WAIT_CEILINGS_MS[attempt - 1];
+    let waitMs = null;
+    if (repeatable && ceiling !== undefined) {
+      const candidate = Math.max(retryAfterMs, ceiling / 2 + random() * (ceiling / 2));
+      if (elapsedMs + candidate <= RETRY_WINDOW_MS) waitMs = candidate;
+    }
+    const {recentAborts} = this.#retries;
+    recentAborts.push(Object.freeze({
+      attempt,
+      code: readOwnData(error, 'code'),
+      operation: readOwnData(error, 'operation'),
+      provenance: readOwnData(error, 'provenance'),
+      transactionSettlement: readOwnData(error, 'transactionSettlement'),
+      repeatable,
+      elapsedMs,
+      waitMs,
+    }));
+    if (recentAborts.length > RECENT_ABORTS_KEPT) recentAborts.shift();
+    return waitMs;
+  }
+
+  // What the retry did, for reports: re-runs started, calls a re-run completed, calls that failed
+  // after a retry-safe abort was acted on, and the latest retry-safe aborts (`waitMs` null: no
+  // re-run was allowed). Evidence only; nothing reads it to decide anything.
+  transactionRetryStats() {
+    const {reruns, recovered, abandoned, recentAborts} = this.#retries;
+    return Object.freeze({reruns, recovered, abandoned, recentAborts: Object.freeze([...recentAborts])});
+  }
+
+  // One attempt: `{committed: true, result}`, or `{committed: false, conclusive, error}`. It is not
+  // conclusive when Core never invoked the callback, or rolled back a re-run that its
+  // declaration did not cover.
+  async #attemptTransaction(database, work, rule) {
+    let ran = false;
     let callbackConflict;
     let callbackThrown = null;
     let hasCallbackThrown = false;
     try {
-      return await database.transaction(async (sqlTransaction) => {
+      const result = await database.transaction(async (sqlTransaction) => {
+        ran = true;
         let active = true;
-        const transaction = transactionView(sqlTransaction, () => active);
+        const transaction = transactionView(sqlTransaction, () => active, rule);
         try {
-          return await work(transaction);
-        } catch (error) {
+          const value = await work(transaction);
+          rule.beforeCommit();
+          return value;
+        } catch (thrown) {
+          const error = rule.refusal ?? thrown;
           hasCallbackThrown = true;
           callbackThrown = error;
           if (error instanceof StreamRevisionConflictError || error instanceof VersionConflictError) {
@@ -381,6 +578,7 @@ class LagrangeBackend {
           active = false;
         }
       });
+      return {committed: true, result};
     } catch (error) {
       // Core v0.4.4 public ApplicationDatabase callback-recovery contract:
       // recover ONLY the exact backend-contract conflict instance (record
@@ -390,12 +588,15 @@ class LagrangeBackend {
       // (`transactionOutcome === 'not_committed'`,
       // `transactionSettlement === 'rolled_back'`, `rollbackError === null`).
       // Never unwrap on `abort_decided_cleanup_pending`, rollback failures,
-      // uncertain commit outcomes, forged errors, or unrelated callback errors,
-      // and never replay the callback automatically. Zero legacy fallback.
+      // uncertain commit outcomes, forged errors, or unrelated callback errors.
+      // A conflict is the caller's refused observation, so it is never a reason
+      // to run the callback again. Zero legacy fallback.
       const recovery = inspectCoreError(this, error);
       if (callbackConflict && recovery?.recovered === true && recovery.error === callbackConflict) {
-        throw callbackConflict;
+        return {committed: false, conclusive: true, error: callbackConflict};
       }
+      const refusedByRule = rule.refusal instanceof UnstatedPreconditionError
+        && recovery?.recovered === true && recovery.error === rule.refusal;
       // Record authentic Core errors that actually rejected this backend's
       // `database.transaction(...)` call (excluding an error thrown verbatim by
       // the callback on a non-wrapping runtime), so `nonCommitSettlement` and
@@ -404,7 +605,7 @@ class LagrangeBackend {
       if (recovery !== null && (!hasCallbackThrown || error !== callbackThrown)) {
         this.#rejectedTransactionErrors.add(error);
       }
-      throw error;
+      return {committed: false, conclusive: ran && !refusedByRule, error};
     }
   }
 

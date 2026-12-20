@@ -44,6 +44,7 @@ main -> agent/<task> -> pull request -> GitHub Actions -> squash merge -> main
 - Commit a materialized image record and its corresponding history event in one backend transaction.
 - Construct history events from the stored record inside the transaction when the assigned `_version` is part of the event.
 - A transaction callback must use its scoped transaction object, not call the owning backend recursively.
+- A transaction is run again after an abort only when its caller passes `preconditionsStated: true` (ADR 0105), and only the Lagrange adapter does it; callers, fixtures and witnesses never retry. Pass it only when everything the work depends on, including what was checked before the call, is immutable or compared in every run with what was observed originally. A stated record version covers that record only; an Image frontier covers that Image only. `createRecordsAtFrontier` is the one operation that qualifies; `test/backend-transaction-reexecution.test.js` fails on a new declaration until it is reviewed and run twice there.
 - Transaction failure or optimistic version conflict commits no scoped operation.
 - The mock proves API atomicity/rollback only. Do not describe it as crash-durable.
 - Every durable backend must run the reusable backend conformance suite before adding backend-specific integration claims.

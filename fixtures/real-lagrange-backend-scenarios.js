@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {ImageService} from '../src/image/graph-image-service.js';
+import {integerValue, objectRef} from '../src/value/index.js';
 import {proveGuardedPublication} from './guarded-publication-scenario.js';
 import {findSmalltalkKernel, installSmalltalkKernel} from '../src/language/smalltalk-kernel.js';
 import {defineClass, ensureNamedClass} from '../src/language/smalltalk-class-builder.js';
@@ -123,6 +124,185 @@ export async function proveVersionConflicts(backend) {
   assert.deepEqual(await backend.get(CONFLICTS, 'existing'), original);
   assert.equal(await backend.get(CONFLICTS, 'absent'), undefined);
   assert.equal(await backend.get(CONFLICTS, 'staged'), undefined);
+}
+
+const gate = () => {
+  let open;
+  const opened = new Promise((resolve) => { open = resolve; });
+  return {opened, open};
+};
+const settled = (call) => call.then((value) => ({value}), (error) => ({error}));
+
+// Two transactions that are open at the same time on real Core. `first(transaction)` writes and is
+// held open until `second(transaction)`, which writes the same thing, has ended, so Core settles
+// the second one's refusal before the first one commits. `holdTimeoutMs` ends the hold on a
+// backend that blocks the second writer instead; the proof then fails.
+async function overlapped(backend, {first, second, holdTimeoutMs = 10_000}) {
+  const firstWrote = gate();
+  const secondEnded = gate();
+  const runs = {first: 0, second: 0};
+  let holdExpired = false;
+  const firstCall = settled(backend.transaction(async (transaction) => {
+    runs.first += 1;
+    const result = await first(transaction);
+    firstWrote.open();
+    const timer = setTimeout(() => { holdExpired = true; secondEnded.open(); }, holdTimeoutMs);
+    await secondEnded.opened;
+    clearTimeout(timer);
+    return result;
+  }));
+  firstCall.then(firstWrote.open);
+  await firstWrote.opened;
+  const secondCall = settled(backend.transaction(async (transaction) => {
+    runs.second += 1;
+    return await second(transaction);
+  }));
+  secondCall.then(secondEnded.open);
+  const results = await Promise.all([firstCall, secondCall]);
+  assert.equal(holdExpired, false, 'the second writer was neither refused nor done while the first was open');
+  assert.deepEqual(runs, {first: 1, second: 1}, 'an undeclared transaction was run again');
+  return results;
+}
+
+// ADR 0105 on real Core, what must NOT be run again: an overlap with another writer. Core settles
+// each of these as a storage-safe non-commit, and a re-run would write over the other writer, or
+// beside it. Exactly one of the two calls is told it succeeded, what it wrote is what is stored,
+// and the other receives Core's own error. Three overlaps: two appends to one stream; a put that
+// states no version against a writer that is still open; and the same put against a writer that
+// committed after this transaction began, so that its first read can already see that version.
+const OVERLAPPED = 'overlapped';
+
+export async function proveOverlapIsNotRunAgain(backend, options = {}) {
+  const before = backend.transactionRetryStats().reruns;
+  const oneWinner = (label, results) => {
+    const winners = results.filter(({error}) => !error);
+    assert.equal(winners.length, 1, `${label}: ${winners.length} of two overlapping writers were told they succeeded`);
+    const {error} = results.find((result) => result.error);
+    assert.notEqual(backend.nonCommitSettlement(error), null, `${label}: ${error.name}: ${error.message}`);
+    return {winner: winners[0].value, loser: error.code};
+  };
+
+  const appends = oneWinner('append', await overlapped(backend, {
+    first: (transaction) => transaction.append(OVERLAPPED, {type: 'appended', by: 'first'}),
+    second: (transaction) => transaction.append(OVERLAPPED, {type: 'appended', by: 'second'}),
+    ...options,
+  }));
+  assert.deepEqual(await backend.readStream(OVERLAPPED), [appends.winner]);
+
+  await backend.put(OVERLAPPED, 'open', {value: 100}, {expectedVersion: 0});
+  const open = oneWinner('open', await overlapped(backend, {
+    first: (transaction) => transaction.put(OVERLAPPED, 'open', {value: 250}, {expectedVersion: 1}),
+    second: (transaction) => transaction.put(OVERLAPPED, 'open', {value: 101}),
+    ...options,
+  }));
+  assert.deepEqual(await backend.get(OVERLAPPED, 'open'), open.winner, 'open: the winner was overwritten');
+
+  await backend.put(OVERLAPPED, 'committed', {value: 100}, {expectedVersion: 0});
+  const started = gate();
+  const released = gate();
+  let runs = 0;
+  const overwriting = settled(backend.transaction(async (transaction) => {
+    runs += 1;
+    await transaction.put(OVERLAPPED, 'other', {value: runs}, {expectedVersion: 0});
+    started.open();
+    await released.opened;
+    return await transaction.put(OVERLAPPED, 'committed', {value: 101});
+  }));
+  overwriting.then(started.open);
+  await started.opened;
+  const other = await settled(backend.put(OVERLAPPED, 'committed', {value: 250}, {expectedVersion: 1}));
+  released.open();
+  const committed = oneWinner('committed', [other, await overwriting]);
+  assert.equal(runs, 1, 'committed: an undeclared transaction was run again');
+  assert.deepEqual(await backend.get(OVERLAPPED, 'committed'), committed.winner, 'committed: the winner was overwritten');
+  assert.equal(backend.transactionRetryStats().reruns, before);
+  return {verified: true, losers: {append: appends.loser, open: open.loser, committed: committed.loser}};
+}
+
+// Makes the next transaction of `backend` fail inside real Core: its `failAt`-th statement is
+// replaced by one over a table that does not exist. Only that cause is injected. The refusal, the
+// rollback, the settlement Core declares and every later attempt are Core's own. `afterAbort` runs
+// when Core has rejected the transaction, before the adapter sees the rejection.
+async function withInjectedStatementFailure(backend, {failAt, afterAbort = null}, body) {
+  const {database} = backend;
+  const injected = {error: null};
+  let armed = true;
+  backend.database = {
+    query: (sql, params) => database.query(sql, params),
+    async transaction(work) {
+      if (!armed) return await database.transaction(work);
+      armed = false;
+      let statements = 0;
+      try {
+        return await database.transaction((transaction) => work({
+          query: (sql, params) => {
+            statements += 1;
+            return statements === failAt
+              ? transaction.query('SELECT id FROM lagrange_images_injected_failure WHERE id = ?', ['none'])
+              : transaction.query(sql, params);
+          },
+        }));
+      } catch (error) {
+        injected.error = error;
+        await afterAbort?.();
+        throw error;
+      }
+    },
+  };
+  try {
+    return {result: await settled(body()), injected: injected.error};
+  } finally {
+    backend.database = database;
+  }
+}
+
+// ADR 0105 on real Core, what IS run again: a guarded creation batch, the one operation that
+// declares its preconditions. Its first attempt is aborted after it wrote records and history (an
+// injected cause, see above). Run again, it leaves each record once and each history event once, at
+// the frontier it was approved for. When another writer moved the frontier in between, the re-run
+// is refused and leaves nothing.
+export async function proveGuardedCreationIsRunAgain(backend) {
+  const images = new ImageService({backend});
+  const imageId = 'guarded-creation-run-again';
+  const object = (id, value) => ({kind: 'object', id, shape: objectRef(imageId, 'shape'), slots: {n: value}});
+  await images.createImage({id: imageId});
+  await images.putShape(imageId, {id: 'shape', slots: [{id: 'n', name: 'n'}]});
+  const create = (prefix, frontier) => images.createRecordsAtFrontier(imageId, [
+    object(`${prefix}-one`, integerValue(1)),
+    object(`${prefix}-two`, objectRef(imageId, `${prefix}-one`)),
+  ], frontier);
+  // The second record's put: the first record and its history event are already written.
+  const failAt = 7;
+
+  const before = backend.transactionRetryStats();
+  const frontier = await images.frontier(imageId);
+  const completed = await withInjectedStatementFailure(backend, {failAt}, () => create('kept', frontier));
+  assert.notEqual(completed.injected, null, 'the injected failure was not reached');
+  assert.notEqual(backend.nonCommitSettlement(completed.injected), null, `Core did not confirm the abort: ${completed.injected.code}`);
+  assert.equal(completed.result.error, undefined, `the creation failed: ${completed.result.error?.message}`);
+  assert.deepEqual(completed.result.value.map(({id, _version}) => [id, _version]), [['kept-one', 1], ['kept-two', 1]]);
+  const events = (await images.history(imageId)).slice(frontier);
+  assert.deepEqual(events.map(({revision, objectId}) => [revision, objectId]), [[frontier + 1, 'kept-one'], [frontier + 2, 'kept-two']]);
+  assert.deepEqual((await images.listObjects(imageId)).map(({id}) => id).sort(), ['kept-one', 'kept-two']);
+  const after = backend.transactionRetryStats();
+  assert.ok(after.reruns > before.reruns && after.recovered === before.recovered + 1, 'the creation was not run again');
+
+  const approved = await images.frontier(imageId);
+  const refused = await withInjectedStatementFailure(backend, {
+    failAt,
+    afterAbort: () => images.sweepRecords(imageId, ['kept-two']),
+  }, () => create('stale', approved));
+  assert.notEqual(refused.injected, null, 'the second injected failure was not reached');
+  assert.equal(refused.result.error?.name, 'StreamRevisionConflictError', `got ${refused.result.error?.message}`);
+  assert.equal(await images.frontier(imageId), approved + 1);
+  assert.deepEqual((await images.listObjects(imageId)).map(({id}) => id), ['kept-one']);
+  return {
+    verified: true,
+    cause: 'injected: a statement over a table that does not exist',
+    abort: {code: completed.injected.code, provenance: completed.injected.provenance, settlement: completed.injected.transactionSettlement},
+    reruns: after.reruns - before.reruns,
+    movedFrontier: refused.result.error.name,
+  };
 }
 
 export async function proveCoreOutcomeControls(backend) {

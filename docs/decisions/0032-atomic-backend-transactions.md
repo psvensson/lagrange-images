@@ -139,3 +139,6 @@ ambiguous commit, earlier failed statements, forged/copied/prototype-manipulated
 constructed errors, or unwired adapters are never unwrapped, and callbacks are never replayed
 automatically. See ADR 0109 (2026-12-13 amendment) for `nonCommitSettlement` and
 `PUBLICATION_NON_COMMIT_SETTLEMENT`.
+
+Later: ADR 0105 (2026-12-20) lets a caller declare that its callback may be run again after an abort
+Core declares storage-safe to retry. One operation does; a conflict is never a reason to.
