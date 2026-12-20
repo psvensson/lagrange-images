@@ -21,44 +21,61 @@ The retry of ADR 0105 recovers the aborted release. It removes neither the stall
    waited for one in the last 10 ms. Callers, traversals and fixtures do not schedule anything.
    `Promise.resolve()` is not a turn.
 2. **Concurrent reads share the turn.** With one each, every chain would be released for a full interval
-   within the same turn.
+   within the same turn. After the turn all waiting reads are sent at once, so a wide fan-out still holds
+   the timers back for as long as its queries take, as before this rule. No
+   unbounded fan-out of reads was found in `src/`. Several backends on one runtime each keep their own interval.
 3. **Never inside a transaction**, whose claims Core holds meanwhile.
-4. **The query is sent in the same step as the check of the backend's state**, after any turn, with nothing
-   awaited between the two. A read that waited while the backend stopped, or began to stop, is refused and
-   sends nothing. A read that need not wait is sent before the call returns, as before this rule; new is
-   that it too is refused once the backend began to stop.
-   `prefix` and `afterRevision` are taken at the call.
+4. **The query is sent in the same step as the last check that the backend runs**, after any turn, with
+   nothing awaited between the two. Once the backend began to stop, a read is refused and sends nothing,
+   whether it waited or not. The refusal is a plain `Error`: callers take a `TypeError` for a verdict about
+   what they asked for. A read called before the start or after the stop is refused as before this rule. A
+   read that need not wait is sent before the call returns. `prefix` and `afterRevision` are taken at the
+   call.
 5. **10 ms is fixed**, half of Core's 20 ms raft tick. No option, environment variable or caller changes it.
    It decides when a read waits for a turn. It is not a bound on how late a timer fires: one long query, or
    work that does not read, still delays timers.
 
 This covers reads outside a transaction and nothing else. It does not claim a release without stalls.
 
-Nothing else changes: the order of reads, what is read, authority, frontier checks, publication and ADR
-0105. A turn lets other work of this process run between two reads of one caller. That was already so
-for every read a peer answers, and reads outside a transaction never had a common snapshot.
+What is read, the order of reads among themselves, authority, frontier checks, publication and ADR 0105 do
+not change. A turn lets other work of this process run between two reads of one caller. That was already so
+for every read a peer answers, and reads outside a transaction never had a common snapshot. One order is
+new: a write begun while an earlier read of the same backend has not been awaited may now be sent first. No
+caller in `src/` was found that does this.
 
 ## Evidence
 
 Diagnostics on Core v0.4.4 (`dee0bcb7`, unmodified), 2026-12-20, two lab hosts, three Core processes on
-one host. Each series had its rule written before its first run. "Control" is the same work without turns, in
-the same formation, on a table this process leads.
+one host. Each series had its rule written before its first run. "Control" is the same work without turns,
+later in the same formation, on a table this process leads. Controls ran last, because they cost the
+leadership.
 
-| Work | Control | With turns every 10 ms |
+The mechanism, with the turns taken by the diagnostic's own loop and not by the backend, over
+`database.query` or the adapter of `main`:
+
+| 6,000 point reads | Control | A turn every 10 ms |
 | --- | --- | --- |
-| 6,000 point reads, first series | no timer ran for 3.3 to 4.9 s; leadership lost in 7 of 7 | longest gap 48 to 98 ms; kept in 16 of 16 |
-| 6,000 point reads, second series | 3.8 to 4.9 s; lost in 5 of 5 | 43 to 80 ms; kept in 5 of 5; 1.08 to 1.23 times the control's time |
-| Reads of a release preparation (three exports) | 5.2 to 7.0 s; lost in 4 of 4 | at most 65 ms; kept in 4 of 4; 1.04 to 1.18 times |
-| The guarded install of the Life release | not run | leadership kept and no re-run in 6 of 6; longest gap 322 to 466 ms in five, **1,266 ms in one** |
+| First series | no timer ran for 3.3 to 4.9 s; leadership lost in 7 of 7 | longest gap 48 to 98 ms; kept in 16 of 16; 1.20 to 1.84 times the control's time |
+| Second series, after a warm-up | 3.8 to 4.9 s; lost in 5 of 5 | 43 to 80 ms; kept in 5 of 5; 1.08 to 1.23 times |
 
-Both adapters exported the same bundle in the preparation, with 5,838 queries counted for the candidate and
-5,839 for the control; the difference of one was not traced.
+The first series broke its own cost rule (at most 1.25 times) in 6 of 7 comparisons. Its turns ran first, on
+a cold process. In the second, the first arm of each formation took 1.45 to 1.57 times the control and was
+set aside as warm-up, so run order probably explains much of that cost.
+
+This decision, as the backend of commit `d0e40da`, before point 4 was complete. Its turns were the same:
+
+| Work | Control: the adapter of `main` | This decision |
+| --- | --- | --- |
+| One export, as a release prepares it | no timer ran for 1.6 and 1.9 s; leadership kept in 2 of 2, so no loss to prevent | no gap of 60 ms or more; kept in 2 of 2; 1.21 and 1.27 times |
+| Three exports | 5.2 to 7.0 s; lost in 4 of 4 | at most 65 ms; kept in 4 of 4; 1.04 to 1.18 times |
+| The guarded install of the Life release | not run | kept and no re-run in 6 of 6; longest gap 322 to 466 ms in five, **1,266 ms in one** |
+
+Both adapters exported the same bundle. For three exports 5,838 queries were counted for this decision and
+5,839 for the control, which probably had to look the Image up once more; this was not traced.
 
 **The release path failed the rule set for it beforehand**: no stall of 940 ms or more, the shortest that
 can cost leadership, in any install. One of six had 1,266 ms. That verdict stands. This decision is
 therefore limited to reads, and the next section says what is left.
-
-These runs used the candidate before point 4 was completed (commit `d0e40da`). Its turns were the same.
 
 ## Alternatives
 
@@ -73,9 +90,10 @@ These runs used the candidate before point 4 was completed (commit `d0e40da`). I
 
 - **Transactions can hold back the timers in the same way** (`lagrange-images-7vpp`, for Core). Measured: in
   8 of 8 transactions of 444 statements on one table led by this process, one gap of 0.6 to 0.9 s held at
-  least 442 of them. In 32 of 32 transactions with a peer-led table among those they touch, no gap held more
-  than 1.4 % of the statements. If leadership is lost there, the retry of ADR 0105 is what remains. A turn
-  inside a transaction was neither built nor tested.
+  least 442 of them. In 32 of 32 transactions with a peer-led table among those they touch, no gap of
+  60 ms or more held more than 1.4 % of the statements. If leadership is lost there, the retry of ADR 0105
+  remains for the one operation that declares it, `createRecordsAtFrontier`, and nothing for other writes. A
+  turn inside a transaction was neither built nor tested.
 - **The 1,266 ms stall is attributed only indirectly.** That install was the only one of the six in which
   this process led all three tables the release batch writes (1,110 statements). It was not profiled, and
   none of the 20 measured transactions of that shape had all three led here. This process led all three in

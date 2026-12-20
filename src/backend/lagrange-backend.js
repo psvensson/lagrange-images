@@ -470,14 +470,16 @@ class LagrangeBackend {
   }
 
   // Every read outside a transaction goes through here (`ReadTurns`). `issue` sends the query in the
-  // same step as the check of the state: a stop may come during the turn, and nothing may be awaited
-  // between the two. A read that need not wait is sent before this returns to the caller.
+  // same step as the last check: a stop may come during the turn, and nothing may be awaited between
+  // the two. A read that need not wait is sent before this returns to the caller.
+  // A stop is a failure of the host, so it is not a TypeError: callers take one for a verdict about
+  // what they asked for.
   async #read(issue) {
+    this.assertStarted();
     const turn = this.#readTurns.due();
     if (turn) await turn;
-    const database = this.assertStarted();
-    if (this.#stopping) throw new TypeError('Lagrange backend is stopping');
-    return await issue(database);
+    if (this.#stopping) throw new Error('Lagrange backend is stopping');
+    return await issue(this.database);
   }
 
   async get(collection, key) {
