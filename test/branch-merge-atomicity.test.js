@@ -47,7 +47,9 @@ const note = (imageId, id, label) => ({
 
 // MAIN holds `keep`, `change` and `drop` when FEATURE is forked from its branch `main`. FEATURE
 // then changes `change`, adds `fresh` and removes `drop`; MAIN adds `local`. Merging `feature`
-// into `main` writes `change` and `fresh`, removes `drop` and advances `main`. `create` builds
+// into `main` writes `change` and `fresh`, removes `drop` and advances `main`. The branch
+// `fork-point` stays at the frontier FEATURE was forked from: it is the base every merge between
+// the two Images states (ADR 0114). `create` builds
 // the backend; left out, it is the mock. `baseIds` are further records MAIN holds before the fork,
 // and `targetChanges` further changes MAIN makes before it advances `main`: those are on the
 // target branch and not on the source.
@@ -61,6 +63,7 @@ async function withFixture(body, {create = null, baseIds = [], targetChanges = a
     await createProject({images, imageId: MAIN, projectId: 'app', name: 'app'});
     await createBranch({images, imageId: MAIN, name: 'main'});
     await createBranch({images, imageId: MAIN, name: 'other'});
+    await createBranch({images, imageId: MAIN, name: 'fork-point'});
     await forkImageFromBranch({
       images, imageId: MAIN, branchName: 'main', targetImageId: FEATURE, createBranchName: 'feature',
     });
@@ -117,7 +120,7 @@ function countingImages(images, {before = async () => {}, after = async () => {}
 }
 
 const merge = (images) => mergeBranches({
-  images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+  images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point',
 });
 
 // What a complete merge leaves, and how many mutating calls it takes.
@@ -337,7 +340,7 @@ for (const [backendName, create] of BACKENDS) {
   const announcedMerge = (images, during = async () => {}) => {
     const announced = [];
     const run = mergeBranches({
-      images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+      images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point',
       beforeApply: async (told) => {
         announced.push(told);
         await during();
@@ -537,7 +540,7 @@ for (const [backendName, create] of BACKENDS) {
         assert.deepEqual(await rawState(runtime), before);
         assert.deepEqual(await peer.scan(records(MAIN)), []);
         const plan = await mergeBranches({
-          images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', apply: false,
+          images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point', apply: false,
         });
         assert.deepEqual({clean: plan.clean, applied: plan.applied}, {clean: true, applied: false});
         const diff = await diffBranches({images, imageId: MAIN, baseBranch: 'main', targetBranch: 'feature', targetImageId: FEATURE});
@@ -608,7 +611,7 @@ for (const [backendName, create] of BACKENDS) {
         const counting = countingImages(runtime.images);
         let asked = false;
         const result = await mergeBranches({
-          images: counting.images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+          images: counting.images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point',
           beforeApply: () => { asked = true; },
         });
         assert.deepEqual({applied: result.applied, asked, writes: counting.writeCount()}, {applied: true, asked: true, writes: 1});
@@ -622,7 +625,7 @@ for (const [backendName, create] of BACKENDS) {
         const counting = countingImages(images);
         let asked = false;
         await assert.rejects(mergeBranches({
-          images: counting.images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+          images: counting.images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point',
           beforeApply: () => { asked = true; },
         }), (error) => {
           named('BranchDivergenceError')(error);
@@ -636,7 +639,7 @@ for (const [backendName, create] of BACKENDS) {
         assert.deepEqual(await rawState(runtime), before);
         // The plan itself stays available.
         const plan = await mergeBranches({
-          images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', apply: false,
+          images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point', apply: false,
         });
         assert.equal(plan.applied, false);
       }, {create});
@@ -706,6 +709,7 @@ for (const [backendName, create] of BACKENDS) {
         await images.putShape(MAIN, {id: 'note-shape', slots: [{id: 'label', name: 'label'}]});
         await base(images);
         await createBranch({images, imageId: MAIN, name: 'main'});
+        await createBranch({images, imageId: MAIN, name: 'fork-point'});
         await forkImageFromBranch({
           images, imageId: MAIN, branchName: 'main', targetImageId: FEATURE, createBranchName: 'feature',
         });
@@ -830,12 +834,12 @@ for (const [backendName, create] of BACKENDS) {
 
   test(`${backendName}: inside one Image, work the plan reads as changed by the target only is not overwritten with the target branch's content`, async () => {
     // main is created; x is changed in the working records; feature is created and so starts
-    // from that x; y is changed and feature advanced. With the base the merge takes for a source
-    // in the same Image, the plan reads x as changed by the TARGET only and would write main's
-    // old x over the working x.
+    // from that x; y is changed and feature advanced. With a stated base LATER than `main`, here
+    // the source's previous frontier, the plan reads x as changed by the TARGET only and would
+    // write main's old x over the working x. (The default base is not later: ADR 0114,
+    // test/branch-merge-base.test.js.)
     // `earlier` says where the earlier work on x is: nowhere, before `feature` was created, or on
-    // `feature` itself, committed by an advance before its last one (the base is then that
-    // earlier advance, again later than `main`).
+    // `feature` itself, committed by an advance before its last one.
     const flow = async (earlier, body) => {
       const runtime = await createRuntime({backend: {instance: create()}});
       try {
@@ -856,8 +860,9 @@ for (const [backendName, create] of BACKENDS) {
           await advanceBranch({images, imageId: MAIN, name: 'feature'});
         }
         await put('y', 'y-work');
-        await advanceBranch({images, imageId: MAIN, name: 'feature'});
-        return await body(runtime, (options = {}) => mergeBranches({
+        const feature = await advanceBranch({images, imageId: MAIN, name: 'feature'});
+        const late = {baseFrontier: {imageId: MAIN, revision: feature.descriptor.parentRevision}};
+        return await body(runtime, (options = late) => mergeBranches({
           images, imageId: MAIN, targetBranch: 'main', sourceBranch: 'feature', ...options,
         }));
       } finally {
@@ -887,9 +892,9 @@ for (const [backendName, create] of BACKENDS) {
         });
         assert.deepEqual(await rawState(runtime), before, earlier);
         assert.equal((await runtime.images.getObject(MAIN, 'x')).slots.label.value, 'x-work');
-        // With a base that is not later than the target, the plan reads x as changed by the
-        // source, and the same merge applies: the advance alone, the working records kept.
-        assert.equal((await mergeFeature({baseBranch: 'main'})).applied, true, earlier);
+        // With the default base, which is not later than the target, the plan reads x as changed
+        // by the source, and the same merge applies: the advance alone, the working records kept.
+        assert.equal((await mergeFeature({})).applied, true, earlier);
         assert.equal(await runtime.images.frontier(MAIN), before.head + 1, earlier);
         assert.equal((await runtime.images.getObject(MAIN, 'x')).slots.label.value, 'x-work');
         assert.equal((await runtime.images.getObject(MAIN, 'y')).slots.label.value, 'y-work');
@@ -963,6 +968,7 @@ for (const [backendName, create] of BACKENDS) {
       await images.putShape(MAIN, {id: 'note-shape', slots: [{id: 'label', name: 'label'}, {id: 'extra', name: 'extra'}]});
       for (const id of ['p', 'q', 'r', 's']) await images.putObject(MAIN, two(MAIN, id, `base-${id}`));
       await createBranch({images, imageId: MAIN, name: 'main'});
+      await createBranch({images, imageId: MAIN, name: 'fork-point'});
       await forkImageFromBranch({
         images, imageId: MAIN, branchName: 'main', targetImageId: FEATURE, createBranchName: 'feature',
       });
@@ -976,7 +982,7 @@ for (const [backendName, create] of BACKENDS) {
       await advanceBranch({images, imageId: MAIN, name: 'main'});
       await working({images, put});
       return await body(runtime, (options = {}) => mergeBranches({
-        images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+        images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point',
         resolutions: {p: 'left', q: 'left'}, ...options,
       }));
     } finally {
@@ -1023,7 +1029,7 @@ for (const [backendName, create] of BACKENDS) {
         const counting = countingImages(runtime.images);
         let asked = false;
         await assert.rejects(mergeBranches({
-          images: counting.images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature',
+          images: counting.images, imageId: MAIN, targetBranch: 'main', sourceImageId: FEATURE, sourceBranch: 'feature', baseBranch: 'fork-point',
           resolutions: {p: 'left', q: 'left'}, beforeApply: () => { asked = true; },
         }), (error) => {
           named('BranchDivergenceError')(error);

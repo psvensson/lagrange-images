@@ -14,6 +14,7 @@ import {
   diffBranches,
   getBranch,
   mergeBranches,
+  resolveMergeBaseRevision,
 } from '../graph/branches.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
 import {sanitizePublicationFailureError} from '../image/graph-image-service.js';
@@ -75,23 +76,6 @@ function requireImageHistories(require, imageIds) {
   for (const imageId of [...new Set(imageIds)].sort(compareText)) {
     invokeRequire(require, IMAGE_HISTORY_READ_OPERATION, imageResource(imageId));
   }
-}
-
-function normalizeRevisionNumber(frontierOrRevision, label = 'frontier revision') {
-  const raw =
-    typeof frontierOrRevision === 'number' || typeof frontierOrRevision === 'bigint'
-      ? Number(frontierOrRevision)
-      : frontierOrRevision && typeof frontierOrRevision === 'object'
-        ? Object.hasOwn(frontierOrRevision, 'revision')
-          ? Number(frontierOrRevision.revision)
-          : Object.hasOwn(frontierOrRevision, 'frontier')
-            ? Number(frontierOrRevision.frontier)
-            : Number.NaN
-        : Number.NaN;
-  if (!Number.isInteger(raw) || raw < 0) {
-    throw new TypeError(`${label} must be a non-negative integer`);
-  }
-  return raw;
 }
 
 function assembleProjectDescriptorFromRecords(records, projectId) {
@@ -357,22 +341,15 @@ async function mergeProjectBranches({
     throw new TypeError(`right branch not found: ${rightImageId}/${rightBranch}`);
   }
 
-  let resolvedBaseFrontier = baseFrontier;
-  if (resolvedBaseFrontier === null && baseBranch !== null) {
-    const baseEntry = await getBranch({images, imageId, name: baseBranch});
-    if (!baseEntry) {
-      throw new TypeError(`base branch not found: ${imageId}/${baseBranch}`);
-    }
-    resolvedBaseFrontier = baseEntry.descriptor.frontier;
-  }
-  if (resolvedBaseFrontier === null) {
-    resolvedBaseFrontier =
-      rightEntry.descriptor.parentRevision !== null
-        ? {imageId, revision: rightEntry.descriptor.parentRevision}
-        : leftEntry.descriptor.frontier;
-  }
-
-  const baseRev = normalizeRevisionNumber(resolvedBaseFrontier, 'baseFrontier');
+  const baseRev = await resolveMergeBaseRevision({
+    images,
+    imageId,
+    sourceImageId: rightImageId,
+    targetRevision: leftEntry.descriptor.frontier.revision,
+    sourceRevision: rightEntry.descriptor.frontier.revision,
+    baseFrontier,
+    baseBranch,
+  });
   const [baseRecords, leftRecords, rightRecords] = await Promise.all([
     reconstructImageRecordsAtFrontier({images, imageId, frontier: baseRev}),
     reconstructImageRecordsAtFrontier({
