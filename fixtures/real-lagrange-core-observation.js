@@ -162,6 +162,8 @@ export function createSessionObserver() {
   const retriedCalls = [];
   let retriedCallsDropped = 0;
   let opening = null;
+  // ADR 0105 `preconditionsStated`, as the observed calls carried it into the adapter.
+  const declarations = {calls: 0, preconditionsStated: 0};
   const transactionsByOrdinal = new Map();
   const note = (record) => {
     if (failures.length < LIMIT.failures) failures.push(record);
@@ -200,7 +202,7 @@ export function createSessionObserver() {
         const statements = [];
         let failed = null;
         // What the adapter's callback rejected with. The re-run guard's UnseenReadError ends an
-              // What the adapter's callback rejected with. The rule's UnrepeatableReadError ends a re-run
+              // What the adapter's callback rejected with. The rule's UnstatedPreconditionError ends a re-run
         // without reaching the caller, so only this shows that it did.
         let callbackError = null;
         const enter = (scoped, more) => {
@@ -280,6 +282,10 @@ export function createSessionObserver() {
       const startedWall = Date.now();
       const attempts = [];
       const caller = captureCaller();
+      // The options travel on untouched in `rest`: dropping them would silently turn the retry off.
+      const preconditionsStated = rest[0]?.preconditionsStated === true;
+      declarations.calls++;
+      if (preconditionsStated) declarations.preconditionsStated++;
       const entered = typeof work === 'function' ? (transactionView, ...args) => {
         const operations = {};
         attempts.push({transaction: opening, sinceCallMs: Math.round(performance.now() - startedAt), operations});
@@ -290,7 +296,8 @@ export function createSessionObserver() {
         if (committed && attempts.length <= 1) return;
         if (retriedCalls.length >= LIMIT.retriedCalls) { retriedCallsDropped++; return; }
         retriedCalls.push({backend: label, startedAt: new Date(startedWall).toISOString(),
-          elapsedMs: Math.round(performance.now() - startedAt), committed, callSite: callSite(caller), attempts,
+          elapsedMs: Math.round(performance.now() - startedAt), committed, preconditionsStated,
+          callSite: callSite(caller), attempts,
           error: committed ? null : {...publicErrorFields(error), ...describeCallbackError(error)}});
       };
       promise.then(() => settle(true), (error) => settle(false, error));
@@ -312,11 +319,14 @@ export function createSessionObserver() {
     },
     summary() {
       return {scope: 'sessions opened by the witness\'s attached Images runtimes (target-image onwards)',
-        counts: {...counts}, inFlight, failures, failuresDropped,
+        counts: {...counts}, declarations: {...declarations}, inFlight, failures, failuresDropped,
         retriedCalls: retriedCalls.map((call) => ({...call, attempts: call.attempts.map((attempt) => {
           const aborted = transactionsByOrdinal.get(attempt.transaction) ?? null;
-          return {...attempt, committed: aborted === null && call.committed, aborted: aborted && {at: aborted.at,
+          return {...attempt, committed: aborted === null && call.committed, aborted: aborted && {time: aborted.at,
             elapsedMs: aborted.elapsedMs, statementsIssued: aborted.statementsIssued, failedStatement: aborted.failedStatement,
+            // No statement failed and the callback did not reject: Core refused the COMMIT.
+            at: aborted.failedStatement !== null ? `statement ${aborted.failedStatement}`
+              : (aborted.callbackError === null ? 'COMMIT' : 'callback'), operation: aborted.error.operation,
             callbackError: aborted.callbackError, code: aborted.error.code, provenance: aborted.error.provenance,
             transactionOutcome: aborted.error.transactionOutcome, transactionSettlement: aborted.error.transactionSettlement,
             storageRetrySafe: aborted.error.storageRetrySafe}};
