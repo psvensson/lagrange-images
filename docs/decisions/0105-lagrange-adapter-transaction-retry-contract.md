@@ -169,8 +169,11 @@ dispatch retry, which repeats a send and is a different thing.
   a condition of activation.
 - **That Life passes.** The retry removes one class of failure. Whether the witness then qualifies
   is for its own runs (`lagrange-images-c3tz`).
-- **Why the leader moves.** If Images itself blocks the embedded Core node, that remains a defect
-  to fix. The retry must not be read as having fixed it.
+- **That the cause is gone.** Measured on 2026-12-20 (eight Life attempts, evidence on
+  `lagrange-images-c3tz`): when the application's own Core node leads a table, a long run of reads
+  awaited one at a time keeps its event loop busy for 2 to 4.7 s. Core's timers do not run, and
+  another node takes the leadership over. No leadership moved without such a stall. The retry lets
+  a transaction survive that; it does not stop it from happening.
 
 ## Alternatives considered
 
