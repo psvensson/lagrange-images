@@ -62,7 +62,7 @@ export async function authorNativeLifeRelease() {
 // `observeRuntime` is the DIAGNOSTIC Core observation's pass-through session observer
 // (fixtures/real-lagrange-core-observation.js); everywhere else it is the identity.
 export function createApplicationWitness({release, material, expectedSource, elapsedMs},
-  {observeRuntime = (runtime) => runtime} = {}) {
+  {observeRuntime = (runtime) => runtime, observeBackend = () => {}} = {}) {
   const {projectId, releaseId} = release;
   const bundleRecords = Object.keys(material.bundle.records).length;
   const infrastructureKeys = Object.keys(material.bundle.roots).filter((key) => key.startsWith('infra/')).sort();
@@ -77,12 +77,14 @@ export function createApplicationWitness({release, material, expectedSource, ela
   let testCase = null;
 
   async function attach(backend, label) {
-    const attached = await createRuntime({backend: {instance: new LagrangeBackend({
+    const instance = new LagrangeBackend({
       runtime: observeRuntime(backend.runtime), ownsRuntime: false, namespace: backend.namespace,
       // Core v0.4.4's public error contract, as the lane's own Life mode wires it.
       ApplicationDatabaseError: backend.ApplicationDatabaseError ?? null,
       recoverApplicationCallbackError: backend.recoverApplicationCallbackError ?? null,
-    })}});
+    });
+    observeBackend(label, instance);
+    const attached = await createRuntime({backend: {instance}});
     assertProviderAbsence(attached, label);
     return attached;
   }

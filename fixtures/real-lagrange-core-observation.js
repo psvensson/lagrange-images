@@ -36,7 +36,7 @@ const IMAGE_TABLE_NAMES = Object.freeze(Object.values(LAGRANGE_IMAGE_TABLES));
 const IN_TABLES = IMAGE_TABLE_NAMES.map(() => '?').join(', ');
 // Bounds chosen before the run: each read, the sampling cadence, and every list the summary keeps.
 const LIMIT = Object.freeze({
-  readMs: 4_000, sampleIntervalMs: 1_000, sampleChanges: 40, sampleErrors: 3, failures: 6,
+  readMs: 4_000, sampleIntervalMs: 1_000, sampleChanges: 40, sampleErrors: 3, failures: 60, retriedCalls: 60,
   precedingStatements: 12, text: 160, metadata: 1_500, adminEntry: 1_200, participantsPerPartition: 4,
   participantPartitions: 4, transactions: 6, eventsHead: 20, eventsTail: 40, eventChars: 600, histogram: 25,
 });
@@ -129,6 +129,16 @@ export function publicErrorFields(error) {
   };
 }
 
+// Name, code and the backend contract's conflict fields of what a transaction callback rejected with.
+function describeCallbackError(error) {
+  if (!error || typeof error !== 'object') return {name: null, message: text(error)};
+  const described = {name: error.name ?? null, code: error.code ?? null, message: text(error.message, 300)};
+  for (const field of ['collection', 'key', 'expectedVersion', 'actualVersion', 'stream', 'expectedRevision', 'actualRevision']) {
+    if (error[field] !== undefined) described[field] = cell(error[field]);
+  }
+  return described;
+}
+
 function statementOf(args) {
   const [sql, params] = args;
   const first = Array.isArray(params) ? params[0] : undefined;
@@ -145,6 +155,14 @@ export function createSessionObserver() {
   const failures = [];
   let failuresDropped = 0;
   let inFlight = 0;
+  // ADR 0105 evidence: every public transaction() call of an attached backend that was not settled by
+  // a first committed attempt, with its attempts. `opening` is the Core transaction whose callback is
+  // being entered: the adapter calls its caller's work synchronously there, which links the two.
+  const backends = [];
+  const retriedCalls = [];
+  let retriedCallsDropped = 0;
+  let opening = null;
+  const transactionsByOrdinal = new Map();
   const note = (record) => {
     if (failures.length < LIMIT.failures) failures.push(record);
     else failuresDropped++;
@@ -181,7 +199,21 @@ export function createSessionObserver() {
         const startedAt = performance.now();
         const statements = [];
         let failed = null;
-        return observe(() => database.transaction((transaction, ...more) => work(Object.freeze({
+        // What the adapter's callback rejected with. The re-run guard's UnseenReadError ends an
+        // attempt without ever reaching the caller, so only this shows that it did.
+        let callbackError = null;
+        const enter = (scoped, more) => {
+          const outer = opening;
+          opening = ordinal;
+          try {
+            const answer = work(scoped, ...more);
+            Promise.resolve(answer).catch((error) => { callbackError = describeCallbackError(error); });
+            return answer;
+          } finally {
+            opening = outer;
+          }
+        };
+        return observe(() => database.transaction((transaction, ...more) => enter(Object.freeze({
           query(...args) {
             counts.transactionStatements++;
             statements.push(text(args[0], 80));
@@ -198,18 +230,50 @@ export function createSessionObserver() {
                 error: publicErrorFields(error)});
             });
           },
-        }), ...more), ...rest), (error) => {
+        }), more), ...rest), (error) => {
           counts.failedTransactions++;
-          note({at: new Date().toISOString(), kind: 'explicit transaction() rejected', transaction: ordinal,
+          const record = {at: new Date().toISOString(), kind: 'explicit transaction() rejected', transaction: ordinal,
             statementsIssued: statements.length, failedStatement: failed?.index ?? null,
             sameErrorObjectAsFailedStatement: failed ? failed.error === error : null,
-            elapsedMs: Math.round(performance.now() - startedAt), error: publicErrorFields(error)});
+            elapsedMs: Math.round(performance.now() - startedAt), callbackError, error: publicErrorFields(error)};
+          note(record);
+          transactionsByOrdinal.set(ordinal, record);
         });
       },
     });
   }
 
+  // Pass-through on one attached backend: `put` and `append` go through `this.transaction`, so they
+  // are seen too. The caller's work gets the same arguments, and the caller the same promise.
+  function observeBackend(label, backend) {
+    const transaction = backend.transaction;
+    backends.push({label, backend});
+    backend.transaction = function observedTransaction(work, ...rest) {
+      const startedAt = performance.now();
+      const startedWall = Date.now();
+      const attempts = [];
+      const entered = typeof work === 'function' ? (...args) => {
+        attempts.push({transaction: opening, sinceCallMs: Math.round(performance.now() - startedAt)});
+        return work(...args);
+      } : work;
+      const promise = transaction.call(this, entered, ...rest);
+      const settle = (committed, error) => {
+        if (committed && attempts.length <= 1) return;
+        if (retriedCalls.length >= LIMIT.retriedCalls) { retriedCallsDropped++; return; }
+        retriedCalls.push({backend: label, startedAt: new Date(startedWall).toISOString(),
+          elapsedMs: Math.round(performance.now() - startedAt), committed, attempts,
+          error: committed ? null : {...publicErrorFields(error), ...describeCallbackError(error)}});
+      };
+      promise.then(() => settle(true), (error) => settle(false, error));
+      return promise;
+    };
+  }
+
+  const retryStats = () => backends.map(({label, backend}) => ({backend: label, ...backend.transactionRetryStats()}));
+
   return {
+    observeBackend,
+    retryStats,
     observeRuntime(runtime) {
       return Object.freeze({
         openApplicationDatabase: (options) => observeDatabase(runtime.openApplicationDatabase(options)),
@@ -219,7 +283,15 @@ export function createSessionObserver() {
     },
     summary() {
       return {scope: 'sessions opened by the witness\'s attached Images runtimes (target-image onwards)',
-        counts: {...counts}, inFlight, failures, failuresDropped};
+        counts: {...counts}, inFlight, failures, failuresDropped,
+        retriedCalls: retriedCalls.map((call) => ({...call, attempts: call.attempts.map((attempt) => {
+          const aborted = transactionsByOrdinal.get(attempt.transaction) ?? null;
+          return {...attempt, committed: aborted === null && call.committed, aborted: aborted && {at: aborted.at,
+            elapsedMs: aborted.elapsedMs, statementsIssued: aborted.statementsIssued, failedStatement: aborted.failedStatement,
+            callbackError: aborted.callbackError, code: aborted.error.code, provenance: aborted.error.provenance,
+            transactionOutcome: aborted.error.transactionOutcome, transactionSettlement: aborted.error.transactionSettlement,
+            storageRetrySafe: aborted.error.storageRetrySafe}};
+        })})), retriedCallsDropped, retryStats: retryStats()};
     },
   };
 }
@@ -500,6 +572,8 @@ export function createCoreObservation(settings) {
   const sessions = createSessionObserver();
   let topology = null;
   let published = null;
+  // Wall-clock bounds of each phase, with the adapter's retry counters as the phase ended or failed.
+  const phases = [];
   const topologyFor = (backend, adminPort) => (topology ??= createTopologyObserver({runtime: backend.runtime, adminPort}));
 
   function summarize() {
@@ -507,6 +581,7 @@ export function createCoreObservation(settings) {
       schema: 'images-core-observation/v1',
       scope: 'diagnostic only; reads Core-owned facts and records what Images issued; changes no witness assertion, budget or outcome',
       settings: {...settings, coreLogFiles: ['seed', 'joiner', 'application'].map((role) => coreLogPath(settings, role))},
+      phases,
       sessions: sessions.summary(),
       topology: topology?.summary() ?? null,
       coreLogs: summarizeCoreLogs(settings.directory),
@@ -543,6 +618,7 @@ export function createCoreObservation(settings) {
       }),
     }),
     observeRuntime: sessions.observeRuntime,
+    observeBackend: sessions.observeBackend,
     // Same names, budgets and order; each run only gains bounded reads around it. Before
     // target-image, after it passes, and after any failed phase: a snapshot. During target-image:
     // the sampled timeline. adminPort may be a function: the port is known only after setup.
@@ -554,9 +630,15 @@ export function createCoreObservation(settings) {
           observer.startSampling();
         }
         let value;
+        const phase = {phase: name, startedAt: new Date().toISOString(), endedAt: null, state: 'running'};
+        phases.push(phase);
+        const endPhase = (state) => Object.assign(phase, {state, endedAt: new Date().toISOString(),
+          laneBackendRetries: backend.transactionRetryStats?.() ?? null, witnessBackendRetries: sessions.retryStats()});
         try {
           value = await run(backend);
+          endPhase('passed');
         } catch (error) {
+          endPhase('failed');
           observer.stopSampling();
           await observer.snapshot(`${name} failed`, {failure: true});
           throw error;

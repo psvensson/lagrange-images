@@ -78,7 +78,8 @@ const lifeFixture = proof === 'life' ? await loadSharedLifeFixture() : null;
 // The application witness authors its native Life release on a mock runtime. That work touches no
 // backend, so it runs before any Core process starts and never competes with them for CPU.
 const application = proof === 'application' ? createApplicationWitness(await authorNativeLifeRelease(),
-  coreObservation ? {observeRuntime: coreObservation.observeRuntime} : undefined) : null;
+  coreObservation ? {observeRuntime: coreObservation.observeRuntime, observeBackend: coreObservation.observeBackend}
+    : undefined) : null;
 if (application) mark('release-authored', application.facts.release);
 if (coreObservation) mark('core-observation-enabled', coreObservation.settings);
 let kernelSnapshot = null;

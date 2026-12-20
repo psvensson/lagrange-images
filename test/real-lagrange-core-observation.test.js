@@ -11,6 +11,12 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {LagrangeBackend} from '../src/backend/lagrange-backend.js';
+import {
+  CORE_OUTCOME,
+  CORE_PROVENANCE,
+  CORE_SETTLEMENT,
+  createCoreV044ErrorContract,
+} from './support/backend-transaction-probe.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 import {
   CORE_OBSERVATION_ENV,
@@ -168,5 +174,108 @@ test('the Core log summary lists split, routing and error records and stays boun
     assert.deepEqual([seed.firstKeyEvents.length, seed.lastKeyEvents.length], [20, 40]);
     assert.equal(seed.lastKeyEvents.at(-1).attempt, 199);
     assert.ok(JSON.stringify(seed).length < 60_000, 'bounded summary');
+  });
+});
+
+// ADR 0105 evidence. A scripted Core failure per Core transaction: at the n-th statement, or none.
+function abortingRuntime(sqlite, contract, script) {
+  return {openApplicationDatabase(options) {
+    const database = sqlite.openApplicationDatabase(options);
+    return Object.freeze({
+      query: (...args) => database.query(...args),
+      async transaction(work) {
+        const failAt = script.shift() ?? null;
+        let issued = 0;
+        let callbackError = null;
+        let aborted = false;
+        try {
+          return await database.transaction(async (transaction) => {
+            try {
+              return await work(Object.freeze({query: (...args) => {
+                issued++;
+                if (issued !== failAt) return transaction.query(...args);
+                aborted = true;
+                return Promise.reject(contract.createCoreError('TRANSACTION_CONFLICT', 'scripted', {
+                  operation: 'query', provenance: CORE_PROVENANCE.SQL_STATEMENT}));
+              }}));
+            } catch (error) {
+              callbackError = error;
+              throw error;
+            }
+          });
+        } catch (error) {
+          const settled = {transactionOutcome: CORE_OUTCOME.NOT_COMMITTED,
+            transactionSettlement: CORE_SETTLEMENT.ROLLED_BACK, storageRetrySafe: true, rollbackError: null};
+          if (aborted) throw contract.createCoreError('TRANSACTION_CONFLICT', 'scripted', {
+            operation: 'query', provenance: CORE_PROVENANCE.SQL_STATEMENT, ...settled});
+          throw contract.createCoreError('QUERY_FAILED', 'callback', {operation: 'transaction',
+            provenance: CORE_PROVENANCE.APPLICATION_CALLBACK, ...settled, cause: callbackError,
+            hasCallbackException: true, callbackException: callbackError});
+        }
+      },
+    });
+  }};
+}
+
+test('the observer records each retried call, its attempts, the guard that ended one, and the stats per phase', async () => {
+  await withDirectory(async (directory) => {
+    const observation = createCoreObservation(readCoreObservationSettings({[CORE_OBSERVATION_ENV.directory]: directory}));
+    const sqlite = createSqliteApplicationRuntime();
+    await sqlite.start();
+    const contract = createCoreV044ErrorContract();
+    const script = [];
+    let duringWait = null;
+    try {
+      const backend = new LagrangeBackend({
+        runtime: observation.observeRuntime(abortingRuntime(sqlite, contract, script)), ownsRuntime: false,
+        ApplicationDatabaseError: contract.ApplicationDatabaseError,
+        recoverApplicationCallbackError: contract.recoverApplicationCallbackError,
+        transactionRetryTiming: {now: () => 0, random: () => 0, wait: async () => { await duringWait?.(); }},
+      });
+      observation.observeBackend('witness', backend);
+      await backend.start();
+      const raw = sqlite.openApplicationDatabase();
+      const refused = {runtime: {openApplicationDatabase: () => ({query: async () => { throw new Error('none'); }})}};
+      const [survived, ended] = observation.instrument([
+        {name: 'survived', timeoutMs: 1_000, run: async () => {
+          await backend.put('things', 'calm', {value: 0});
+          script.push(2);
+          assert.equal((await backend.put('things', 'one', {value: 1})).value, 1);
+        }},
+        {name: 'ended', timeoutMs: 1_000, run: async () => {
+          script.push(1);
+          await assert.rejects(backend.put('things', 'two', {value: 2}), {code: 'TRANSACTION_CONFLICT'});
+          script.push(1);
+          await backend.put('things', 'three', {value: 3}, {expectedVersion: 0});
+          script.push(2);
+          duringWait = async () => { await raw.query('UPDATE lagrange_images_records SET version = version + 1'); };
+          await assert.rejects(backend.put('things', 'one', {value: 9}), {name: 'VersionConflictError'});
+        }},
+      ], () => null);
+      await survived.run(refused);
+      await ended.run(refused);
+      await delay(0);
+    } finally {
+      await sqlite.stop();
+    }
+    const {sessions, phases} = observation.publish();
+    const [rerun, unseen, stated, changed] = sessions.retriedCalls;
+    assert.equal(sessions.retriedCalls.length, 4, 'a call settled by its first attempt is not listed');
+    const shape = (call) => ({committed: call.committed, attempts: call.attempts.map(({committed, aborted}) =>
+      (committed ? 'committed' : `${aborted.code}/${aborted.callbackError.name}`))});
+    assert.deepEqual(shape(rerun), {committed: true, attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'committed']});
+    assert.deepEqual(shape(unseen), {committed: false,
+      attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'QUERY_FAILED/UnseenReadError']});
+    assert.equal(unseen.error.code, 'TRANSACTION_CONFLICT', 'the caller is told the first abort, not the guard');
+    assert.deepEqual(shape(stated), {committed: true, attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'committed']});
+    assert.deepEqual(shape(changed), {committed: false,
+      attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'QUERY_FAILED/VersionConflictError']});
+    assert.deepEqual([changed.error.name, changed.error.expectedVersion, changed.error.actualVersion], ['VersionConflictError', 1, 2]);
+    const stats = phases.map(({phase, state, witnessBackendRetries: [{backend, reruns, recovered, abandoned, recentAborts}]}) =>
+      ({phase, state, backend, reruns, recovered, abandoned, aborts: recentAborts.length}));
+    assert.deepEqual(stats, [
+      {phase: 'survived', state: 'passed', backend: 'witness', reruns: 1, recovered: 1, abandoned: 0, aborts: 1},
+      {phase: 'ended', state: 'passed', backend: 'witness', reruns: 4, recovered: 2, abandoned: 2, aborts: 4},
+    ]);
   });
 });
