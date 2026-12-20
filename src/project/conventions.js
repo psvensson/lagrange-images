@@ -1,8 +1,13 @@
-import {AuthorityContext, AuthorityError} from '../authority/authority-service.js';
+import {
+  AuthorityContext,
+  AuthorityError,
+  assertSynchronousRequire,
+  assertSynchronousRequireResult,
+} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {ensureShape} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
-import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlEncode, utf8EncodeStrict} from '../support/portable-bytes.js';
 import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {
   VALUE_KIND,
@@ -1206,20 +1211,38 @@ async function runProjectTests({
 
 // --- Authorized Seams ---
 
-function invokeRequire(require, authority, authorityContext, operation, resource) {
+function assertRequireOrAuthority(require, authority, label) {
   if (typeof require === 'function') {
-    if (require.length >= 2) {
-      require(operation, resource);
-    } else {
-      require({operation, resource});
-    }
+    assertSynchronousRequire(require, label);
     return;
   }
   if (authority && typeof authority.require === 'function') {
-    authority.require(authorityContext, {operation, resource});
+    assertSynchronousRequire(authority.require, label);
     return;
   }
-  throw new TypeError('authorized project convention operation requires a require function or {authority, authorityContext}');
+  throw new TypeError(`${label} requires a require function or {authority, authorityContext}`);
+}
+
+function invokeRequire(require, authority, authorityContext, operation, resource) {
+  const label = 'authorized project convention operation';
+  if (typeof require === 'function') {
+    assertSynchronousRequire(require, label);
+    const result = require.length >= 2
+      ? require(operation, resource)
+      : require({operation, resource});
+    assertSynchronousRequireResult(result, label);
+    return;
+  }
+  if (authority) {
+    const authorityRequire = authority.require;
+    if (typeof authorityRequire === 'function') {
+      assertSynchronousRequire(authorityRequire, label);
+      const result = authorityRequire.call(authority, authorityContext, {operation, resource});
+      assertSynchronousRequireResult(result, label);
+      return;
+    }
+  }
+  throw new TypeError(`${label} requires a require function or {authority, authorityContext}`);
 }
 
 async function authorizedResolveNestedProjectGraph({
@@ -1233,6 +1256,7 @@ async function authorizedResolveNestedProjectGraph({
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(projectId, 'projectId');
+  assertRequireOrAuthority(require, authority, 'authorizedResolveNestedProjectGraph');
   const onReadProject = (targetImageId, targetProjectId) => {
     invokeRequire(
       require,
@@ -1252,7 +1276,8 @@ async function authorizedResolveNestedProjectGraph({
 }
 
 function encodeEntryPart(value, label) {
-  return base64urlEncode(utf8Encode(requiredText(value, label)));
+  // Ill-formed text is refused, never replaced by U+FFFD: the name stays injective (ADR 0108).
+  return base64urlEncode(utf8EncodeStrict(requiredText(value, label), label));
 }
 
 function assertExactEntryKeys(entry, keys) {
@@ -1395,11 +1420,7 @@ async function authorizedRunProjectTests({
       'authorizedRunProjectTests requires an explicit executionAuthority: an issued authority context (it may hold no grants)',
     );
   }
-  if (typeof require !== 'function' && !(authority && typeof authority.require === 'function')) {
-    throw new TypeError(
-      'authorizedRunProjectTests requires a require function or {authority, authorityContext}',
-    );
-  }
+  assertRequireOrAuthority(require, authority, 'authorizedRunProjectTests');
   const demand = (operation, resource) => invokeRequire(require, authority, authorityContext, operation, resource);
   const filterSet = Array.isArray(filterKeys) ? new Set(filterKeys) : null;
 

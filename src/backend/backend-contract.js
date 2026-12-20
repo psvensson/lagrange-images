@@ -50,6 +50,24 @@ class StreamRevisionConflictError extends Error {
   }
 }
 
+// What a rejected transaction establishes is an explicit optional backend capability (ADR 0109):
+// `confirmsNoCommit(error)` answers true only when `error`, as this backend's `transaction()`
+// rejected with it, authoritatively establishes that the transaction committed nothing. A backend
+// without the method, and any other answer, says nothing: the caller must treat the outcome as
+// unknown.
+//
+// `nonCommitSettlement(error)` is an explicit optional refinement alongside `confirmsNoCommit`:
+// it answers one of `PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK` ('rolled-back') or
+// `PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING` ('cleanup-pending') when confirmed, or
+// `null` otherwise. A backend implementing only `confirmsNoCommit(error) => true` leaves the
+// settlement as `PUBLICATION_NON_COMMIT_SETTLEMENT.UNSPECIFIED` ('unspecified'). The two contract
+// conflicts above are refusals in their own right and are decided before non-commit confirmation.
+const PUBLICATION_NON_COMMIT_SETTLEMENT = Object.freeze({
+  ROLLED_BACK: 'rolled-back',
+  CLEANUP_PENDING: 'cleanup-pending',
+  UNSPECIFIED: 'unspecified',
+});
+
 function assertAppendRevision(revision) {
   if (!Number.isSafeInteger(revision) || revision < 0 || revision >= Number.MAX_SAFE_INTEGER) {
     throw new RangeError('expected stream revision must be a non-negative safe integer with room to append');
@@ -85,6 +103,7 @@ function assertBackend(backend) {
 
 export {
   BackendContractError,
+  PUBLICATION_NON_COMMIT_SETTLEMENT,
   REQUIRED_BACKEND_METHODS,
   REQUIRED_TRANSACTION_METHODS,
   VersionConflictError,

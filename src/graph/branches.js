@@ -1,4 +1,4 @@
-import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlEncode, utf8EncodeStrict} from '../support/portable-bytes.js';
 import {integerValue, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {
   objectVersionToken,
@@ -7,7 +7,15 @@ import {
 } from '../object/version-token.js';
 import {ensureShape} from './ensure-records.js';
 import {diffImageRecords, reconstructImageRecordsAtFrontier} from './diff.js';
-import {applyImageMerge, mergeImageRecords, rehomeRecordToImage} from './merge.js';
+import {
+  applyImageMerge,
+  mergeImageRecords,
+  mergePlanEdgeWriteTargets,
+  mergePlanForeignReads,
+  mergePlanRecordsToWrite,
+  mergePlanWorkingDivergence,
+  rehomeRecordToImage,
+} from './merge.js';
 
 const IMAGE_BRANCH_DESCRIPTOR_V1 = 'lagrange-image-branch/v1';
 const BRANCH_HEAD_SHAPE_ID = 'lagrange-branch/head-shape/v1';
@@ -28,6 +36,21 @@ class BranchConflictError extends Error {
     this.branchName = branchName;
     this.currentRevision = currentRevision;
     this.targetRevision = targetRevision;
+  }
+}
+
+// ADR 0109. The working records of the target Image are not the target branch's records: a record
+// was changed after the branch was last advanced, and the merge neither overwrites that change
+// nor takes it into the branch. Not a conflict with another writer: merging again gives the same
+// answer until the working change is committed to the branch (advance it) or undone.
+class BranchDivergenceError extends Error {
+  constructor(message, {branchName = null, branchRevision = null, headRevision = null, divergedIds = []} = {}) {
+    super(message);
+    this.name = 'BranchDivergenceError';
+    this.branchName = branchName;
+    this.branchRevision = branchRevision;
+    this.headRevision = headRevision;
+    this.divergedIds = Object.freeze([...divergedIds]);
   }
 }
 
@@ -57,7 +80,8 @@ function normalizeRevisionNumber(frontierOrRevision, label = 'frontier revision'
 
 function branchObjectId(name) {
   const validName = requiredText(name, 'branch name');
-  return `${BRANCH_OBJECT_PREFIX}${base64urlEncode(utf8Encode(validName))}`;
+  // Strict: two branch names never share one head object (ADR 0108).
+  return `${BRANCH_OBJECT_PREFIX}${base64urlEncode(utf8EncodeStrict(validName, 'branch name'))}`;
 }
 
 function isBranchHeadRecord(record) {
@@ -577,11 +601,25 @@ async function mergeBranches({
   resolutions = {},
   allowConflicts = false,
   apply = true,
+  beforeApply = null,
 } = {}) {
   requiredText(imageId, 'imageId');
   requiredText(sourceBranch, 'sourceBranch');
   requiredText(sourceImageId, 'sourceImageId');
   requiredText(targetBranch, 'targetBranch');
+  if (beforeApply !== null && typeof beforeApply !== 'function') {
+    throw new TypeError('beforeApply must be a function');
+  }
+
+  // The target Image head, read before anything the plan is made from (ADR 0107). In an Image
+  // whose records all reside on its home backend, every write, an advance of one of its branches
+  // included, appends to its history and moves this revision, so comparing it again just before
+  // the first mutation tells whether the target is still the state the plan was made for. A
+  // write to a record that resides on a peer does not move it (bead lagrange-images-7pe2).
+  const observedHead = normalizeRevisionNumber(
+    await images.frontier(imageId),
+    'image head frontier',
+  );
 
   const targetEntry = await getBranch({images, imageId, name: targetBranch});
   if (!targetEntry) {
@@ -659,63 +697,116 @@ async function mergeBranches({
     });
   }
 
-  const headBeforeApply = normalizeRevisionNumber(
-    await images.frontier(imageId),
-    'image head frontier',
-  );
-  const isPureFastForward =
-    sourceImageId === imageId
-    && baseRev === targetRev
-    && sourceRev >= targetRev
-    && headBeforeApply === sourceRev;
+  // From here on the plan is fixed. What is applied is this plan, made from the branch heads and
+  // frontiers read above.
 
-  if (isPureFastForward) {
-    const advanced = await advanceBranch({
+  // The plan was made from the two branch frontiers and is applied to the Image's working
+  // records, which are the records at the Image head. A working change that is on neither branch,
+  // or that the plan does not decide, is refused: not overwritten, and not taken into the branch
+  // by the advance (ADR 0109; the rule is `mergePlanWorkingDivergence`). The branch head records
+  // and their Shape are bookkeeping, left out on every side as they are left out of the plan:
+  // branch movement alone is not divergence.
+  const rawWorkingRecords = await reconstructImageRecordsAtFrontier({images, imageId, frontier: observedHead});
+  const workingRecords = rawWorkingRecords.filter(filterNonBranch);
+  const divergedIds = mergePlanWorkingDivergence(mergePlan, {
+    leftRecords: rawLeftRecords.filter(filterNonBranch),
+    rightRecords: rawRightRecords.filter(filterNonBranch),
+    workingRecords,
+  });
+  if (divergedIds.length > 0) {
+    throw new BranchDivergenceError(
+      `image ${imageId} holds ${divergedIds.length} working record(s) that differ from branch ${targetBranch} and `
+      + `that this merge of ${sourceBranch} would overwrite or leave unmerged (their ids are in divergedIds): `
+      + `advance ${targetBranch} over them or undo them first; where they are earlier work of ${sourceBranch} itself, `
+      + 'state the common ancestor of the two branches with baseBranch or baseFrontier',
+      {branchName: targetBranch, branchRevision: targetRev, headRevision: observedHead, divergedIds},
+    );
+  }
+
+  // Every record of the target Image the apply may write or remove, besides the target branch
+  // head, told to the caller before the first mutation. A throw from `beforeApply` leaves the
+  // target untouched. The removals below use this same list.
+  const writeIds = mergePlanRecordsToWrite(mergePlan).map((record) => record.id);
+  const removeIds = [...mergePlan.removedIds];
+  // And every record of ANOTHER Image those writes make the Image service read to validate them
+  // (bead lagrange-images-36l5): a merged or resolved record may name its Shape, a dependency, a
+  // parent, its code or its environment in a third Image.
+  const foreignReads = mergePlanForeignReads(mergePlan, imageId);
+  // And every non-fresh target of a newly introduced or position-moved reference written by this
+  // merge against ALL live records at `observedHead` (including branch heads and
+  // `BRANCH_HEAD_SHAPE_ID`, so a caller-supplied resolution naming a pre-existing branch record
+  // can never classify it as freshly created; bead lagrange-images-rm0h).
+  const edgeWriteTargets = mergePlanEdgeWriteTargets(mergePlan, imageId, rawWorkingRecords);
+  if (beforeApply !== null) {
+    await beforeApply(Object.freeze({
+      writeIds: Object.freeze([...writeIds]),
+      removeIds: Object.freeze([...removeIds]),
+      foreignReads: Object.freeze(foreignReads),
+      edgeWriteTargets: Object.freeze(edgeWriteTargets),
+    }));
+  }
+
+  // Still nothing written. A target Image that moved since `observedHead` was read, during
+  // planning or during `beforeApply`, is not the state this plan was made for: refuse before
+  // asking for the publication. The publication below is itself conditional on `observedHead`,
+  // for a writer that gets in after this check.
+  const currentHead = normalizeRevisionNumber(await images.frontier(imageId), 'image head frontier');
+  if (currentHead !== observedHead) {
+    throw new BranchConflictError(
+      `image ${imageId} changed while the merge of ${sourceBranch} into branch ${targetBranch} was prepared`,
+      {branchName: targetBranch, currentRevision: currentHead, targetRevision: observedHead},
+    );
+  }
+
+  // ONE publication (ADR 0109): the plan's record writes, its removals and the advance of the
+  // target branch are committed together at `observedHead`, or nothing is. The branch head is
+  // replaced only from the version read for the plan, and records the frontier the Image has
+  // once the record changes are published. A merge that changes no record is the same
+  // publication with the advance alone; there is no separate fast-forward path.
+  const targetHeadId = branchObjectId(targetBranch);
+  let applied;
+  try {
+    applied = await applyImageMerge({
       images,
-      imageId,
-      name: targetBranch,
-      toFrontier: {imageId, revision: sourceRev},
-    });
-    return Object.freeze({
-      clean: true,
-      fastForward: true,
-      applied: true,
-      sourceBranch: sourceEntry.descriptor,
-      targetBranch: advanced.descriptor,
+      targetImageId: imageId,
       mergePlan,
-      conflicts: mergePlan.conflicts,
+      allowConflicts,
+      expectedFrontier: observedHead,
+      removeIds,
+      finalChange: (revision) => ({
+        update: {
+          kind: 'object',
+          ...buildBranchRecordPayload({
+            imageId,
+            name: targetBranch,
+            revision,
+            parentRevision: targetRev,
+            description: targetEntry.descriptor.description,
+          }),
+        },
+        expectedVersion: parseObjectVersionToken(targetEntry.versionToken, imageId, targetHeadId),
+      }),
     });
+  } catch (error) {
+    // The backend's conflicts carry its collection, key and versions: translated, never attached.
+    // Matched by name (docs/domain-agent-rules.md). A confirmed non-commit and an unknown outcome
+    // are not conflicts and are not translated: each reaches the caller as itself, and an unknown
+    // outcome must never be taken for a refusal.
+    if (error?.name === 'VersionConflictError' || error?.name === 'StreamRevisionConflictError') {
+      throw new BranchConflictError(
+        `image ${imageId} changed while the merge of ${sourceBranch} into branch ${targetBranch} was published; nothing was written`,
+        {branchName: targetBranch, targetRevision: observedHead},
+      );
+    }
+    throw error;
   }
-
-  await applyImageMerge({
-    images,
-    targetImageId: imageId,
-    mergePlan,
-    allowConflicts,
-  });
-
-  if (mergePlan.removedIds.length > 0 && typeof images.sweepRecords === 'function') {
-    await images.sweepRecords(imageId, [...mergePlan.removedIds]);
-  }
-
-  const postMergeFrontier = normalizeRevisionNumber(
-    await images.frontier(imageId),
-    'post-merge frontier',
-  );
-  const advanced = await advanceBranch({
-    images,
-    imageId,
-    name: targetBranch,
-    toFrontier: postMergeFrontier,
-    allowNonFastForward: true,
-  });
 
   return Object.freeze({
     clean: mergePlan.clean,
     fastForward: false,
     applied: true,
     sourceBranch: sourceEntry.descriptor,
-    targetBranch: advanced.descriptor,
+    targetBranch: branchDescriptorFromRecord(applied.finalRecord, imageId, targetBranch),
     mergePlan,
     conflicts: mergePlan.conflicts,
   });
@@ -724,6 +815,7 @@ async function mergeBranches({
 export {
   BRANCH_HEAD_SHAPE_ID,
   BranchConflictError,
+  BranchDivergenceError,
   IMAGE_BRANCH_DESCRIPTOR_V1,
   advanceBranch,
   branchObjectId,

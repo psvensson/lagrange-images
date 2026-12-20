@@ -5,6 +5,7 @@ import {createNodeCryptoProvider} from '../src/support/node-crypto-provider.js';
 import * as portable from '../src/portable-runtime.js';
 import * as nodeRuntime from '../src/runtime.js';
 import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION} from '../src/authority/object-resource.js';
+import {countedIds, countingCrypto, managedUpgradeGrants} from './support/managed-upgrade-grants.js';
 
 const {
   createPortableRuntime,
@@ -115,6 +116,21 @@ test('portable-runtime exposes identical collaborative owner functions as runtim
       `${fnName} must be the exact same owner function on both roots`,
     );
   }
+  // ADR 0109: a portable host tells the answers of a merge apart by the owners' own classes.
+  for (const name of [
+    'BranchConflictError', 'BranchDivergenceError',
+    'RecordPublicationNotCommittedError', 'RecordPublicationOutcomeUnknownError',
+  ]) {
+    assert.equal(typeof portable[name], 'function', `${name} must be exported`);
+    assert.equal(portable[name], nodeRuntime[name], `${name} must be the exact same class on both roots`);
+    assert.ok(portable[name].prototype instanceof Error, `${name} is an error class`);
+  }
+  assert.equal(portable.PUBLICATION_NON_COMMIT_SETTLEMENT, nodeRuntime.PUBLICATION_NON_COMMIT_SETTLEMENT);
+  assert.deepEqual(portable.PUBLICATION_NON_COMMIT_SETTLEMENT, {
+    ROLLED_BACK: 'rolled-back',
+    CLEANUP_PENDING: 'cleanup-pending',
+    UNSPECIFIED: 'unspecified',
+  });
   // ADR 0104: a portable host names Project test execution grants with the owner's vocabulary.
   assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, 'project-test/execute');
   assert.equal(portable.PROJECT_TEST_EXECUTE_OPERATION, nodeRuntime.PROJECT_TEST_EXECUTE_OPERATION);
@@ -544,17 +560,16 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
       contentIdentity: matV2.contentIdentity,
     });
 
+    // ADR 0113: the upgrade demands every record it reads and writes. The deployer chooses the
+    // new record ids through the crypto provider, so its grants can name them.
     const upgradeGrant = authority.issue({
       principal: 'deployer',
-      grants: [
-        {
-          operation: OBJECT_WRITE_OPERATION,
-          resource: objectResource(
-            targetImageId,
-            portable.installationHeadObjectId('collab-app'),
-          ),
-        },
-      ],
+      grants: await managedUpgradeGrants({
+        images,
+        targetImageId,
+        projectId: 'collab-app',
+        newRecordIds: countedIds('collab-upgrade', 16),
+      }),
     });
     const upgradeResult = await authorizedUpgradeManagedProjectRelease({
       images,
@@ -563,6 +578,7 @@ test('END-TO-END: portable runtime supports Project notes, work items, in-image 
       material: materialV2,
       authority,
       authorityContext: upgradeGrant,
+      crypto: countingCrypto('collab-upgrade'),
     });
     assert.equal(upgradeResult.upgraded, true);
     assert.ok(upgradeResult.reusedMemberKeys.includes('doc-a'));

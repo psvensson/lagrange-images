@@ -1,6 +1,7 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
 import {objectRef, textValue} from '../value/index.js';
 import {assertBlockApplicationReceiver} from '../execution/block-application.js';
+import {invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {objectVersionToken} from '../object/version-token.js';
 import {
@@ -179,7 +180,11 @@ function createImageVersionedProjectionBindingV1Executor() {
       // The image comes from the binding, never the caller.
       const imageId = code.imageId;
 
-      require({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)});
+      invokeRequireSynchronously(
+        require,
+        {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)},
+        IMAGE_VERSIONED_PROJECTION_BINDING_V1,
+      );
 
       // Read once. Both halves of the returned pair come from this single record, so the token
       // always describes the state the value was taken from.

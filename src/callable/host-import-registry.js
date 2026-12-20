@@ -9,7 +9,11 @@
 // containment rule between ActivationExecutor and executors extends unchanged to host
 // implementations.
 
-import {AuthorityError} from '../authority/authority-service.js';
+import {
+  AuthorityError,
+  assertSynchronousRequire,
+  invokeRequireSynchronously,
+} from '../authority/authority-service.js';
 
 class UndeclaredHostImportError extends TypeError {
   constructor(specifier) {
@@ -89,16 +93,22 @@ function normalizePolicy(options = {}, label = 'host import policy') {
 }
 
 function buildAttenuatedRequire(specifier, baseRequire, policies) {
+  const label = `host import ${specifier}`;
   const activePolicies = policies.filter(
     (p) => p && (p.allowedOperations !== null || p.allowedResources !== null || p.attenuateDemand !== null),
   );
-  if (activePolicies.length === 0) return baseRequire;
+  if (activePolicies.length === 0) {
+    return (demand) => {
+      invokeRequireSynchronously(baseRequire, demand, label);
+    };
+  }
 
   return (demand) => {
     if (!demand || typeof demand !== 'object' || Array.isArray(demand)
       || typeof demand.operation !== 'string' || demand.operation.length === 0
       || typeof demand.resource !== 'string' || demand.resource.length === 0) {
-      return baseRequire(demand);
+      invokeRequireSynchronously(baseRequire, demand, label);
+      return;
     }
     for (const policy of activePolicies) {
       if (policy.allowedOperations !== null && !policy.allowedOperations.has(demand.operation)) {
@@ -120,7 +130,7 @@ function buildAttenuatedRequire(specifier, baseRequire, policies) {
         );
       }
     }
-    return baseRequire(demand);
+    invokeRequireSynchronously(baseRequire, demand, label);
   };
 }
 
@@ -179,7 +189,7 @@ class ComponentHostImportRegistry {
     const provider = typeof entry === 'function' ? entry : entry.provider;
     const registeredPolicy = typeof entry === 'function' ? normalizePolicy() : entry.policy;
     const callPolicy = normalizePolicy(callOptions, `host import call policy for ${id}`);
-    if (typeof require !== 'function') throw new TypeError('host import providers require a require(demand) function');
+    assertSynchronousRequire(require, 'host import providers');
     const scopedRequire = buildAttenuatedRequire(id, require, [registeredPolicy, callPolicy]);
     // Awaited so a provider may resolve its own configuration; `require` is still the only
     // authority-facing thing that crosses.

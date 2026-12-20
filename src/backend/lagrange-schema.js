@@ -1,4 +1,4 @@
-import {bytesToHex, utf8Encode} from '../support/portable-bytes.js';
+import {bytesToHex, utf8EncodeStrict} from '../support/portable-bytes.js';
 const LAGRANGE_IMAGE_TABLES = Object.freeze({
   images: 'lagrange_images_images',
   records: 'lagrange_images_records',
@@ -51,8 +51,10 @@ function assertStorageName(value, label) {
   return value;
 }
 
+// Strict: an ill-formed name is refused, never replaced by U+FFFD, so two storage names never
+// address one row or one stream (ADR 0108).
 function encodePart(value, label) {
-  return bytesToHex(utf8Encode(assertStorageName(value, label)));
+  return bytesToHex(utf8EncodeStrict(assertStorageName(value, label), label));
 }
 
 function imageIdFrom(name, suffix) {

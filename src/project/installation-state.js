@@ -1,8 +1,8 @@
 import {ensureShape} from '../graph/ensure-records.js';
 import {SHAPE_INDEXED} from '../object/model.js';
-import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {canonicalizeValue, isObjectRef, objectRef, textValue} from '../value/index.js';
 import {PROJECT_INSTALLATION_V1, normalizeProjectInstallation} from './model.js';
+import {assertUnreservedAllocatedRecordId, createCanonicalRecordAllocator} from './object-demands.js';
 
 // Durable ProjectInstallation/v1 storage translation (ADR 0076 Decisions 3, 4,
 // 9, 10 and 12). These are ordinary target-Image Shapes and Objects. The stable
@@ -80,8 +80,24 @@ function requireImages(images, methods) {
   return images;
 }
 
+const INSTALLATION_ID_PREFIX = 'lagrange-project-installation/';
+
 function installationHeadObjectId(projectId) {
-  return `lagrange-project-installation/${requiredText(projectId, 'projectId')}/head`;
+  return `${INSTALLATION_ID_PREFIX}${requiredText(projectId, 'projectId')}/head`;
+}
+
+// True iff `objectId` lies in the installation-owned reserved identity namespace
+// (`lagrange-project-installation/...`, covering deterministic heads and installation Shapes).
+function isInstallationOwnedObjectId(objectId) {
+  return typeof objectId === 'string' && objectId.startsWith(INSTALLATION_ID_PREFIX);
+}
+
+function assertAllocatedInstallationRecordId(id, label) {
+  assertUnreservedAllocatedRecordId(id, label);
+  if (isInstallationOwnedObjectId(id)) {
+    throw new TypeError(`${label} must not allocate into the installation-owned identity namespace`);
+  }
+  return id;
 }
 
 // Admission goes through the ONE Shape ensure owner (graph/ensure-records.js); this translator
@@ -96,9 +112,17 @@ async function ensureOneShape(images, targetImageId, expected) {
   });
 }
 
-async function ensureInstallationShapes({images, targetImageId} = {}) {
+// `beforeRead`, when given, is told the three Shape records before any of them is read
+// (ADR 0113). A throw from it reads nothing.
+async function ensureInstallationShapes({images, targetImageId, beforeRead = null} = {}) {
   requireImages(images, ['getRecord', 'putShape']);
   requiredText(targetImageId, 'targetImageId');
+  if (beforeRead !== null && typeof beforeRead !== 'function') {
+    throw new TypeError('beforeRead must be a function');
+  }
+  if (beforeRead !== null) {
+    beforeRead(INSTALLATION_SHAPES.map((shape) => ({imageId: targetImageId, objectId: shape.id})));
+  }
   for (const shape of INSTALLATION_SHAPES) {
     // eslint-disable-next-line no-await-in-loop
     await ensureOneShape(images, targetImageId, shape);
@@ -120,14 +144,11 @@ function deepFreeze(value) {
 
 function materializeInstallationSnapshotRecords({installation, provenance = null, crypto} = {}) {
   const normalized = normalizeProjectInstallation(installation);
-  const activeCrypto = crypto ?? getDefaultCryptoProvider();
-  if (!activeCrypto || typeof activeCrypto.uuid !== 'function') {
-    throw new TypeError('crypto must provide uuid');
-  }
+  const allocator = createCanonicalRecordAllocator({crypto, label: 'installation record id'});
 
   const memberRecords = normalized.members.map((member) => ({
     kind: 'object',
-    id: requiredText(activeCrypto.uuid(), 'member record id'),
+    id: assertAllocatedInstallationRecordId(allocator.mintUuid(), 'member record id'),
     shape: objectRef(normalized.targetImageId, PROJECT_INSTALLATION_MEMBER_SHAPE_ID),
     slots: {
       [SLOT.memberKey]: textValue(member.key),
@@ -137,7 +158,7 @@ function materializeInstallationSnapshotRecords({installation, provenance = null
       [SLOT.target]: member.target,
     },
   }));
-  const snapshotId = requiredText(activeCrypto.uuid(), 'snapshot record id');
+  const snapshotId = assertAllocatedInstallationRecordId(allocator.mintUuid(), 'snapshot record id');
   const snapshot = {
     kind: 'object',
     id: snapshotId,
@@ -227,10 +248,20 @@ function requireStoredRef(value, label, targetImageId) {
   return normalized;
 }
 
-async function readManagedProjectInstallationState({images, targetImageId, projectId} = {}) {
+// `beforeReachedRead`, when given, is told which records the head leads to, a round at a time and
+// before any record of that round is read: the snapshot, then every member record (ADR 0113). A
+// throw from it reads nothing further. The head is the caller's own entry point: the caller knows
+// its id (`installationHeadObjectId`) and decides about reading it before calling.
+async function readManagedProjectInstallationState({images, targetImageId, projectId, beforeReachedRead = null} = {}) {
   requireImages(images, ['getRecord']);
   requiredText(targetImageId, 'targetImageId');
   requiredText(projectId, 'projectId');
+  if (beforeReachedRead !== null && typeof beforeReachedRead !== 'function') {
+    throw new TypeError('beforeReachedRead must be a function');
+  }
+  const reached = (objectIds) => {
+    if (beforeReachedRead !== null) beforeReachedRead(objectIds.map((objectId) => ({imageId: targetImageId, objectId})));
+  };
 
   const headId = installationHeadObjectId(projectId);
   const head = await images.getRecord(targetImageId, headId);
@@ -246,6 +277,7 @@ async function readManagedProjectInstallationState({images, targetImageId, proje
   if (headProjectId !== projectId) fail('head projectId does not match its stable head key');
   const snapshotRef = requireStoredRef(head.slots[SLOT.snapshot], 'head snapshot ref', targetImageId);
 
+  reached([snapshotRef.objectId]);
   const snapshot = await images.getRecord(targetImageId, snapshotRef.objectId);
   if (!snapshot) fail(`Project installation snapshot is missing: ${snapshotRef.objectId}`);
   requireStoredObject(snapshot, {
@@ -259,9 +291,11 @@ async function readManagedProjectInstallationState({images, targetImageId, proje
   if (snapshotProjectId !== headProjectId) fail('snapshot projectId does not match the stable head projectId');
   const releaseId = requireStoredText(snapshot.slots[SLOT.releaseId], 'snapshot releaseId');
 
+  const memberRefs = snapshot.indexed.map((storedRef, index) =>
+    requireStoredRef(storedRef, `snapshot member ref ${index}`, targetImageId));
+  reached(memberRefs.map((memberRef) => memberRef.objectId));
   const members = [];
-  for (const [index, storedRef] of snapshot.indexed.entries()) {
-    const memberRef = requireStoredRef(storedRef, `snapshot member ref ${index}`, targetImageId);
+  for (const [index, memberRef] of memberRefs.entries()) {
     // eslint-disable-next-line no-await-in-loop
     const member = await images.getRecord(targetImageId, memberRef.objectId);
     if (!member) fail(`Project installation member is missing: ${memberRef.objectId}`);
@@ -340,6 +374,7 @@ export {
   ProjectInstallationStateError,
   ensureInstallationShapes,
   installationHeadObjectId,
+  isInstallationOwnedObjectId,
   listManagedProjectInstallations,
   materializeInstallationRecords,
   materializeInstallationSnapshotRecords,

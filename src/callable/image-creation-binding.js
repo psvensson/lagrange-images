@@ -3,6 +3,7 @@ import {isTransientObjectId} from '../value/transient-ref.js';
 import {SHAPE_INDEXED} from '../object/model.js';
 import {objectRef, pinnedRef, textValue} from '../value/index.js';
 import {assertBlockApplicationReceiver} from '../execution/block-application.js';
+import {invokeRequireSynchronously} from '../authority/authority-service.js';
 import {objectResource} from '../authority/object-resource.js';
 import {objectVersionToken} from '../object/version-token.js';
 import {
@@ -278,7 +279,11 @@ function buildIndexedPart(imageId, listValue, field, edge, types, require) {
     const label = `indexed field ${field.name}[${index}]`;
     if (edge) {
       const parsed = parseEdgeTarget(imageId, element, label);
-      require({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)});
+      invokeRequireSynchronously(
+        require,
+        {operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)},
+        IMAGE_CREATION_BINDING_V1,
+      );
       return parsed;
     }
     return hostLeafToCanonical(element, elementType, label);
@@ -328,7 +333,11 @@ function createImageCreationBindingV1Executor({newObjectId = randomUUID, maxIden
 
       // Authority first: a caller without object/create learns nothing, not even whether the class
       // exists. This is the only grant needed to create with no edges.
-      require({operation: OBJECT_CREATE_OPERATION, resource: objectResource(imageId, classId)});
+      invokeRequireSynchronously(
+        require,
+        {operation: OBJECT_CREATE_OPERATION, resource: objectResource(imageId, classId)},
+        IMAGE_CREATION_BINDING_V1,
+      );
 
       // Then the class read, within the granted scope: naming a wrong id is an existence oracle over
       // ids the caller already supplied, which ADR 0062 §3 accepts.
@@ -377,7 +386,11 @@ function createImageCreationBindingV1Executor({newObjectId = randomUUID, maxIden
           // Parse first, then authorize the canonical TARGET id — for a pinned spelling the raw
           // string is `pin:<id>@<revision>`, and the grant is scoped to the target, not the pin text.
           const parsed = parseEdgeTarget(imageId, value[field.name], `edge field ${field.name}`);
-          require({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)});
+          invokeRequireSynchronously(
+            require,
+            {operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)},
+            IMAGE_CREATION_BINDING_V1,
+          );
           slots[slot] = parsed;
         } else {
           slots[slot] = hostLeafToCanonical(value[field.name], field.type, `field ${field.name}`);

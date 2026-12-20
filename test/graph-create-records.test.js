@@ -214,6 +214,38 @@ test('PREEXISTING-ID COLLISION: expectedVersion:0 conflict aborts the WHOLE batc
   });
 });
 
+test('PREEXISTING-ID COLLISION ON LEXICAL ENVIRONMENT: occupied by another kind or incompatible layout rejects with VersionConflictError', async () => {
+  for (const [label, seedOccupant] of [
+    ['another kind (object)', async (images) => {
+      await images.putShape('img', {id: 'occ-shape', slots: [{id: 'v', name: 'v'}]});
+      await images.putObject('img', {id: 'occupied-env', shape: objectRef('img', 'occ-shape'), slots: {v: integerValue(1)}});
+    }],
+    ['incompatible lexical-environment layout', async (images) => {
+      await images.putLexicalEnvironment('img', {
+        id: 'occupied-env',
+        bindings: {'other-binding': {name: 'other', value: integerValue(9)}},
+      });
+    }],
+  ]) {
+    await withRuntime(async (runtime) => {
+      await runtime.images.createImage({id: 'img'});
+      await seedOccupant(runtime.images);
+      const before = await runtime.images.listRecords('img');
+      const historyBefore = (await historyOf(runtime, 'img')).length;
+      await assert.rejects(
+        runtime.images.createRecords('img', [
+          {kind: 'shape', id: 'fresh-shape', slots: []},
+          {kind: 'lexical-environment', id: 'occupied-env', bindings: {'b-x': {name: 'x', value: integerValue(1)}}},
+        ]),
+        (error) => error?.name === 'VersionConflictError' && error.key === 'occupied-env',
+        `${label}: must reject with VersionConflictError on occupied-env`,
+      );
+      assert.deepEqual(await runtime.images.listRecords('img'), before, `${label}: zero partial records`);
+      assert.equal((await historyOf(runtime, 'img')).length, historyBefore, `${label}: zero new history`);
+    });
+  }
+});
+
 test('INJECTED BACKEND FAILURE: fail after a transaction-local put -> zero new records/events outside the tx', async () => {
   await withRuntime(async (runtime) => {
     await runtime.images.createImage({id: 'img'});

@@ -1,6 +1,8 @@
 import {objectResource} from '../authority/object-resource.js';
 import {isObjectRef, objectRef} from '../value/index.js';
-import {base64urlDecode, base64urlEncode, utf8DecodeLossy, utf8Encode} from '../support/portable-bytes.js';
+import {
+  base64urlDecode, base64urlEncode, isWellFormedText, utf8DecodeStrict, utf8EncodeStrict,
+} from '../support/portable-bytes.js';
 
 // Opaque optimistic-concurrency token for a native Smalltalk METHOD POSITION (bead
 // lagrange-images-qax, Object Environment E3).
@@ -49,6 +51,11 @@ function requiredText(value, label) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new SmalltalkMethodPositionTokenError(`${label} must be a non-empty string`);
   }
+  // An id or selector that cannot be named (ADR 0108) is this owner's input error, not a raw
+  // TypeError from the resource encoder.
+  if (!isWellFormedText(value)) {
+    throw new SmalltalkMethodPositionTokenError(`${label} must be well-formed Unicode text`);
+  }
   return value;
 }
 
@@ -84,7 +91,7 @@ function positionScope(imageId, classRef, selector) {
     );
   }
   return `${objectResource(imageId, classRef.objectId)}`
-    + `.${base64urlEncode(utf8Encode(requiredText(selector, 'method position selector')))}`;
+    + `.${base64urlEncode(utf8EncodeStrict(requiredText(selector, 'method position selector'), 'method position selector'))}`;
 }
 
 // The observed half: the immutable current revision the caller read, named the same injective way.
@@ -123,8 +130,8 @@ function parseSmalltalkMethodPositionToken(token, {imageId, classRef, selector} 
   let observed;
   try {
     const [image, object] = parts[2].split(OBSERVED_SEPARATOR);
-    const decodedImage = utf8DecodeLossy(base64urlDecode(image));
-    const decodedObject = utf8DecodeLossy(base64urlDecode(object));
+    const decodedImage = utf8DecodeStrict(base64urlDecode(image));
+    const decodedObject = utf8DecodeStrict(base64urlDecode(object));
     observed = Object.freeze({imageId: decodedImage, objectId: decodedObject});
   } catch {
     throw new SmalltalkMethodPositionTokenError(`malformed ${SMALLTALK_METHOD_POSITION_TOKEN_V0} token`);

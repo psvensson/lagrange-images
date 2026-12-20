@@ -2,6 +2,7 @@ import {uuid as randomUUID} from '../support/default-crypto.js';
 import {SHAPE_INDEXED} from '../object/model.js';
 import {objectRef, textValue} from '../value/index.js';
 import {assertBlockApplicationReceiver} from '../execution/block-application.js';
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {objectResource} from '../authority/object-resource.js';
 import {objectVersionToken} from '../object/version-token.js';
 import {
@@ -217,6 +218,7 @@ function createImageCreationBatchBindingV1Executor({newObjectId = randomUUID, ma
       if (!Array.isArray(values) || values.length === 0) {
         throw new TypeError(`${IMAGE_CREATION_BATCH_BINDING_V1} values must be a non-empty list`);
       }
+      assertSynchronousRequire(require, IMAGE_CREATION_BATCH_BINDING_V1);
 
       // Parse local names first: collect every member's `name` and reject duplicates. Names are
       // batch-global; a name collision across different classes is still a duplicate.
@@ -252,7 +254,11 @@ function createImageCreationBatchBindingV1Executor({newObjectId = randomUUID, ma
         }
 
         // Per-class require: object/create on this member's own class.
-        require({operation: OBJECT_CREATE_OPERATION, resource: objectResource(imageId, classId)});
+        invokeRequireSynchronously(
+          require,
+          {operation: OBJECT_CREATE_OPERATION, resource: objectResource(imageId, classId)},
+          IMAGE_CREATION_BATCH_BINDING_V1,
+        );
 
         // Then the class read, within the granted scope.
         const classRecord = await images.getObject(imageId, classId);
@@ -328,7 +334,11 @@ function createImageCreationBatchBindingV1Executor({newObjectId = randomUUID, ma
                   return null; // placeholder, substituted in Phase B
                 }
                 const parsed = parseEdgeTarget(imageId, element, label);
-                require({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)});
+                invokeRequireSynchronously(
+                  require,
+                  {operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)},
+                  IMAGE_CREATION_BATCH_BINDING_V1,
+                );
                 return parsed;
               }
               return hostLeafToCanonical(element, elementType, label);
@@ -350,7 +360,11 @@ function createImageCreationBatchBindingV1Executor({newObjectId = randomUUID, ma
               slots[slot] = null; // placeholder, substituted in Phase B
             } else {
               const parsed = parseEdgeTarget(imageId, text, `edge field ${field.name}`);
-              require({operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)});
+              invokeRequireSynchronously(
+                require,
+                {operation: OBJECT_EDGE_WRITE_OPERATION, resource: objectResource(imageId, parsed.objectId)},
+                IMAGE_CREATION_BATCH_BINDING_V1,
+              );
               slots[slot] = parsed;
             }
           } else {

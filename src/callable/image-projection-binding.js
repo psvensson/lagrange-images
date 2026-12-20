@@ -1,6 +1,7 @@
 import {uuid as randomUUID} from '../support/default-crypto.js';
 import {canonicalizeValue, isReference, objectRef, textValue} from '../value/index.js';
 import {assertBlockApplicationReceiver} from '../execution/block-application.js';
+import {invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {
   CALLABLE_INTERFACE_DEPENDENCY_ROLE,
@@ -291,7 +292,11 @@ function createImageProjectionBindingV1Executor() {
 
       // Whole-object authority, checked before a single slot is read. The field mapping is
       // projection policy and narrows nothing: object/read authorizes the object itself.
-      require({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)});
+      invokeRequireSynchronously(
+        require,
+        {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, objectId)},
+        IMAGE_PROJECTION_BINDING_V1,
+      );
 
       const object = await images.getObject(imageId, objectId);
       if (!object) throw new TypeError(`projected object not found: ${imageId}/${objectId}`);

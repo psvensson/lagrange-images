@@ -12,6 +12,9 @@ import {
   PROJECT_FILE_PROJECTION_DIFF_V1,
   PROJECT_FILE_PROJECTION_MANIFEST_V1,
   PROJECT_FILE_PROJECTION_V1,
+  PROJECT_MATERIALIZE_OPERATION,
+  PROJECT_MEMBER_SHAPE_ID,
+  PROJECT_SHAPE_ID,
   ProjectFileProjectionError,
   addProjectMember,
   authorizedExportProjectFileProjection,
@@ -27,6 +30,8 @@ import {
   normalizeGitDependencySpec,
   objectRef,
   objectResource,
+  projectMaterializeResource,
+  projectMemberObjectId,
   projectObjectId,
   readProjectDescriptor,
   readProjectFileProjectionFromDirectory,
@@ -378,14 +383,34 @@ test('authorizedExportProjectFileProjection and authorizedImportProjectFileProje
       /AuthorityError|not authorized/i,
     );
 
-    // Granting read on Project object AND member targets allows export
+    // The Project and its member targets alone do not allow export: the targets' dependency
+    // closure and the object's Shape are records of their own (bead lagrange-images-vhr2).
+    const targetGrants = [
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', projectObjectId(projectId))},
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'st-counter-src')},
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-math-asd')},
+      {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'settings-obj')},
+    ];
+    await assert.rejects(
+      authorizedExportProjectFileProjection({
+        authority: runtime.authority,
+        authorityContext: runtime.authority.issue({principal: 'targets-only', grants: targetGrants}),
+        images: runtime.images,
+        imageId: 'auth-img',
+        projectId,
+      }),
+      {name: 'AuthorityError'},
+    );
+
+    // Granting read on the Project object, the member targets AND every record they reference
+    // allows export
     const readCtx = runtime.authority.issue({
       principal: 'exporter',
       grants: [
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', projectObjectId(projectId))},
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'st-counter-src')},
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-math-asd')},
-        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'settings-obj')},
+        ...targetGrants,
+        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-math-src')},
+        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'cl-utils-src')},
+        {operation: OBJECT_READ_OPERATION, resource: objectResource('auth-img', 'settings-shape')},
       ],
     });
     const exported = await authorizedExportProjectFileProjection({
@@ -410,10 +435,71 @@ test('authorizedExportProjectFileProjection and authorizedImportProjectFileProje
       /AuthorityError|not authorized/i,
     );
 
+    // A grant on the Project object is authority over that object only (ADR 0110, bead
+    // lagrange-images-wnxa): read and write on it do not admit creating the records the files
+    // name. The import is refused before anything is written.
+    const dst = (operation, objectId) => ({operation, resource: objectResource('auth-dst', objectId)});
+    const projectGrants = [
+      dst(OBJECT_READ_OPERATION, projectObjectId(projectId)),
+      dst(OBJECT_WRITE_OPERATION, projectObjectId(projectId)),
+    ];
+    await assert.rejects(
+      authorizedImportProjectFileProjection({
+        authority: runtime.authority,
+        authorityContext: runtime.authority.issue({principal: 'project-only', grants: projectGrants}),
+        images: runtime.images,
+        imageId: 'auth-dst',
+        files: exported.files,
+      }),
+      {name: 'AuthorityError'},
+    );
+    assert.deepEqual(await runtime.images.listRecords('auth-dst'), [], 'a refused import wrote nothing');
+
+    // The import reads the record at every id its files name, and writes every record it creates:
+    // the member targets and their closures, the member records its keys name (which the Project
+    // does not link yet), and, in an Image that holds no Project yet, the Project representation's
+    // own Shapes and marker.
+    const namedByFiles = [
+      'st-counter-src', 'cl-utils-src', 'cl-math-src', 'cl-math-asd', 'settings-shape', 'settings-obj',
+      ...['code/counter.st', 'system/math-lib', 'config/settings'].map((key) => projectMemberObjectId(projectId, key)),
+    ];
+    const projectRepresentation = [
+      PROJECT_SHAPE_ID,
+      PROJECT_MEMBER_SHAPE_ID,
+      'lagrange-project/none-shape/v1',
+      'lagrange-project/none/v1',
+    ];
+    const materialize = (kind, options) => ({
+      operation: PROJECT_MATERIALIZE_OPERATION,
+      resource: projectMaterializeResource('auth-dst', projectId, kind, options),
+    });
+    const writeGrantsWithoutMaterialize = [
+      ...projectGrants,
+      ...namedByFiles.flatMap((id) => [dst(OBJECT_READ_OPERATION, id), dst(OBJECT_WRITE_OPERATION, id)]),
+      ...projectRepresentation.map((id) => dst(OBJECT_WRITE_OPERATION, id)),
+    ];
+    // Object read/write grants alone do not admit materializing fresh records (ADR 0110).
+    await assert.rejects(
+      authorizedImportProjectFileProjection({
+        authority: runtime.authority,
+        authorityContext: runtime.authority.issue({principal: 'no-materialize', grants: writeGrantsWithoutMaterialize}),
+        images: runtime.images,
+        imageId: 'auth-dst',
+        files: exported.files,
+      }),
+      {name: 'AuthorityError'},
+    );
+    assert.deepEqual(await runtime.images.listRecords('auth-dst'), [], 'missing project/materialize wrote nothing');
+
     const writeCtx = runtime.authority.issue({
       principal: 'importer',
       grants: [
-        {operation: OBJECT_WRITE_OPERATION, resource: objectResource('auth-dst', projectObjectId(projectId))},
+        ...writeGrantsWithoutMaterialize,
+        materialize('shape'),
+        materialize('object'),
+        materialize('code-artifact', {representation: 'smalltalk-source/v1'}),
+        materialize('code-artifact', {representation: 'common-lisp/source-v0'}),
+        materialize('code-artifact', {representation: 'common-lisp/system-v0'}),
       ],
     });
     const imported = await authorizedImportProjectFileProjection({

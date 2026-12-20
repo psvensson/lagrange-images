@@ -159,9 +159,78 @@ function createAuthorityService() {
   });
 }
 
+// Synchronous, void-returning `require(demand)` admission contract (bead lagrange-images-kgip).
+//
+// Every authorized seam invokes `require` synchronously:
+//   - normal return of `undefined` (`result === undefined`) means admitted;
+//   - a synchronous throw means refused;
+//   - ANY other return value (`result !== undefined`) is invalid and refused synchronously with
+//     `ErrorClass` (`TypeError` by default).
+//
+// This single rule closes async functions, sync/async generator functions, and functions returning
+// a Promise, generator, iterator, custom thenable, or any other non-`undefined` value:
+//   - `assertSynchronousRequire` rejects non-functions and `AsyncFunction`, `GeneratorFunction`,
+//     and `AsyncGeneratorFunction` upfront (catching them immediately even on zero-demand inputs).
+//   - `assertSynchronousRequireResult` accepts ONLY `result === undefined`. If `result` is an
+//     unmodified genuine native `Promise` (`Object.getPrototypeOf(result) === Promise.prototype`
+//     with no own `then` or `constructor`), it attaches a no-op rejection handler via
+//     `Promise.prototype.then.call` so Node does not terminate with `UnhandledPromiseRejection`,
+//     without ever invoking arbitrary user-defined `.then` methods, then throws synchronously.
+//   - `invokeRequireSynchronously` composes both around a single `require(demand)` call and always
+//     returns `undefined`.
+const ASYNC_OR_GENERATOR_FUNCTION_TAGS = new Set([
+  '[object AsyncFunction]',
+  '[object GeneratorFunction]',
+  '[object AsyncGeneratorFunction]',
+]);
+
+function assertSynchronousRequire(require, label = 'authority check', {ErrorClass = TypeError} = {}) {
+  if (typeof require !== 'function') {
+    throw new ErrorClass(`${label} requires a require(demand) authority-check function`);
+  }
+  const tag = Object.prototype.toString.call(require);
+  if (ASYNC_OR_GENERATOR_FUNCTION_TAGS.has(tag)) {
+    throw new ErrorClass(
+      `${label} require(demand) must be a synchronous non-generator function`,
+    );
+  }
+  return require;
+}
+
+function assertSynchronousRequireResult(result, label = 'authority check', {ErrorClass = TypeError} = {}) {
+  if (result === undefined) return;
+  // Safely mark ONLY an unmodified genuine native Promise handled so refusing synchronously does
+  // not leak an UnhandledPromiseRejection, without ever executing arbitrary thenable `.then` code.
+  if (
+    result !== null
+    && typeof result === 'object'
+    && Object.getPrototypeOf(result) === Promise.prototype
+    && !Object.hasOwn(result, 'then')
+    && !Object.hasOwn(result, 'constructor')
+  ) {
+    try {
+      Promise.prototype.then.call(result, () => {}, () => {});
+    } catch {
+      // Refused unconditionally below.
+    }
+  }
+  throw new ErrorClass(
+    `${label} require(demand) must be synchronous and return undefined`,
+  );
+}
+
+function invokeRequireSynchronously(require, demand, label = 'authority check', options = undefined) {
+  assertSynchronousRequire(require, label, options);
+  const result = require(demand);
+  assertSynchronousRequireResult(result, label, options);
+}
+
 export {
   AUTHORITY_GRANT_ALGEBRA_V0,
   AuthorityContext,
   AuthorityError,
+  assertSynchronousRequire,
+  assertSynchronousRequireResult,
   createAuthorityService,
+  invokeRequireSynchronously,
 };

@@ -1,4 +1,4 @@
-import {base64urlEncode, utf8Encode} from '../support/portable-bytes.js';
+import {base64urlEncode, utf8EncodeStrict} from '../support/portable-bytes.js';
 import {isObjectRef} from '../value/index.js';
 
 // Public authority vocabulary for reading the CURRENT native Smalltalk method at one logical
@@ -20,8 +20,9 @@ function requiredText(value, label) {
   return value;
 }
 
-function encodePart(value) {
-  return base64urlEncode(utf8Encode(value));
+// Ill-formed text is refused, never replaced by U+FFFD: the name stays injective (ADR 0108).
+function encodePart(value, label) {
+  return base64urlEncode(utf8EncodeStrict(value, label));
 }
 
 function smalltalkMethodPositionResource(imageId, classRef, selector) {
@@ -30,9 +31,9 @@ function smalltalkMethodPositionResource(imageId, classRef, selector) {
     throw new TypeError(`method position resource classRef must be an unpinned object ref in ${localImageId}`);
   }
   return [
-    encodePart(localImageId),
-    encodePart(requiredText(classRef.objectId, 'method position resource class objectId')),
-    encodePart(requiredText(selector, 'method position resource selector')),
+    encodePart(localImageId, 'method position resource imageId'),
+    encodePart(requiredText(classRef.objectId, 'method position resource class objectId'), 'method position resource class objectId'),
+    encodePart(requiredText(selector, 'method position resource selector'), 'method position resource selector'),
   ].join(PART_SEPARATOR);
 }
 

@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {
   OBJECT_READ_OPERATION,
   OBJECT_WRITE_OPERATION,
@@ -473,16 +474,22 @@ function createLagrangeRustHostBindings({
   const creatableMap = new Map(Object.entries(creatableShapes ?? {}));
   const callableMap = new Map(Object.entries(callableTargets ?? {}));
 
-  hostRegistry.register(LAGRANGE_HOST_IMAGE_READ_SPECIFIER, async ({require}) => ({
+  hostRegistry.register(LAGRANGE_HOST_IMAGE_READ_SPECIFIER, async ({require}) => {
+    assertSynchronousRequire(require, 'Lagrange Rust host image read binding');
+    return {
     async readSlot(alias, slotName) {
       const objectId = readableMap.get(requiredText(alias, 'readable object alias'));
       if (!objectId) {
         throw new TypeError(`undeclared readable object alias: ${alias}`);
       }
-      require({
-        operation: OBJECT_READ_OPERATION,
-        resource: objectResource(boundImageId, objectId),
-      });
+      invokeRequireSynchronously(
+        require,
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(boundImageId, objectId),
+        },
+        'Lagrange Rust host image read binding',
+      );
       const object = await images.getObject(boundImageId, objectId);
       if (!object) {
         throw new TypeError(`readable object not found: ${boundImageId}/${objectId}`);
@@ -498,29 +505,40 @@ function createLagrangeRustHostBindings({
       if (!objectId) {
         throw new TypeError(`undeclared readable object alias: ${alias}`);
       }
-      require({
-        operation: OBJECT_READ_OPERATION,
-        resource: objectResource(boundImageId, objectId),
-      });
+      invokeRequireSynchronously(
+        require,
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(boundImageId, objectId),
+        },
+        'Lagrange Rust host image read binding',
+      );
       const object = await images.getObject(boundImageId, objectId);
       if (!object) {
         throw new TypeError(`readable object not found: ${boundImageId}/${objectId}`);
       }
       return objectVersionToken(boundImageId, objectId, object._version);
     },
-  }));
+  };
+  });
 
-  hostRegistry.register(LAGRANGE_HOST_IMAGE_MUTATE_SPECIFIER, async ({require}) => ({
+  hostRegistry.register(LAGRANGE_HOST_IMAGE_MUTATE_SPECIFIER, async ({require}) => {
+    assertSynchronousRequire(require, 'Lagrange Rust host image mutate binding');
+    return {
     async writeSlot(alias, slotName, rawValue, expectedVersionToken) {
       const objectId = mutableMap.get(requiredText(alias, 'mutable object alias'));
       if (!objectId) {
         throw new TypeError(`undeclared mutable object alias: ${alias}`);
       }
       const expectedVersion = parseObjectVersionToken(expectedVersionToken, boundImageId, objectId);
-      require({
-        operation: OBJECT_WRITE_OPERATION,
-        resource: objectResource(boundImageId, objectId),
-      });
+      invokeRequireSynchronously(
+        require,
+        {
+          operation: OBJECT_WRITE_OPERATION,
+          resource: objectResource(boundImageId, objectId),
+        },
+        'Lagrange Rust host image mutate binding',
+      );
       const current = await images.getObject(boundImageId, objectId);
       if (!current) {
         throw new TypeError(`mutable object not found: ${boundImageId}/${objectId}`);
@@ -547,9 +565,12 @@ function createLagrangeRustHostBindings({
       );
       return objectVersionToken(boundImageId, objectId, updated._version);
     },
-  }));
+  };
+  });
 
-  hostRegistry.register(LAGRANGE_HOST_IMAGE_CREATE_SPECIFIER, async ({require}) => ({
+  hostRegistry.register(LAGRANGE_HOST_IMAGE_CREATE_SPECIFIER, async ({require}) => {
+    assertSynchronousRequire(require, 'Lagrange Rust host image create binding');
+    return {
     async createInstance(shapeAlias, slotEntries = {}) {
       const spec = creatableMap.get(requiredText(shapeAlias, 'creatable shape alias'));
       if (!spec || typeof spec !== 'object') {
@@ -557,10 +578,14 @@ function createLagrangeRustHostBindings({
       }
       const shapeId = requiredText(spec.shapeId, `creatable shape ${shapeAlias} shapeId`);
       const authTargetId = spec.classId ?? shapeId;
-      require({
-        operation: OBJECT_CREATE_OPERATION,
-        resource: objectResource(boundImageId, authTargetId),
-      });
+      invokeRequireSynchronously(
+        require,
+        {
+          operation: OBJECT_CREATE_OPERATION,
+          resource: objectResource(boundImageId, authTargetId),
+        },
+        'Lagrange Rust host image create binding',
+      );
       const shape = await images.getShape(boundImageId, shapeId);
       if (!shape) {
         throw new TypeError(`creatable shape not found: ${boundImageId}/${shapeId}`);
@@ -593,9 +618,12 @@ function createLagrangeRustHostBindings({
         versionToken: objectVersionToken(boundImageId, created.id, created._version),
       });
     },
-  }));
+  };
+  });
 
-  hostRegistry.register(LAGRANGE_HOST_IMAGE_OBSERVE_SPECIFIER, async ({require}) => ({
+  hostRegistry.register(LAGRANGE_HOST_IMAGE_OBSERVE_SPECIFIER, async ({require}) => {
+    assertSynchronousRequire(require, 'Lagrange Rust host image observe binding');
+    return {
     async observe(aliases = []) {
       if (!Array.isArray(aliases)) {
         throw new TypeError('observe aliases must be an array');
@@ -606,10 +634,14 @@ function createLagrangeRustHostBindings({
         if (!objectId) {
           throw new TypeError(`undeclared readable object alias: ${alias}`);
         }
-        require({
-          operation: OBJECT_READ_OPERATION,
-          resource: objectResource(boundImageId, objectId),
-        });
+        invokeRequireSynchronously(
+          require,
+          {
+            operation: OBJECT_READ_OPERATION,
+            resource: objectResource(boundImageId, objectId),
+          },
+          'Lagrange Rust host image observe binding',
+        );
         const object = await images.getObject(boundImageId, objectId);
         if (!object) {
           throw new TypeError(`observed object not found: ${boundImageId}/${objectId}`);
@@ -622,9 +654,12 @@ function createLagrangeRustHostBindings({
       }
       return Object.freeze(observations);
     },
-  }));
+  };
+  });
 
-  hostRegistry.register(LAGRANGE_HOST_CALLABLE_DISPATCH_SPECIFIER, async ({require}) => ({
+  hostRegistry.register(LAGRANGE_HOST_CALLABLE_DISPATCH_SPECIFIER, async ({require}) => {
+    assertSynchronousRequire(require, 'Lagrange Rust host callable dispatch binding');
+    return {
     async invokeCallable(targetAlias, rawArgs = []) {
       const target = callableMap.get(requiredText(targetAlias, 'callable target alias'));
       if (!target || typeof target !== 'object') {
@@ -637,17 +672,22 @@ function createLagrangeRustHostBindings({
       if (typeof target.invoke !== 'function') {
         throw new TypeError(`callable target ${targetAlias} requires an invoke(args) function`);
       }
-      require({
-        operation: OBJECT_READ_OPERATION,
-        resource: objectResource(blockRef.imageId, blockRef.objectId),
-      });
+      invokeRequireSynchronously(
+        require,
+        {
+          operation: OBJECT_READ_OPERATION,
+          resource: objectResource(blockRef.imageId, blockRef.objectId),
+        },
+        'Lagrange Rust host callable dispatch binding',
+      );
       const canonicalArgs = Array.isArray(rawArgs)
         ? rawArgs.map((arg) => hostValueToCanonical(arg))
         : [];
       const result = await target.invoke(canonicalArgs);
       return canonicalToHostPrimitive(result);
     },
-  }));
+  };
+  });
 
   return hostRegistry;
 }

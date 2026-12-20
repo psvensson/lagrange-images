@@ -1,5 +1,5 @@
 import {assertWasmFunctionArtifactAnyVersion, functionModuleRef, resolveFunctionContract} from './function-contract.js';
-import {canonicalizeValue, isReference} from '../value/index.js';
+import {canonicalizeValue, isReferenceLike} from '../value/index.js';
 import {ValueHandleArena, WASM_IMPORT_MODULE, WASM_VALUE_HANDLE_ABI_V1} from './abi.js';
 import {readCellThrough, writeCellThrough} from './cell-access.js';
 import {WasmModuleCache} from './module-cache.js';
@@ -49,7 +49,7 @@ function normalizeIndexList(value, limit, label) {
 // Defence in depth: general metadata normalization already rejects object references, but this is
 // an invariant of the ABI reader and the new one should not be laxer than the frozen one.
 function assertNonReferenceMessage(message, index) {
-  if (isReference(message)) throw new TypeError(`WASM send site ${index} message must not hide a graph reference`);
+  if (isReferenceLike(message)) throw new TypeError(`WASM send site ${index} message must not hide a graph reference`);
   return message;
 }
 

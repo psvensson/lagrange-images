@@ -1,3 +1,4 @@
+import {requireWellFormedText} from '../support/portable-bytes.js';
 import {TupleSet} from '../support/tuple-map.js';
 import {
   canonicalizeValue,
@@ -11,6 +12,11 @@ function requiredText(value, label) {
     throw new TypeError(`${label} must be a non-empty string`);
   }
   return value;
+}
+
+// A record's id and Image id are identifiers (ADR 0108): non-empty, well-formed Unicode text.
+function requiredIdentifier(value, label) {
+  return requireWellFormedText(requiredText(value, label), label);
 }
 
 function exactKeys(value, expected, label) {
@@ -93,8 +99,8 @@ function createCodeArtifactRecord({
   metadata = {},
   updatedAt = null,
 }) {
-  const recordId = requiredText(id, 'code artifact id');
-  const recordImageId = requiredText(imageId, 'code artifact imageId');
+  const recordId = requiredIdentifier(id, 'code artifact id');
+  const recordImageId = requiredIdentifier(imageId, 'code artifact imageId');
   return Object.freeze({
     kind: 'code-artifact',
     id: recordId,
@@ -162,8 +168,8 @@ function createLexicalEnvironmentRecord({
   metadata = {},
   updatedAt = null,
 }) {
-  const recordId = requiredText(id, 'lexical environment id');
-  const recordImageId = requiredText(imageId, 'lexical environment imageId');
+  const recordId = requiredIdentifier(id, 'lexical environment id');
+  const recordImageId = requiredIdentifier(imageId, 'lexical environment imageId');
   const normalizedParent = parent === null ? null : normalizeObjectRef(parent, 'lexical environment parent');
   if (normalizedParent && normalizedParent.imageId === recordImageId && normalizedParent.objectId === recordId) {
     throw new TypeError('lexical environment cannot be its own parent');
@@ -214,8 +220,8 @@ function createBlockRecord({
 }) {
   return Object.freeze({
     kind: 'block',
-    id: requiredText(id, 'block id'),
-    imageId: requiredText(imageId, 'block imageId'),
+    id: requiredIdentifier(id, 'block id'),
+    imageId: requiredIdentifier(imageId, 'block imageId'),
     code: normalizeObjectRef(code, 'block code'),
     environment: environment === null ? null : normalizeObjectRef(environment, 'block environment'),
     metadata: normalizeMetadata(metadata, 'block metadata'),

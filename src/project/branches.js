@@ -1,4 +1,12 @@
-import {OBJECT_READ_OPERATION, OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
+import {assertSynchronousRequire, assertSynchronousRequireResult} from '../authority/authority-service.js';
+import {
+  IMAGE_HISTORY_READ_OPERATION,
+  OBJECT_READ_OPERATION,
+  OBJECT_WRITE_OPERATION,
+  imageResource,
+  objectResource,
+} from '../authority/object-resource.js';
+import {OBJECT_EDGE_WRITE_OPERATION} from '../callable/image-creation-binding.js';
 import {
   advanceBranch,
   branchObjectId,
@@ -8,13 +16,21 @@ import {
   mergeBranches,
 } from '../graph/branches.js';
 import {reconstructImageRecordsAtFrontier} from '../graph/diff.js';
-import {rehomeRecordToImage} from '../graph/merge.js';
+import {sanitizePublicationFailureError} from '../image/graph-image-service.js';
 import {parseObjectVersionToken} from '../object/version-token.js';
-import {isObjectRef} from '../value/index.js';
+import {isObjectRef, objectRef} from '../value/index.js';
 import {diffProjectDescriptors} from './diff.js';
 import {mergeProjectDescriptors} from './merge.js';
 import {normalizeProjectDescriptor} from './model.js';
-import {PROJECT_SHAPE_ID, projectObjectId} from './working-state.js';
+import {requireObjectsInCanonicalOrder} from './object-demands.js';
+import {
+  PROJECT_MEMBER_SHAPE_ID,
+  PROJECT_SHAPE_ID,
+  isProjectMemberObjectId,
+  projectMemberKeyIsUnambiguous,
+  projectMemberObjectId,
+  projectObjectId,
+} from './working-state.js';
 
 const PROJECT_NONE_ID = 'lagrange-project/none/v1';
 
@@ -30,17 +46,35 @@ function compareText(a, b) {
 }
 
 function requireAuthorityCallback(require) {
-  if (typeof require !== 'function') {
-    throw new TypeError('require must be an authority check function');
-  }
-  return require;
+  return assertSynchronousRequire(require, 'authorized branch operation');
 }
 
 function invokeRequire(require, operation, resource) {
-  if (require.length >= 2) {
-    return require(operation, resource);
+  assertSynchronousRequire(require, 'authorized branch operation');
+  const result = require.length >= 2
+    ? require(operation, resource)
+    : require({operation, resource});
+  assertSynchronousRequireResult(result, 'authorized branch operation');
+}
+
+// Each distinct (imageId, objectId) once, in canonical order, through the one structured-demand
+// owner. Ids are never joined into a key: no separator is safe (bead lagrange-images-jx0h).
+function requireObjects(require, operation, identities) {
+  requireObjectsInCanonicalOrder(
+    (demand) => invokeRequire(require, demand.operation, demand.resource),
+    operation,
+    identities,
+  );
+}
+
+// A branch-head grant names the branch descriptor only. Reconstructing an Image at a frontier
+// reads the Image's head revision and its whole event history, so it needs `image-history/read`
+// on that Image, demanded before either is read (ADR 0107). Each distinct Image once, in raw id
+// order; whole ids are compared, nothing is joined.
+function requireImageHistories(require, imageIds) {
+  for (const imageId of [...new Set(imageIds)].sort(compareText)) {
+    invokeRequire(require, IMAGE_HISTORY_READ_OPERATION, imageResource(imageId));
   }
-  return require({operation, resource});
 }
 
 function normalizeRevisionNumber(frontierOrRevision, label = 'frontier revision') {
@@ -74,26 +108,52 @@ function assembleProjectDescriptorFromRecords(records, projectId) {
     throw new TypeError(`durable Project not found at requested frontier: ${idRef}`);
   }
   const memberRefs = Array.isArray(project.indexed) ? project.indexed : [];
+  for (const ref of memberRefs) {
+    if (
+      !isObjectRef(ref)
+      || (typeof project.imageId === 'string' && ref.imageId !== project.imageId)
+      || !isProjectMemberObjectId(projectId, ref.objectId)
+    ) {
+      throw new TypeError(`durable Project ${projectId} indexed linkage contains a non-member or foreign reference`);
+    }
+  }
   const members = [];
+  const memberEntries = [];
   for (const ref of memberRefs) {
     const member = byId.get(ref.objectId);
     if (!member) {
       throw new TypeError(`durable Project member not found at requested frontier: ${ref.objectId}`);
     }
+    if (
+      !isObjectRef(member.shape)
+      || member.shape.objectId !== PROJECT_MEMBER_SHAPE_ID
+      || member.slots?.['project-member-key']?.kind !== 'text'
+      || member.slots?.['project-member-role']?.kind !== 'text'
+    ) {
+      throw new TypeError(`durable Project member ${ref.objectId} is not the expected Project member representation`);
+    }
+    const key = member.slots['project-member-key'].value;
     members.push({
-      key: member.slots['project-member-key'].value,
+      key,
       role: member.slots['project-member-role'].value,
       target: member.slots['project-member-target'],
     });
+    memberEntries.push({ref, key});
   }
   const namespace = project.slots['project-namespace'];
-  return normalizeProjectDescriptor({
+  const descriptor = normalizeProjectDescriptor({
     format: 'lagrange-project/v1',
     projectId: project.slots['project-id'].value,
     name: project.slots['project-name'].value,
     namespace: isObjectRef(namespace) && namespace.objectId !== PROJECT_NONE_ID ? namespace : null,
     members,
   });
+  for (const {ref, key} of memberEntries) {
+    if (!projectMemberKeyIsUnambiguous(projectId, key) || projectMemberObjectId(projectId, key) !== ref.objectId) {
+      throw new TypeError(`durable Project member ${ref.objectId} key does not match its derived member object id`);
+    }
+  }
+  return descriptor;
 }
 
 async function authorizedCreateBranch({
@@ -189,6 +249,26 @@ async function authorizedAdvanceBranch({
   });
 }
 
+function rehomeProjectDescriptorToImage(descriptor, fromImageId, targetImageId) {
+  if (!fromImageId || !targetImageId || fromImageId === targetImageId) {
+    return descriptor;
+  }
+  const rehomeRef = (ref) => (
+    isObjectRef(ref) && ref.imageId === fromImageId ? objectRef(targetImageId, ref.objectId) : ref
+  );
+  return normalizeProjectDescriptor({
+    format: descriptor.format,
+    projectId: descriptor.projectId,
+    name: descriptor.name,
+    namespace: descriptor.namespace ? rehomeRef(descriptor.namespace) : null,
+    members: descriptor.members.map((member) => ({
+      key: member.key,
+      role: member.role,
+      target: rehomeRef(member.target),
+    })),
+  });
+}
+
 async function diffProjectBranches({
   images,
   imageId,
@@ -225,13 +305,14 @@ async function diffProjectBranches({
     }),
   ]);
 
-  const rightRecords =
-    rightImageId !== imageId
-      ? rawRightRecords.map((rec) => rehomeRecordToImage(rec, rightImageId, imageId))
-      : rawRightRecords;
-
   const leftDescriptor = assembleProjectDescriptorFromRecords(leftRecords, projectId);
-  const rightDescriptor = assembleProjectDescriptorFromRecords(rightRecords, projectId);
+  // Assemble BEFORE rehoming so a planted cross-Image member ref in `rightImageId`
+  // is refused against `rightImageId` rather than masked by rehoming to `imageId`.
+  const assembledRightDescriptor = assembleProjectDescriptorFromRecords(rawRightRecords, projectId);
+  const rightDescriptor =
+    rightImageId !== imageId
+      ? rehomeProjectDescriptorToImage(assembledRightDescriptor, rightImageId, imageId)
+      : assembledRightDescriptor;
   const diff = diffProjectDescriptors(leftDescriptor, rightDescriptor);
 
   const memberChanges = [
@@ -341,21 +422,11 @@ async function authorizedDiffBranches({
   requiredText(targetImageId, 'targetImageId');
   requireAuthorityCallback(require);
 
-  const demands = [
+  requireObjects(require, OBJECT_READ_OPERATION, [
     {imageId, objectId: branchObjectId(baseBranch)},
     {imageId: targetImageId, objectId: branchObjectId(targetBranch)},
-  ].sort((a, b) => {
-    const c = compareText(a.imageId, b.imageId);
-    return c !== 0 ? c : compareText(a.objectId, b.objectId);
-  });
-
-  const seen = new Set();
-  for (const d of demands) {
-    const key = `${d.imageId}\0${d.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    invokeRequire(require, OBJECT_READ_OPERATION, objectResource(d.imageId, d.objectId));
-  }
+  ]);
+  requireImageHistories(require, [imageId, targetImageId]);
 
   return await diffBranches({
     images,
@@ -388,39 +459,59 @@ async function authorizedMergeBranches({
   requiredText(targetBranch, 'targetBranch');
   requireAuthorityCallback(require);
 
-  const readDemands = [
+  // Before any read: every branch head the merge reads (the base branch only when no explicit
+  // base frontier replaces it), then the history of both Images. The base, whether a branch or a
+  // historical frontier, is reconstructed from the target Image's history.
+  requireObjects(require, OBJECT_READ_OPERATION, [
     {imageId: sourceImageId, objectId: branchObjectId(sourceBranch)},
     {imageId, objectId: branchObjectId(targetBranch)},
-    ...(baseBranch ? [{imageId, objectId: branchObjectId(baseBranch)}] : []),
-  ].sort((a, b) => {
-    const c = compareText(a.imageId, b.imageId);
-    return c !== 0 ? c : compareText(a.objectId, b.objectId);
-  });
-
-  const seen = new Set();
-  for (const d of readDemands) {
-    const key = `${d.imageId}\0${d.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    invokeRequire(require, OBJECT_READ_OPERATION, objectResource(d.imageId, d.objectId));
-  }
+    ...(baseFrontier === null && baseBranch !== null ? [{imageId, objectId: branchObjectId(baseBranch)}] : []),
+  ]);
+  requireImageHistories(require, [imageId, sourceImageId]);
 
   if (apply) {
     invokeRequire(require, OBJECT_WRITE_OPERATION, objectResource(imageId, branchObjectId(targetBranch)));
   }
 
-  return await mergeBranches({
-    images,
-    imageId,
-    baseFrontier,
-    baseBranch,
-    sourceBranch,
-    sourceImageId,
-    targetBranch,
-    resolutions,
-    allowConflicts,
-    apply,
-  });
+  // Before the first mutation: every target record the plan may write or remove. The graph owner
+  // lists them for the plan it is about to apply and applies that plan and no other, so a branch
+  // that advances meanwhile cannot add a write that was not demanded.
+  // The histories demanded above cover every read inside the two Images. A written record that
+  // names its Shape, a dependency, a parent, its code or its environment in a THIRD Image makes
+  // the write read that record too, so it is demanded first: one refusal, whatever that Image
+  // holds, and nothing read from it (bead lagrange-images-36l5).
+  // Every new or position-moved edge to a record not freshly created in this same atomic
+  // publication needs `object/edge-write` on its target before the first mutation (bead
+  // lagrange-images-rm0h).
+  const authorizeWrites = ({writeIds, removeIds, foreignReads, edgeWriteTargets}) => {
+    requireObjects(require, OBJECT_READ_OPERATION, foreignReads);
+    requireObjects(
+      require,
+      OBJECT_WRITE_OPERATION,
+      [...writeIds, ...removeIds].map((objectId) => ({imageId, objectId})),
+    );
+    requireObjects(require, OBJECT_EDGE_WRITE_OPERATION, edgeWriteTargets);
+  };
+
+  try {
+    return await mergeBranches({
+      images,
+      imageId,
+      baseFrontier,
+      baseBranch,
+      sourceBranch,
+      sourceImageId,
+      targetBranch,
+      resolutions,
+      allowConflicts,
+      apply,
+      beforeApply: authorizeWrites,
+    });
+  } catch (error) {
+    // Strip backend-derived `cause` across the authorized seam via the publication error owner
+    // (ADR 0109 + Core v0.4.4 amendment), preserving closed fields including `settlement`.
+    throw sanitizePublicationFailureError(error);
+  }
 }
 
 async function authorizedDiffProjectBranches({
@@ -442,23 +533,13 @@ async function authorizedDiffProjectBranches({
   requiredText(rightImageId, 'rightImageId');
   requireAuthorityCallback(require);
 
-  const demands = [
+  requireObjects(require, OBJECT_READ_OPERATION, [
     {imageId, objectId: projectObjectId(projectId)},
     {imageId: rightImageId, objectId: projectObjectId(projectId)},
     {imageId, objectId: branchObjectId(leftBranch)},
     {imageId: rightImageId, objectId: branchObjectId(rightBranch)},
-  ].sort((a, b) => {
-    const c = compareText(a.imageId, b.imageId);
-    return c !== 0 ? c : compareText(a.objectId, b.objectId);
-  });
-
-  const seen = new Set();
-  for (const d of demands) {
-    const key = `${d.imageId}\0${d.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    invokeRequire(require, OBJECT_READ_OPERATION, objectResource(d.imageId, d.objectId));
-  }
+  ]);
+  requireImageHistories(require, [imageId, rightImageId]);
 
   return await diffProjectBranches({
     images,

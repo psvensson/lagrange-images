@@ -155,6 +155,8 @@ test('caller-owned input is refused before any demand: no require call, no read'
       ['a bad signal', {manifest: manifest(), signal: {}}],
       ['a bad progress callback', {manifest: manifest(), onProgress: 'yes'}],
       ['no image id', {manifest: manifest(), imageId: ''}],
+      // ADR 0108: an id that cannot be named as a resource is caller input, not a raw TypeError.
+      ['an ill-formed image id', {manifest: manifest(), imageId: 'img\uD800'}],
     ]) {
       const error = await failure(authorizedImportCuisPackage({
         images, compilation: runtime.compilation, imageId: IMAGE, require, ...options,

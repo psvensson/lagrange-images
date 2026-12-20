@@ -1,3 +1,4 @@
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_WRITE_OPERATION, objectResource} from '../authority/object-resource.js';
 import {OBJECT_CREATE_OPERATION} from '../callable/image-creation-binding.js';
 import {
@@ -86,9 +87,11 @@ function assertServices(images, compilation, require) {
   if (!compilation || typeof compilation.compileArtifact !== 'function') {
     throw new SmalltalkImportInputError('authorizedImportCuisPackage requires a compilation service');
   }
-  if (typeof require !== 'function') {
-    throw new SmalltalkImportInputError('authorizedImportCuisPackage requires a require(demand) authority-check function');
-  }
+  assertSynchronousRequire(
+    require,
+    'authorizedImportCuisPackage',
+    {ErrorClass: SmalltalkImportInputError},
+  );
 }
 
 function assertProgressOptions(signal, onProgress) {
@@ -147,7 +150,24 @@ async function authorizedImportCuisPackage({
   const plan = planCuisNativeImport(manifest, scope);
 
   // 2. Authority: every demand, in canonical order, before anything is read.
-  for (const demand of importDemandsFor({imageId, plan})) require(demand);
+  // A class name that cannot be named as a resource (ADR 0108) is the caller's input error.
+  let demands;
+  try {
+    demands = importDemandsFor({imageId, plan});
+  } catch (error) {
+    if (error instanceof TypeError && !(error instanceof SmalltalkImportInputError)) {
+      throw new SmalltalkImportInputError(error.message);
+    }
+    throw error;
+  }
+  for (const demand of demands) {
+    invokeRequireSynchronously(
+      require,
+      demand,
+      'authorizedImportCuisPackage',
+      {ErrorClass: SmalltalkImportInputError},
+    );
+  }
 
   // 3. Progress plumbing: remember what is being admitted so a refusal can name it.
   const admitted = {classes: [], methods: []};

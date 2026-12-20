@@ -1,4 +1,9 @@
-import {VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
+import {
+  PUBLICATION_NON_COMMIT_SETTLEMENT,
+  StreamRevisionConflictError,
+  VersionConflictError,
+  assertAppendRevision,
+} from './backend-contract.js';
 import {utf8DecodeLossy} from '../support/portable-bytes.js';
 import {
   LAGRANGE_IMAGE_SCHEMA,
@@ -51,6 +56,38 @@ function storedEvent(row) {
 
 function assertWork(work) {
   if (typeof work !== 'function') throw new TypeError('backend transaction work must be a function');
+}
+
+function readOwnData(source, property) {
+  if (source === null || typeof source !== 'object') return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(source, property);
+  return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+}
+
+// Authenticate a Core v0.4.4 `ApplicationDatabaseError` exclusively through the
+// public Core exports wired into `LagrangeBackend`:
+//   - genuine instance of `ApplicationDatabaseError`, frozen as Core freezes it;
+//   - Core's public `recoverApplicationCallbackError(error)` accepts its Core
+//     vault branding (any return other than `reason === 'not_core_error'`).
+// Forged plain objects, copied-field clones, prototype-manipulated objects,
+// proxies, and caller-constructed `new ApplicationDatabaseError(...)` all fail
+// Core's private vault check and return `null` here. Zero legacy fallback.
+function inspectCoreError(backend, error) {
+  if (
+    error === null ||
+    typeof error !== 'object' ||
+    typeof backend.ApplicationDatabaseError !== 'function' ||
+    typeof backend.recoverApplicationCallbackError !== 'function' ||
+    !(error instanceof backend.ApplicationDatabaseError) ||
+    !Object.isFrozen(error)
+  ) {
+    return null;
+  }
+  const recovery = backend.recoverApplicationCallbackError(error);
+  if (!recovery || typeof recovery !== 'object') return null;
+  if (recovery.recovered === true) return recovery;
+  if (recovery.recovered === false && recovery.reason !== 'not_core_error') return recovery;
+  return null;
 }
 
 async function selectRecord(database, target) {
@@ -211,12 +248,16 @@ function transactionView(database, isActive) {
 }
 
 class LagrangeBackend {
+  #rejectedTransactionErrors = new WeakSet();
+
   constructor({
     createEmbeddedLagrange,
     configuration = {},
     namespace = 'lagrange-images',
     runtime = null,
     ownsRuntime = true,
+    ApplicationDatabaseError = null,
+    recoverApplicationCallbackError = null,
   } = {}) {
     if (!runtime && typeof createEmbeddedLagrange !== 'function') {
       throw new TypeError('createEmbeddedLagrange must be a function');
@@ -230,6 +271,12 @@ class LagrangeBackend {
     if (!ownsRuntime && !runtime) {
       throw new TypeError('ownsRuntime false requires an existing runtime');
     }
+    if (ApplicationDatabaseError !== null && typeof ApplicationDatabaseError !== 'function') {
+      throw new TypeError('ApplicationDatabaseError must be a constructor function or null');
+    }
+    if (recoverApplicationCallbackError !== null && typeof recoverApplicationCallbackError !== 'function') {
+      throw new TypeError('recoverApplicationCallbackError must be a function or null');
+    }
     this.kind = 'lagrange';
     this.durable = true;
     this.integration = Object.freeze({namespace});
@@ -238,6 +285,8 @@ class LagrangeBackend {
     this.namespace = namespace;
     this.runtime = runtime;
     this.ownsRuntime = ownsRuntime;
+    this.ApplicationDatabaseError = ApplicationDatabaseError;
+    this.recoverApplicationCallbackError = recoverApplicationCallbackError;
     this.database = null;
     this.state = 'created';
   }
@@ -313,6 +362,8 @@ class LagrangeBackend {
     assertWork(work);
     const database = this.assertStarted();
     let callbackConflict;
+    let callbackThrown = null;
+    let hasCallbackThrown = false;
     try {
       return await database.transaction(async (sqlTransaction) => {
         let active = true;
@@ -320,25 +371,81 @@ class LagrangeBackend {
         try {
           return await work(transaction);
         } catch (error) {
-          if (error instanceof StreamRevisionConflictError) callbackConflict = error;
+          hasCallbackThrown = true;
+          callbackThrown = error;
+          if (error instanceof StreamRevisionConflictError || error instanceof VersionConflictError) {
+            callbackConflict = error;
+          }
           throw error;
         } finally {
           active = false;
         }
       });
     } catch (error) {
-      // Core's public ApplicationDatabase transaction wraps a rejected
-      // callback after rollback. Only recover OUR exact conflict instance from
-      // the known successful-rollback envelope, never a lookalike or a
-      // rollback failure / uncertain commit outcome.
-      if (callbackConflict && error?.name === 'ApplicationDatabaseError'
-        && error.code === 'QUERY_FAILED' && error.operation === 'query'
-        && error.deferred === false && error.rollbackError === null
-        && error.cause === callbackConflict) {
+      // Core v0.4.4 public ApplicationDatabase callback-recovery contract:
+      // recover ONLY the exact backend-contract conflict instance (record
+      // version or stream revision) that this transaction's callback rejected
+      // with, and ONLY when Core's public `recoverApplicationCallbackError`
+      // verifies Core branding and completed rollback
+      // (`transactionOutcome === 'not_committed'`,
+      // `transactionSettlement === 'rolled_back'`, `rollbackError === null`).
+      // Never unwrap on `abort_decided_cleanup_pending`, rollback failures,
+      // uncertain commit outcomes, forged errors, or unrelated callback errors,
+      // and never replay the callback automatically. Zero legacy fallback.
+      const recovery = inspectCoreError(this, error);
+      if (callbackConflict && recovery?.recovered === true && recovery.error === callbackConflict) {
         throw callbackConflict;
+      }
+      // Record authentic Core errors that actually rejected this backend's
+      // `database.transaction(...)` call (excluding an error thrown verbatim by
+      // the callback on a non-wrapping runtime), so `nonCommitSettlement` and
+      // `confirmsNoCommit` refuse cross-backend, autocommit `query()`,
+      // extracted `rollbackError`, and unassociated errors.
+      if (recovery !== null && (!hasCallbackThrown || error !== callbackThrown)) {
+        this.#rejectedTransactionErrors.add(error);
       }
       throw error;
     }
+  }
+
+  // Authoritative Core v0.4.4 non-commit settlement classification (ADR 0109
+  // amendment). The adapter is the sole reader of Core's public
+  // `ApplicationDatabaseError` contract, strictly bound to authentic errors
+  // actually rejected by THIS backend's `transaction()`:
+  //   - authentic Core-branded error from `this.transaction()` with
+  //     `transactionOutcome === 'not_committed'`, `storageRetrySafe === true`,
+  //     `transactionSettlement === 'rolled_back'`, and `rollbackError === null`
+  //     -> 'rolled-back';
+  //   - authentic Core-branded error from `this.transaction()` with
+  //     `transactionOutcome === 'not_committed'`, `storageRetrySafe === true`,
+  //     and `transactionSettlement === 'abort_decided_cleanup_pending'`
+  //     -> 'cleanup-pending';
+  //   - everything else (`not_started`, `unresolved`, `committed`,
+  //     `transactionOutcome !== 'not_committed'`, `storageRetrySafe !== true`,
+  //     `provenance === 'ambiguous_outcome'`, errors from another backend /
+  //     autocommit query / extracted `rollbackError` / rethrown callback error,
+  //     unauthenticated/forged/copied/caller-constructed errors, or missing
+  //     Core contract exports) -> null.
+  nonCommitSettlement(error) {
+    if (!this.#rejectedTransactionErrors.has(error)) return null;
+    if (!inspectCoreError(this, error)) return null;
+    if (readOwnData(error, 'transactionOutcome') !== 'not_committed') return null;
+    if (readOwnData(error, 'storageRetrySafe') !== true) return null;
+    if (readOwnData(error, 'provenance') === 'ambiguous_outcome') return null;
+    const settlement = readOwnData(error, 'transactionSettlement');
+    if (settlement === 'rolled_back') {
+      return readOwnData(error, 'rollbackError') === null
+        ? PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK
+        : null;
+    }
+    if (settlement === 'abort_decided_cleanup_pending') {
+      return PUBLICATION_NON_COMMIT_SETTLEMENT.CLEANUP_PENDING;
+    }
+    return null;
+  }
+
+  confirmsNoCommit(error) {
+    return this.nonCommitSettlement(error) !== null;
   }
 }
 

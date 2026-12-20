@@ -1,4 +1,5 @@
-import {canonicalizeValue, isObjectRef, isReference} from '../value/index.js';
+import {requireWellFormedText} from '../support/portable-bytes.js';
+import {canonicalizeValue, isObjectRef, isReferenceLike} from '../value/index.js';
 
 const SHAPE_INDEXED = Object.freeze({
   NONE: 'none',
@@ -14,7 +15,7 @@ function normalizeMetadata(metadata, label = 'metadata') {
       return value;
     }
     if (typeof value !== 'object') throw new TypeError(`${path} must be JSON-compatible metadata`);
-    if (isReference(value)) throw new TypeError(`${path} must not contain object references; graph edges belong in slots`);
+    if (isReferenceLike(value)) throw new TypeError(`${path} must not contain object references; graph edges belong in slots`);
     if (seen.has(value)) throw new TypeError(`${path} must not be cyclic`);
     seen.add(value);
     try {
@@ -36,6 +37,12 @@ function normalizeMetadata(metadata, label = 'metadata') {
 function requiredText(value, label) {
   if (typeof value !== 'string' || value.length === 0) throw new TypeError(`${label} must be a non-empty string`);
   return value;
+}
+
+// A record's id and Image id are identifiers (ADR 0108): non-empty, well-formed Unicode text.
+// Refused here, at construction, so no ill-formed id is ever stored.
+function requiredIdentifier(value, label) {
+  return requireWellFormedText(requiredText(value, label), label);
 }
 
 function normalizeShapeSlots(slots) {
@@ -71,8 +78,8 @@ function createShapeRecord(input) {
   const {id, imageId, slots = [], metadata = {}, updatedAt = null} = input ?? {};
   const record = {
     kind: 'shape',
-    id: requiredText(id, 'shape id'),
-    imageId: requiredText(imageId, 'shape imageId'),
+    id: requiredIdentifier(id, 'shape id'),
+    imageId: requiredIdentifier(imageId, 'shape imageId'),
     slots: normalizeShapeSlots(slots),
     metadata: normalizeMetadata(metadata, 'shape metadata'),
     updatedAt,
@@ -120,8 +127,8 @@ function createObjectRecord(input) {
   const {id, imageId, shape, behavior = null, slots = {}, metadata = {}, updatedAt = null} = input ?? {};
   const record = {
     kind: 'object',
-    id: requiredText(id, 'object id'),
-    imageId: requiredText(imageId, 'object imageId'),
+    id: requiredIdentifier(id, 'object id'),
+    imageId: requiredIdentifier(imageId, 'object imageId'),
     shape: normalizeRef(shape, 'object shape'),
     behavior: behavior === null ? null : normalizeRef(behavior, 'object behavior'),
     slots: normalizeObjectSlots(slots),

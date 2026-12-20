@@ -2,6 +2,7 @@ import {getDefaultCryptoProvider} from '../support/default-crypto.js';
 import {base64urlDecode, base64urlEncode, concatBytes, utf8DecodeLossy, utf8Encode} from '../support/portable-bytes.js';
 import {objectRef, textValue} from '../value/index.js';
 import {assertBlockApplicationReceiver} from '../execution/block-application.js';
+import {assertSynchronousRequire, invokeRequireSynchronously} from '../authority/authority-service.js';
 import {OBJECT_READ_OPERATION, objectResource} from '../authority/object-resource.js';
 import {
   CALLABLE_INTERFACE_DEPENDENCY_ROLE,
@@ -265,6 +266,7 @@ function createImageObservationBindingV1Executor({
       const args = assertCallableInterfaceArguments(descriptor, activation.arguments, descriptor.function);
       const afterCursor = args[0].value;
       if (typeof afterCursor !== 'string') throw new TypeError('observe after-cursor must be a string');
+      assertSynchronousRequire(require, IMAGE_OBSERVATION_BINDING_V1);
       // The image comes from the binding, never the caller.
       const imageId = code.imageId;
 
@@ -287,7 +289,11 @@ function createImageObservationBindingV1Executor({
         // the feed until its own read grant exists (ADR 0070 per-kind mapping).
         if (event.type !== OBJECT_PUT_KIND) continue;
         try {
-          require({operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, event.objectId)});
+          invokeRequireSynchronously(
+            require,
+            {operation: OBJECT_READ_OPERATION, resource: objectResource(imageId, event.objectId)},
+            IMAGE_OBSERVATION_BINDING_V1,
+          );
         } catch (error) {
           // Fail-closed: denied means invisible, and an absent authority context fails the
           // same way — an unreadable object's changes are indistinguishable from no-change.

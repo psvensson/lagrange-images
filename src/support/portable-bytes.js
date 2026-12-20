@@ -32,11 +32,50 @@ function utf8Encode(text) {
   return textEncoder().encode(text);
 }
 
+// Whether `text` is well-formed UTF-16: every surrogate code unit is half of a pair. A lone
+// surrogate has no UTF-8 encoding, and `TextEncoder` replaces it with U+FFFD, so `utf8Encode` is
+// NOT injective over arbitrary JS strings: 'a\uD800' and 'a\uFFFD' encode to the same bytes.
+// Written as a loop because `String.prototype.isWellFormed` is not on every portable host.
+function isWellFormedText(text) {
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1; // the low surrogate of a valid pair
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// THE identifier text rule (ADR 0108, bead lagrange-images-d9ga): text that names something (an
+// Image id, a record id, a ref, a branch name, a part of an authority resource, a storage key)
+// is well-formed Unicode. Whether it must also be non-empty stays with each caller. Ill-formed text is refused here, never replaced, normalized or escaped,
+// so every identity derived by encoding accepted text is collision-free.
+function requireWellFormedText(value, label) {
+  if (typeof value !== 'string') throw new TypeError(`${label} must be text`);
+  if (!isWellFormedText(value)) {
+    throw new TypeError(`${label} must be well-formed Unicode text (it holds a lone surrogate)`);
+  }
+  return value;
+}
+
+// Strict UTF-8 encode: refuses ill-formed text instead of substituting U+FFFD. Over the text it
+// accepts it is injective, and `utf8DecodeStrict` is its exact inverse. Every encoder that
+// derives an IDENTITY from text uses this one; `utf8Encode` remains for content.
+function utf8EncodeStrict(text, label = 'text') {
+  return textEncoder().encode(requireWellFormedText(text, label));
+}
+
 // Strict UTF-8 decode: `fatal: true` refuses malformed sequences instead of
-// substituting U+FFFD, matching the strictness the byte primitives require. A fresh
-// decoder per call because `fatal` is a construction-time option.
+// substituting U+FFFD, matching the strictness the byte primitives require, and
+// `ignoreBOM: true` keeps a leading U+FEFF as the character it is instead of
+// stripping it, so decoding is the exact inverse of `utf8EncodeStrict`. A fresh
+// decoder per call because both are construction-time options.
 function utf8DecodeStrict(bytes) {
-  return new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+  return new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
 }
 
 // Lenient UTF-8 decode (U+FFFD substitution), matching Buffer's default toString.
@@ -156,7 +195,10 @@ export {
   bytesToHex,
   concatBytes,
   hexToBytes,
+  isWellFormedText,
+  requireWellFormedText,
   utf8DecodeLossy,
   utf8DecodeStrict,
   utf8Encode,
+  utf8EncodeStrict,
 };
