@@ -200,7 +200,8 @@ export function createSessionObserver() {
         const statements = [];
         let failed = null;
         // What the adapter's callback rejected with. The re-run guard's UnseenReadError ends an
-        // attempt without ever reaching the caller, so only this shows that it did.
+              // What the adapter's callback rejected with. The rule's UnrepeatableReadError ends a re-run
+        // without reaching the caller, so only this shows that it did.
         let callbackError = null;
         const enter = (scoped, more) => {
           const outer = opening;
@@ -243,6 +244,32 @@ export function createSessionObserver() {
     });
   }
 
+  // What one run of a callback asked of its transaction, in the terms of ADR 0105's rule: puts that
+  // state a version and those that do not, appends, and the callback's own reads. Each call is passed
+  // on with the same arguments and answers the very promise the adapter returned.
+  function observeOperations(transaction, operations) {
+    const observed = {...transaction};
+    for (const [name, method] of Object.entries(transaction)) {
+      if (typeof method !== 'function') continue;
+      observed[name] = (...args) => {
+        const kind = name !== 'put' ? name : `put, version ${args[3]?.expectedVersion === undefined ? 'NOT stated' : 'stated'}`;
+        operations[kind] = (operations[kind] ?? 0) + 1;
+        return method(...args);
+      };
+    }
+    return Object.freeze(observed);
+  }
+
+  // The Images frames above this call. Held as an Error; its text is built only for a listed call.
+  function captureCaller() {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 30;
+    try { return new Error('call site'); } finally { Error.stackTraceLimit = limit; }
+  }
+  const callSite = ({stack}) => String(stack).split('\n').slice(1)
+    .filter((line) => /\/(?:src|fixtures|test)\//.test(line) && !/real-lagrange-core-observation\.js|\/\.integration\//.test(line))
+    .map((line) => line.trim().replace(/^at /, '').replace(/file:\/\/\S*?\/(?=(?:src|fixtures|test)\/)/, ''));
+
   // Pass-through on one attached backend: `put` and `append` go through `this.transaction`, so they
   // are seen too. The caller's work gets the same arguments, and the caller the same promise.
   function observeBackend(label, backend) {
@@ -252,16 +279,18 @@ export function createSessionObserver() {
       const startedAt = performance.now();
       const startedWall = Date.now();
       const attempts = [];
-      const entered = typeof work === 'function' ? (...args) => {
-        attempts.push({transaction: opening, sinceCallMs: Math.round(performance.now() - startedAt)});
-        return work(...args);
+      const caller = captureCaller();
+      const entered = typeof work === 'function' ? (transactionView, ...args) => {
+        const operations = {};
+        attempts.push({transaction: opening, sinceCallMs: Math.round(performance.now() - startedAt), operations});
+        return work(observeOperations(transactionView, operations), ...args);
       } : work;
       const promise = transaction.call(this, entered, ...rest);
       const settle = (committed, error) => {
         if (committed && attempts.length <= 1) return;
         if (retriedCalls.length >= LIMIT.retriedCalls) { retriedCallsDropped++; return; }
         retriedCalls.push({backend: label, startedAt: new Date(startedWall).toISOString(),
-          elapsedMs: Math.round(performance.now() - startedAt), committed, attempts,
+          elapsedMs: Math.round(performance.now() - startedAt), committed, callSite: callSite(caller), attempts,
           error: committed ? null : {...publicErrorFields(error), ...describeCallbackError(error)}});
       };
       promise.then(() => settle(true), (error) => settle(false, error));

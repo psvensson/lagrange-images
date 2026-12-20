@@ -240,16 +240,19 @@ test('the observer records each retried call, its attempts, the guard that ended
         {name: 'survived', timeoutMs: 1_000, run: async () => {
           await backend.put('things', 'calm', {value: 0});
           script.push(2);
-          assert.equal((await backend.put('things', 'one', {value: 1})).value, 1);
+          assert.equal((await backend.put('things', 'one', {value: 1}, {expectedVersion: 0})).value, 1);
         }},
         {name: 'ended', timeoutMs: 1_000, run: async () => {
           script.push(1);
           await assert.rejects(backend.put('things', 'two', {value: 2}), {code: 'TRANSACTION_CONFLICT'});
           script.push(1);
-          await backend.put('things', 'three', {value: 3}, {expectedVersion: 0});
+          await assert.rejects(backend.transaction(async (transaction) => {
+            await transaction.put('things', 'three', {value: 3}, {expectedVersion: 0});
+            return await transaction.get('things', 'one');
+          }), {code: 'TRANSACTION_CONFLICT'});
           script.push(2);
           duringWait = async () => { await raw.query('UPDATE lagrange_images_records SET version = version + 1'); };
-          await assert.rejects(backend.put('things', 'one', {value: 9}), {name: 'VersionConflictError'});
+          await assert.rejects(backend.put('things', 'one', {value: 9}, {expectedVersion: 1}), {name: 'VersionConflictError'});
         }},
       ], () => null);
       await survived.run(refused);
@@ -259,23 +262,26 @@ test('the observer records each retried call, its attempts, the guard that ended
       await sqlite.stop();
     }
     const {sessions, phases} = observation.publish();
-    const [rerun, unseen, stated, changed] = sessions.retriedCalls;
+    const [rerun, unstated, refusedRead, changed] = sessions.retriedCalls;
     assert.equal(sessions.retriedCalls.length, 4, 'a call settled by its first attempt is not listed');
-    const shape = (call) => ({committed: call.committed, attempts: call.attempts.map(({committed, aborted}) =>
-      (committed ? 'committed' : `${aborted.code}/${aborted.callbackError.name}`))});
-    assert.deepEqual(shape(rerun), {committed: true, attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'committed']});
-    assert.deepEqual(shape(unseen), {committed: false,
-      attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'QUERY_FAILED/UnseenReadError']});
-    assert.equal(unseen.error.code, 'TRANSACTION_CONFLICT', 'the caller is told the first abort, not the guard');
-    assert.deepEqual(shape(stated), {committed: true, attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'committed']});
-    assert.deepEqual(shape(changed), {committed: false,
-      attempts: ['TRANSACTION_CONFLICT/ApplicationDatabaseError', 'QUERY_FAILED/VersionConflictError']});
+    const aborted = 'TRANSACTION_CONFLICT/ApplicationDatabaseError';
+    const shape = (call) => ({committed: call.committed, attempts: call.attempts.map(({committed, aborted: abort}) =>
+      (committed ? 'committed' : `${abort.code}/${abort.callbackError.name}`))});
+    assert.deepEqual(shape(rerun), {committed: true, attempts: [aborted, 'committed']});
+    assert.deepEqual(rerun.attempts.map(({operations}) => operations), [{'put, version stated': 1}, {'put, version stated': 1}]);
+    assert.ok(rerun.callSite.some((line) => /test\/real-lagrange-core-observation\.test\.js|LagrangeBackend\.put/.test(line)), rerun.callSite.join('; '));
+    assert.deepEqual(shape(unstated), {committed: false, attempts: [aborted]}, 'a put that states no version is not run again');
+    assert.deepEqual(unstated.attempts[0].operations, {'put, version NOT stated': 1});
+    assert.deepEqual(shape(refusedRead), {committed: false, attempts: [aborted, 'QUERY_FAILED/UnrepeatableReadError']});
+    assert.deepEqual(refusedRead.attempts[1].operations, {'put, version stated': 1, get: 1});
+    assert.equal(refusedRead.error.code, 'TRANSACTION_CONFLICT', 'the caller is told the first abort, not the rule');
+    assert.deepEqual(shape(changed), {committed: false, attempts: [aborted, 'QUERY_FAILED/VersionConflictError']});
     assert.deepEqual([changed.error.name, changed.error.expectedVersion, changed.error.actualVersion], ['VersionConflictError', 1, 2]);
     const stats = phases.map(({phase, state, witnessBackendRetries: [{backend, reruns, recovered, abandoned, recentAborts}]}) =>
-      ({phase, state, backend, reruns, recovered, abandoned, aborts: recentAborts.length}));
+      ({phase, state, backend, reruns, recovered, abandoned, repeatable: recentAborts.map(({repeatable}) => repeatable)}));
     assert.deepEqual(stats, [
-      {phase: 'survived', state: 'passed', backend: 'witness', reruns: 1, recovered: 1, abandoned: 0, aborts: 1},
-      {phase: 'ended', state: 'passed', backend: 'witness', reruns: 4, recovered: 2, abandoned: 2, aborts: 4},
+      {phase: 'survived', state: 'passed', backend: 'witness', reruns: 1, recovered: 1, abandoned: 0, repeatable: [true]},
+      {phase: 'ended', state: 'passed', backend: 'witness', reruns: 3, recovered: 1, abandoned: 2, repeatable: [true, false, true, true]},
     ]);
   });
 });
