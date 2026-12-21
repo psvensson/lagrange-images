@@ -1,5 +1,6 @@
 import {assertBackend, assertBackendTransaction} from '../backend/backend-contract.js';
 import {IMAGE_COLLECTION, history, records} from '../image/storage-layout.js';
+import {TupleMap, TupleSet} from '../support/tuple-map.js';
 import {referencesOfValue} from '../value/index.js';
 import {isObjectRef, objectRef, textValue} from '../value/scalars.js';
 import {
@@ -265,10 +266,16 @@ class PlacementPolicy {
   }
 
   async #collectBlockTargetObjectRefs(blockRef, args = []) {
-    const candidateMap = new Map();
+    // Identities are tuples [imageId, objectId], never joined strings (bead lagrange-images-najk).
+    // A tuple map iterates grouped by Image, so the first-seen order the candidates are read in is
+    // kept separately; a repeated candidate keeps its first position and takes the latest ref.
+    const candidates = new TupleMap(2);
+    const candidateOrder = [];
     const addCandidate = (ref) => {
       if (!isObjectRef(ref)) return;
-      candidateMap.set(`${ref.imageId}\0${ref.objectId}`, ref);
+      const identity = [ref.imageId, ref.objectId];
+      if (!candidates.has(identity)) candidateOrder.push(identity);
+      candidates.set(identity, ref);
     };
 
     for (const arg of args ?? []) {
@@ -281,10 +288,10 @@ class PlacementPolicy {
     const blockRecord = blockMatch?.record ?? null;
     let envRef = blockRecord?.environment ?? null;
     let depth = 0;
-    const visitedEnvs = new Set();
+    const visitedEnvs = new TupleSet(2);
 
     while (isObjectRef(envRef) && depth < 16) {
-      const envKey = `${envRef.imageId}\0${envRef.objectId}`;
+      const envKey = [envRef.imageId, envRef.objectId];
       if (visitedEnvs.has(envKey)) break;
       visitedEnvs.add(envKey);
       depth += 1;
@@ -303,7 +310,8 @@ class PlacementPolicy {
     }
 
     const dataObjectMatches = [];
-    for (const ref of candidateMap.values()) {
+    for (const identity of candidateOrder) {
+      const ref = candidates.get(identity);
       const match = await this.#readLiveRecord(ref);
       if (!match || match.record.kind !== 'object') continue;
 
@@ -614,11 +622,11 @@ class PlacementPolicy {
 
   async #collectCodeArtifactDependencyClosureOnNode(backend, rootArtifactRef, addRefFn) {
     const queue = [rootArtifactRef];
-    const visited = new Set();
+    const visited = new TupleSet(2);
     while (queue.length > 0) {
       const currRef = queue.shift();
       if (!isObjectRef(currRef)) continue;
-      const key = `${currRef.imageId}\0${currRef.objectId}`;
+      const key = [currRef.imageId, currRef.objectId];
       if (visited.has(key)) continue;
       visited.add(key);
 
@@ -675,10 +683,10 @@ class PlacementPolicy {
     }
 
     const refsToMove = [];
-    const seenKeys = new Set();
+    const seenKeys = new TupleSet(2);
     const addRefIfResidentOnFromNode = async (ref, allowedKinds) => {
       if (!isObjectRef(ref)) return null;
-      const key = `${ref.imageId}\0${ref.objectId}`;
+      const key = [ref.imageId, ref.objectId];
       if (seenKeys.has(key)) return null;
       const rec = await source.backend.get(records(ref.imageId), ref.objectId);
       if (
@@ -804,10 +812,10 @@ class PlacementPolicy {
     }
 
     const refsToMove = [];
-    const seenKeys = new Set();
+    const seenKeys = new TupleSet(2);
     const addRefIfResidentOnFromNode = async (ref, allowedKinds) => {
       if (!isObjectRef(ref)) return null;
-      const key = `${ref.imageId}\0${ref.objectId}`;
+      const key = [ref.imageId, ref.objectId];
       if (seenKeys.has(key)) return null;
       const rec = await source.backend.get(records(ref.imageId), ref.objectId);
       if (
@@ -873,17 +881,17 @@ class PlacementPolicy {
     }
 
     const closureEntries = [];
-    const seenKeys = new Set();
+    const entryByIdentity = new TupleMap(2);
     const visitRef = async (ref) => {
       if (!isObjectRef(ref)) return null;
-      const key = `${ref.imageId}\0${ref.objectId}`;
-      if (seenKeys.has(key)) {
-        return closureEntries.find((e) => `${e.ref.imageId}\0${e.ref.objectId}` === key) ?? null;
+      const key = [ref.imageId, ref.objectId];
+      if (entryByIdentity.has(key)) {
+        return entryByIdentity.get(key);
       }
       const match = await this.#readLiveRecord(ref);
       if (!match) return null;
-      seenKeys.add(key);
       const entry = {ref, nodeId: match.nodeId, record: match.record};
+      entryByIdentity.set(key, entry);
       closureEntries.push(entry);
 
       if (match.record.kind === 'block') {
@@ -989,16 +997,21 @@ class PlacementPolicy {
   }
 
   async reconcileInterruptedRelocations({imageId = null, refs = null} = {}) {
-    const candidatePairs = new Map(); // `${imageId}\0${objectId}` -> {imageId, objectId}
+    // Each distinct [imageId, objectId] once, in first-seen order. A tuple set iterates grouped by
+    // Image, so that order is kept separately (bead lagrange-images-najk).
+    const candidateSeen = new TupleSet(2);
+    const candidatePairs = [];
+    const addCandidatePair = (pairImageId, pairObjectId) => {
+      if (candidateSeen.has([pairImageId, pairObjectId])) return;
+      candidateSeen.add([pairImageId, pairObjectId]);
+      candidatePairs.push({imageId: pairImageId, objectId: pairObjectId});
+    };
     if (Array.isArray(refs) && refs.length > 0) {
       for (const ref of refs) {
         if (!isObjectRef(ref)) {
           throw new TypeError('reconcileInterruptedRelocations refs must be ObjectRefs');
         }
-        candidatePairs.set(`${ref.imageId}\0${ref.objectId}`, {
-          imageId: ref.imageId,
-          objectId: ref.objectId,
-        });
+        addCandidatePair(ref.imageId, ref.objectId);
       }
     } else {
       const imageIds = new Set();
@@ -1024,10 +1037,7 @@ class PlacementPolicy {
             for (const entry of recs ?? []) {
               const id = entry?.value?.id ?? entry?.key ?? entry?.id;
               if (id) {
-                candidatePairs.set(`${imgId}\0${id}`, {
-                  imageId: imgId,
-                  objectId: id,
-                });
+                addCandidatePair(imgId, id);
               }
             }
           }
@@ -1038,7 +1048,7 @@ class PlacementPolicy {
     const healed = [];
     const at = this.clock().toISOString();
 
-    for (const {imageId: imgId, objectId: objId} of candidatePairs.values()) {
+    for (const {imageId: imgId, objectId: objId} of candidatePairs) {
       const liveHolders = [];
       for (const [nodeId, {backend}] of this.#nodes.entries()) {
         // eslint-disable-next-line no-await-in-loop
