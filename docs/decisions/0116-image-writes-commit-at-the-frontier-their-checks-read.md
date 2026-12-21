@@ -406,7 +406,7 @@ managed installation and publication.
 
 | Step | State | Depends on | Proof |
 |---|---|---|---|
-| I4 `updateProjectWorkItem` from one observation | implemented on its own branch; verification and review under way | nothing | red 4/6 before, 6/6 after, red 4/6 with the defect restored, both orders and backends; ordinary suite on a lab worker; exact-head CI |
+| I4 `updateProjectWorkItem` from one observation | implemented; draft PR #429 at `37ef15d`; ordinary lane green on a lab worker; review pending | nothing | red 4/6 before, 6/6 after, red 4/6 with the defect restored, both orders and backends; ordinary suite on a lab worker; exact-head CI |
 | S1 the collector publishes at its plan's frontier | proposed; classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, P3, O and C1, C2, C5 green; P2, the P3 control, P4, P5, C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
 | R removal contract | to decide | Decision 4 | R1–R3 green; R4 stays green |
 | K kind contract | to decide | Decision 5 | K green; K control and ADR 0109's reintroduction stay green |
@@ -492,5 +492,51 @@ open until S3–S5.
 
 ## Results of this revision
 
-Pending: the counterexample files of this revision, run on an approved lab worker at the commit
-that contains them.
+**The run.** The tests are those of commit `d984ce1`, clean, over main `95e5e04`'s code. They ran
+on lab worker adams-gamla twice:
+- through `scripts/lab-suite.mjs`: 161 tests, 104 red;
+- once more with TAP in the same shipped checkout, for the test names.
+
+Before the TAP run, every file's hash was checked against the commit. Lagrange's thermal owner
+admitted the host at 33 °C, and it ended at 52 °C. The evidence is in
+`~/.cache/lagrange-images/research/ft9p-inkr-review-20261221/lab/`:
+`lab-suite-inv-d984ce1.receipt.json`, `inv-d984ce1.tap`, and the thermal records under
+`adams-gamla/`.
+
+| File | Tests | Red | Green |
+|---|---|---|---|
+| `test/image-check-then-commit-interleavings.test.js` | 75 | 44 | the checker's self-test, and 30 controls |
+| `test/image-lost-update-interleavings.test.js` | 12 | 8 | 4 controls |
+| `test/smalltalk-class-redefinition-lost-update.test.js` | 4 | 2 | the reverse order, on both backends |
+| `test/image-removal-and-kind-counterexamples.test.js` | 58 | 38 | 20 controls: R4 (two), the K control, P2, the P3 control, P4/P5 (three), C3 and C4, on each backend |
+| `test/image-partial-publication-counterexamples.test.js` | 12 | 12 | none |
+
+**What the 38 reds in the removal file are**, on each backend:
+
+| Cases | Count | Why they are red |
+|---|---|---|
+| R1–R3 | 3 | told ok, and `u -> s2 (swept)` |
+| K | 3 | told ok, and `u -> s2 (object, expected shape)` |
+| P1 | 1 | a `TypeError` for the root, where staleness belongs |
+| P3 | 1 | the root refusal comes before the duplicate refusal |
+| O | 6 | the root `TypeError`; told ok over a change; or `r0 -> a (swept)` |
+| C1 | 3 | told ok over a change to `a`; `root -> a (swept)`; `r0 -> a (swept)` |
+| C2 | 1 | told ok while a new branch pinned `a` |
+| C5 | 1 | the receipt reads 11, but the collection committed at 10 |
+
+Each case is red for the reason its name states, and no fixture failed. The partial-publication
+reds are:
+
+| Case | Why it is red |
+|---|---|
+| M1 | refused, but member `k1` was already stored |
+| M2 | adding `k1` again answers ok, and `k1` stays unlinked |
+| M3 | a reader at the migration's second of two transactions saw `o1` on `to` and `o2` on `from`; a change to `o2` was overwritten |
+| M4 | a reader at the third of seven transactions saw part of the evolution; seven more events followed a stale read |
+
+**The run before it.** The run of `caccce7` gave 159 tests, 106 red. It found:
+- two test defects, since fixed in `d984ce1`. A raw stored integer was compared with a bigint,
+  which turned one R4 control red; R3 had the same mistake hidden behind its earlier failure;
+- one finding, P3.
+
+Its receipts are kept beside the others.
