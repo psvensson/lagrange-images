@@ -53,11 +53,13 @@
 // - is admitted only when Lagrange's thermal owner answers headroom-ok;
 // - runs in its own transient systemd scope, `lab-images-<run id>.scope`, whose CPU, memory and
 //   task limits bound the whole tree;
-// - is stopped by scripts/lab-supervisor.mjs when the owner answers hold, an expected sensor is lost,
-//   the wall limit passes, or the controller is lost.
-// The locks are released only once the scope is empty (bead lagrange-images-idhw). The thermal
-// owner comes from a Lagrange checkout named by `thermalOwner` in lab.json. It is never copied
-// into this repository, and a run refuses to start without it.
+// - is stopped by scripts/lab-supervisor.mjs when the owner answers hold, an expected sensor is lost
+//   or does not answer in time, the wall limit passes, or the controller is lost.
+// The locks are released only once the release gate proves every scope of the run empty or gone
+// (bead lagrange-images-idhw). The receipt's `ok` needs both the coverage and every worker's
+// supervision confirmed (see `aggregate`). The thermal owner comes from a Lagrange checkout named by
+// `thermalOwner` in lab.json. It is never copied into this repository, and a run refuses to start
+// without it.
 
 import {spawn, execFileSync} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
@@ -67,7 +69,7 @@ import {homedir, hostname, tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
-import {MEMORY_MAX, RUN_ID} from './lab-supervisor.mjs';
+import {MEMORY_MAX, RUN_ID, SUPERVISOR_EXIT} from './lab-supervisor.mjs';
 
 export const LANES = Object.freeze({
   fast: Object.freeze({flag: '--test-skip-pattern=exhaustive-recovery:', sweepsOnly: false}),
@@ -344,8 +346,10 @@ function packSource(source) {
 
 // The program a worker runs for one session (see the header: SAFETY ON THE WORKER). It holds the
 // machine's lock and then the checkout's. It installs the driver, its session framing, the
-// supervisor and the thermal owner, and runs the supervisor. It releases the locks only once the
-// run's scope is empty, also when the supervisor was killed or left something behind.
+// supervisor and the thermal owner, and runs the supervisor in its own scope. Then it runs the
+// release gate (`supervisor.mjs --settle`) until the gate proves every scope of the run empty or
+// gone, and only then releases the locks: also when the supervisor was killed, never started a
+// scope, or left something behind. A gate that cannot prove it keeps the machine held.
 // `thermalSimulation` ({sysRoot}) is for the lab proof alone: the owner then reads that sysfs tree
 // instead of the machine's sensors.
 export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource, supervisorSource, thermalOwnerSource, runId, limits,
@@ -374,10 +378,9 @@ export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource
   return `set -u
 DIR=${expandedDir}
 RUN=${runId}
-UNIT=lab-images-$RUN.scope
 # A write to a closed session must not kill this script before the run's scope is empty.
 emit() { ( trap '' PIPE; printf 'LAB %s\\n' "$1" ) 2>/dev/null || :; }
-# A signal stops the supervisor, not this script, which still empties the scope before the locks go.
+# A signal stops the supervisor, not this script, which still settles the scopes before the locks go.
 trap ':' HUP INT TERM
 mkdir -p "\${LAB_LOCK_DIR:=$HOME/.lab}" || { emit '{"t":"error","reason":"cannot create the machine lock directory"}'; exit 70; }
 exec 8>"$LAB_LOCK_DIR/machine.lock"
@@ -402,16 +405,20 @@ unpack .lab/driver.mjs ${shellQuote(packSource(driverSource))} &&
   unpack .lab/supervisor.mjs ${shellQuote(packSource(supervisorSource))} &&
   unpack .lab/thermal-owner.mjs ${shellQuote(packSource(thermalOwnerSource))} || { emit '{"t":"error","reason":"cannot install the driver"}'; exit 70; }
 ${nodeBinDir ? `export PATH=${shellQuote(nodeBinDir)}:"$PATH"` : ':'}
-node .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --evidence ".lab/runs/$RUN.jsonl"${simulation}
+# Nothing has started yet: without a working node or page size the run is refused here.
+NODE=$(command -v node) && "$NODE" --version >/dev/null 2>&1 || { emit '{"t":"error","reason":"no working node on the worker"}'; exit 70; }
+PAGE=$(getconf PAGESIZE) && [ -n "$PAGE" ] && [ -z "\${PAGE//[0-9]/}" ] || { emit '{"t":"error","reason":"cannot read the page size"}'; exit 70; }
+[ ! -e ".lab/runs/$RUN.scopes" ] || { emit '{"t":"error","reason":"this run id was used before"}'; exit 70; }
+systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-supervisor.scope" -- "$NODE" .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --page-size "$PAGE" --evidence ".lab/runs/$RUN.jsonl" --scopes ".lab/runs/$RUN.scopes"${simulation}
 CODE=$?
-# The release gate: the locks go only once the run's scope is empty. A scope that will not empty
-# keeps the machine held.
-SCOPE=$(find /sys/fs/cgroup/user.slice -maxdepth 6 -type d -name "$UNIT" -print -quit 2>/dev/null)
+# The release gate: the locks go only once the gate proves every scope of the run empty or gone.
+# Whatever it cannot prove keeps the machine held; it reports after a second and then twice a minute.
 TRIES=0
-while [ -n "$SCOPE" ] && [ -d "$SCOPE" ] && ! grep -qx 'populated 0' "$SCOPE/cgroup.events" 2>/dev/null; do
-  echo 1 > "$SCOPE/cgroup.kill" 2>/dev/null
+while :; do
+  REPORT=
+  [ $((TRIES % 30)) -eq 1 ] && REPORT=--report
+  "$NODE" .lab/supervisor.mjs --settle --run-id "$RUN" --scopes ".lab/runs/$RUN.scopes" --evidence ".lab/runs/$RUN.jsonl" $REPORT </dev/null 2>/dev/null && break
   TRIES=$((TRIES + 1))
-  [ $((TRIES % 30)) -eq 1 ] && emit '{"t":"error","reason":"the run scope is not empty yet; the machine stays held"}'
   sleep 1
 done
 exit $CODE
@@ -423,17 +430,69 @@ export function parseLabLine(text) {
   try { return JSON.parse(text.slice(4)); } catch { return null; }
 }
 
-// Folds every worker's session into one verdict. Every dispatched job must report `done` somewhere;
-// a job lost with its worker and not re-run to completion elsewhere, a file that exited non-zero
-// without reporting a failure (a crash), an error from any worker, or a job never dispatched at all
-// fails the run: a missing result is not a pass. A worker that never became ready took no jobs, and
-// a lost file that was re-run to completion on another worker, are only noted.
+// The exit codes of a remote script that refused before it started anything: a busy machine, a
+// held checkout, or a worker that cannot run the supervisor.
+const REFUSED_BEFORE_START = new Set([70, 75, 98]);
+
+// Whether one worker's supervision is confirmed, from the facts its session delivered. The release
+// gate's `settled` fact is the only proof that nothing of the run is left: it is sent once every
+// scope of the run is empty or gone, and only then are the locks released. Answers:
+// - `clean`: nothing was started, or the gate settled, and the supervisor, if it admitted the run,
+//   finished and emptied its scopes itself;
+// - `failed`: the supervisor could not empty its scopes, its finished record is missing although the
+//   gate settled, or the gate reported scopes it could not settle;
+// - `unconfirmed`: the session ended without the gate's answer (its transport was lost or cut), so
+//   the worker may still hold the run. Its evidence file (`.lab/runs/<run id>.jsonl`) on the worker
+//   says how it ended.
+// `firstStop` is the first stop the supervisor recorded.
+export function judgeSupervision({facts, sshCode}) {
+  const phase = (name) => facts.find((fact) => fact.t === 'supervision' && fact.phase === name) ?? null;
+  const started = facts.some((fact) => typeof fact.runId === 'string');
+  const settled = facts.find((fact) => fact.t === 'settled') ?? null;
+  const unsettled = facts.filter((fact) => fact.t === 'unsettled').at(-1) ?? null;
+  const admission = phase('admission');
+  const scope = phase('scope');
+  const finished = phase('finished');
+  const stopped = facts.find((fact) => fact.t === 'stopped') ?? null;
+  const refused = facts.find((fact) => fact.t === 'refused') ?? null;
+  const admitted = admission?.outcome === 'headroom-ok';
+  const firstStop = stopped && {reason: stopped.reason, detail: stopped.detail, at: stopped.at};
+  if (!started) {
+    const refusal = facts.find((fact) => fact.t === 'refused' || fact.t === 'error');
+    if (refusal && REFUSED_BEFORE_START.has(sshCode)) return {state: 'clean', started: false, reasons: [], firstStop};
+    return {state: 'unconfirmed', started: false, reasons: [`no supervision evidence (ssh exit ${sshCode})`], firstStop};
+  }
+  const failures = [];
+  if (finished && finished.empty !== true) failures.push(`the supervisor could not empty its scopes: ${JSON.stringify(finished.scopes ?? null)}`);
+  if (sshCode === SUPERVISOR_EXIT.NOT_EMPTY && !failures.length) failures.push('the supervisor exited 77: a scope was not empty');
+  if (unsettled && !settled) {
+    failures.push(`the release gate could not settle: ${unsettled.units?.filter((unit) => unit.state !== 'settled').map((unit) => `${unit.unit} ${unit.state}`).join(', ')}`);
+  }
+  if (settled && admitted && !refused && !finished) failures.push('the supervisor admitted the run and left no finished record');
+  if (failures.length) return {state: 'failed', started: true, reasons: failures, firstStop};
+  if (!settled) {
+    return {state: 'unconfirmed', started: true, reasons: [`the session ended without the release gate's answer (ssh exit ${sshCode})`], firstStop};
+  }
+  return {state: 'clean', started: true, admitted: admitted && Boolean(scope), reasons: [], firstStop};
+}
+
+// Folds every worker's session into one verdict with two parts.
+//
+// Coverage: every dispatched job must report `done` somewhere. A job lost with its worker and not
+// re-run to completion elsewhere, a file that exited non-zero without reporting a failure (a crash),
+// an error from any worker, or a job never dispatched at all fails it: a missing result is not a
+// pass. A worker that never became ready took no jobs, and a lost file that was re-run to completion
+// on another worker, are only noted.
+//
+// Supervision: every worker's judgeSupervision must be `clean`. A stopped run whose gate settled is
+// clean: its files are re-run elsewhere. The run is ok only when both parts are.
 export function aggregate(sessions, {undispatched = []} = {}) {
   const totals = {};
   const failures = [];
   const problems = [];
   const notes = [];
   const fileMs = {};
+  const supervision = {};
   const doneAnywhere = new Set();
   for (const {facts} of sessions) for (const fact of facts) if (fact.t === 'done') doneAnywhere.add(fact.id);
   for (const {name, facts, dispatched = [], sshCode} of sessions) {
@@ -473,6 +532,7 @@ export function aggregate(sessions, {undispatched = []} = {}) {
         notes.push(`${name}: stopped by its supervisor: ${fact.reason} (${fact.detail})`);
       }
     }
+    supervision[name] = judgeSupervision({facts, sshCode});
     if (!ready && dispatched.length === 0) notes.push(`${name}: never became ready (ssh exit ${sshCode}); it took no files`);
     for (const job of dispatched) {
       const fact = done.get(job.id);
@@ -485,7 +545,13 @@ export function aggregate(sessions, {undispatched = []} = {}) {
   }
   if (undispatched.length) problems.push(`${undispatched.length} file(s) were never dispatched: no worker was left to run them`);
   const fail = Object.values(totals).reduce((sum, lane) => sum + (lane.fail ?? 0) + (lane.cancelled ?? 0), 0);
-  return {totals, failures, problems, notes, fileMs, ok: problems.length === 0 && fail === 0 && failures.length === 0};
+  const coverageOk = problems.length === 0 && fail === 0 && failures.length === 0;
+  const states = Object.values(supervision).map((each) => each.state);
+  const supervisionState = states.includes('failed') ? 'failed' : states.includes('unconfirmed') ? 'unconfirmed' : 'clean';
+  return {totals, failures, problems, notes, fileMs,
+    coverage: {ok: coverageOk},
+    supervision: {state: supervisionState, ok: supervisionState === 'clean', workers: supervision},
+    ok: coverageOk && supervisionState === 'clean'};
 }
 
 function relativeTestPath(file) {
@@ -703,6 +769,8 @@ function runSessions({workers, jobs, tarBuffer, remote, timeoutMs, startWaitMs =
         log(`${at} ${name.padEnd(16)} REFUSED ${fact.reason}`);
       } else if (fact.t === 'stopped') {
         log(`${at} ${name.padEnd(16)} STOPPED ${fact.reason}: ${fact.detail}`);
+      } else if (fact.t === 'unsettled') {
+        log(`${at} ${name.padEnd(16)} HELD ${fact.units?.filter((unit) => unit.state !== 'settled').map((unit) => `${unit.unit} ${unit.state}`).join(', ')}`);
       } else if (fact.t === 'supervision' && fact.phase === 'admission') {
         log(`${at} ${name.padEnd(16)} thermal ${fact.outcome} cpu ${fact.reading?.cpu ?? '-'} nvme ${fact.reading?.nvme ?? '-'}`);
       } else if (fact.t === 'result' && fact.status === 'fail') {
@@ -754,15 +822,17 @@ export function summarizeSupervision(facts) {
   const finished = phase('finished');
   const stopped = facts.find((fact) => fact.t === 'stopped') ?? null;
   const refused = facts.find((fact) => fact.t === 'refused') ?? null;
+  const settled = facts.find((fact) => fact.t === 'settled') ?? null;
   return {
-    runId: admission?.runId ?? null,
+    runId: facts.find((fact) => typeof fact.runId === 'string')?.runId ?? null,
     admission: admission && {outcome: admission.outcome, reading: admission.reading, simulated: admission.simulated},
     scope: scope && {unit: scope.unit, cgroup: scope.cgroup, limits: scope.limits, observed: scope.observed, expected: scope.expected},
     refused: refused?.reason ?? null,
     stop: stopped && {reason: stopped.reason, detail: stopped.detail, at: stopped.at, reading: stopped.reading ?? null},
     readings: facts.filter((fact) => fact.t === 'thermal').length,
     finished: finished && {driverCode: finished.driverCode, samples: finished.samples, peak: finished.peak, empty: finished.empty,
-      kills: finished.kills, waitedMs: finished.waitedMs},
+      kills: finished.kills, waitedMs: finished.waitedMs, scopes: finished.scopes ?? null},
+    settled: settled && {at: settled.at, units: settled.units.map(({unit, systemd, cgroups}) => ({unit, systemd, cgroups}))},
   };
 }
 
@@ -883,7 +953,7 @@ async function main(argv) {
   await writeFile(speedsPath, `${JSON.stringify(learned.speeds, null, 1)}\n`);
   await writeFile(timingsPath, `${JSON.stringify(learned.timings, null, 1)}\n`);
   const receipt = {
-    format: 'lagrange-images-lab-receipt/v2', tree: snapshot.tree, head: snapshot.head, dirty: snapshot.dirty,
+    format: 'lagrange-images-lab-receipt/v3', tree: snapshot.tree, head: snapshot.head, dirty: snapshot.dirty,
     lanes: options.lanes, files: options.files.length ? files : 'default', startedAt: new Date(Date.now() - run.wallMs).toISOString(),
     wallMs: run.wallMs, predictedMs: prediction.makespanMs,
     workers: run.sessions.map(({name, dispatched, finishedMs}) => {
@@ -904,8 +974,10 @@ async function main(argv) {
     supervision: {
       runId,
       thermalOwner: {path: thermalOwner.path, sha256: thermalOwner.sha256, revision: thermalOwner.revision, dirty: thermalOwner.dirty},
-      workers: Object.fromEntries(run.sessions.map(({name, facts}) => [name, summarizeSupervision(facts)])),
+      state: verdict.supervision.state,
+      workers: Object.fromEntries(run.sessions.map(({name, facts}) => [name, {...summarizeSupervision(facts), verdict: verdict.supervision.workers[name]}])),
     },
+    coverage: verdict.coverage,
     totals: verdict.totals, problems: verdict.problems, notes: verdict.notes,
     failures: verdict.failures.map(({worker, lane, file, name, error}) => ({worker, lane, file: file && relativeTestPath(file), name, error})),
     ok: verdict.ok,
@@ -914,7 +986,7 @@ async function main(argv) {
   await mkdir(dirname(receiptPath), {recursive: true});
   await writeFile(receiptPath, `${JSON.stringify(receipt, null, 1)}\n`);
   const supervisionFacts = run.sessions.flatMap(({name, facts}) => facts
-    .filter((fact) => ['supervision', 'thermal', 'stopped', 'refused', 'emptied'].includes(fact.t))
+    .filter((fact) => ['supervision', 'thermal', 'stopped', 'refused', 'emptied', 'settled', 'unsettled'].includes(fact.t))
     .map((fact) => JSON.stringify({worker: name, ...fact})));
   await writeFile(receiptPath.replace(/\.json$/, '') + '.thermal.jsonl', supervisionFacts.length ? `${supervisionFacts.join('\n')}\n` : '');
 
@@ -922,6 +994,9 @@ async function main(argv) {
     process.stdout.write(`FAIL  [${failure.lane}] ${failure.file ?? '?'} :: ${failure.name}\n      ${(failure.error?.message ?? '').split('\n').slice(0, 4).join('\n      ')}\n`);
   }
   for (const problem of verdict.problems) process.stdout.write(`PROBLEM ${problem}\n`);
+  for (const [name, judged] of Object.entries(verdict.supervision.workers)) {
+    if (judged.state !== 'clean') process.stdout.write(`SUPERVISION ${name}: ${judged.state}: ${judged.reasons.join('; ')}\n`);
+  }
   for (const note of verdict.notes) process.stdout.write(`note  ${note}\n`);
   for (const entry of receipt.workers) {
     const seconds = (ms) => (ms === null ? '   -' : String(Math.round(ms / 1000)).padStart(4));
@@ -932,6 +1007,7 @@ async function main(argv) {
     process.stdout.write(`# lane ${lane}: tests ${counts.tests ?? 0}${sweeps} pass ${counts.pass ?? 0} fail ${counts.fail ?? 0} cancelled ${counts.cancelled ?? 0} skipped ${counts.skipped ?? 0} todo ${counts.todo ?? 0}\n`);
   }
   const fail = Object.values(verdict.totals).reduce((sum, lane) => sum + (lane.fail ?? 0), 0);
+  process.stdout.write(`# coverage ${verdict.coverage.ok ? 'ok' : 'failed'}\n# supervision ${verdict.supervision.state}\n`);
   process.stdout.write(`# fail ${fail}\n# wall ${Math.round(run.wallMs / 1000)}s (predicted ${Math.round(prediction.makespanMs / 1000)}s)\n# receipt ${receiptPath}\nEXIT=${verdict.ok ? 0 : 1}\n`);
   return verdict.ok ? 0 : 1;
 }

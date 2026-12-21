@@ -4,35 +4,50 @@
 // - the worker driver, `.lab/driver.mjs`;
 // - the session framing, `.lab/lab-session.mjs`;
 // - Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`), as
-//   `.lab/thermal-owner.mjs`. The remote script (renderRemoteScript in lab-suite.mjs)
-// takes the machine's lock and the checkout's lock, runs this program, and releases the locks only
-// once the run's scope is empty, also when this program was itself killed. This program:
+//   `.lab/thermal-owner.mjs`.
+// The remote script (renderRemoteScript in lab-suite.mjs) takes the machine's lock and the
+// checkout's lock and starts this program in its own scope, `lab-images-<run id>-supervisor.scope`.
+// This program:
 //
-//  1. Asks the thermal owner for headroom, and refuses the run unless the owner answers
-//     headroom-ok. The sources that answered are the run's expected telemetry.
-//  2. Starts the driver in its own transient systemd user scope, `lab-images-<run id>.scope`. The
-//     scope's CPU, memory and task limits bound the whole tree. Before the driver gets any input,
-//     it checks that the kernel applies them.
-//  3. Reads the owner once a second while the run lasts and records every reading. The run stops
-//     at the first of:
+//  1. Starts a thermal reader, this same file run with `--thermal-reader`, in its own scope,
+//     `lab-images-<run id>-thermal.scope`. Every read of the owner happens there, never on this
+//     program's own thread. The owner's reads are synchronous (`sensors -j`, sysfs), and one that
+//     never returns must not be able to stop this program from stopping the run.
+//  2. Asks the owner, through the reader, for headroom. It refuses the run unless the owner answers
+//     headroom-ok. The deadline runs from the reader's last report: a read must answer within
+//     READ_TIMEOUT_MS, and an announced wait of the owner's must end within its length plus that.
+//     The sources that answered are the run's expected telemetry.
+//  3. Starts the driver in its own scope, `lab-images-<run id>.scope`. The scope's CPU, memory and
+//     task limits bound the whole tree. The kernel's values are compared with the ones asked for,
+//     memory to the byte, before the driver gets any input.
+//  4. Reads the owner once a second through the reader, and records every reading. The run stops at
+//     the first of:
 //     - the owner's hold;
 //     - a lost or invalid expected source;
+//     - a read that does not answer within READ_TIMEOUT_MS;
 //     - the wall limit;
 //     - the loss of the controller (its input closed before the end command, or its output gone);
 //     - a signal.
-//  4. Stops by writing the scope's `cgroup.kill`. This kills every process in the scope, whatever
-//     its session, process group, working directory or parent, and processes forked meanwhile
-//     too. It then waits until the scope is empty. A run that ends on its own is emptied the same
-//     way, so anything it left behind is killed.
+//  5. Stops by writing each scope's `cgroup.kill`. This kills every process in it, whatever its
+//     session, process group, working directory or parent, and processes forked meanwhile too. It
+//     then waits until each scope is empty. A run that ends on its own is emptied the same way.
+//
+// It records each scope's verified cgroup in the run's scope record (`.lab/runs/<run id>.scopes`)
+// before the scope gets any input. The release gate is this same file run with `--settle`. Once
+// this program has exited, however it ended, the remote script runs the gate until it proves every
+// scope of the run empty or gone, and holds both locks until then. The gate asks systemd where each
+// unit's cgroup is, and also reads the cgroups the record names. Anything it cannot read or that
+// systemd does not answer is unknown, and an unknown scope keeps the machine held.
 //
 // This program decides when to stop. When a machine is too hot is the owner's policy, never this
 // file's. The first reason a run stopped is kept and never replaced. Every reading and event goes
 // to the run's evidence file (`.lab/runs/<run id>.jsonl`) and to the controller as a LAB fact.
 
-import {spawn} from 'node:child_process';
-import {appendFileSync, readFileSync, writeFileSync} from 'node:fs';
-import {constants} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {spawn, spawnSync} from 'node:child_process';
+import {appendFileSync, readFileSync, readdirSync, renameSync, writeFileSync, writeSync} from 'node:fs';
+import {constants, totalmem} from 'node:os';
+import {basename, dirname, join, resolve} from 'node:path';
+import {createInterface} from 'node:readline';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 export const STOP_REASON = Object.freeze({
@@ -52,8 +67,19 @@ export const SUPERVISOR_EXIT = Object.freeze({
 });
 
 export const RUN_ID = /^[a-f0-9]{12}$/;
-export const MEMORY_MAX = /^(?:\d{1,3}%|\d+[KMG]?)$/;
+// Bytes, K, M, G or T (powers of 1024, as systemd reads them), or a whole percentage of 1 to 100.
+export const MEMORY_MAX = /^(?:(?:100|[1-9]\d?)%|[1-9]\d*[KMGT]?)$/;
 export const unitName = (runId) => `lab-images-${runId}.scope`;
+export const telemetryUnitName = (runId) => `lab-images-${runId}-thermal.scope`;
+export const supervisorUnitName = (runId) => `lab-images-${runId}-supervisor.scope`;
+// A run's scopes, in the order the release gate proves them settled. The remote script starts this
+// program in the first. Every process of the other two starts there and moves into its own scope
+// before anything else runs in it, so once the first is settled nothing can join the others.
+export const runUnits = (runId) => [supervisorUnitName(runId), telemetryUnitName(runId), unitName(runId)];
+export const SETTLE_EXIT = Object.freeze({SETTLED: 0, UNSETTLED: 1});
+// The reader's scope: one node process and the owner's `sensors`.
+export const TELEMETRY_LIMITS = Object.freeze({cpuQuotaPercent: 50, memoryMax: '256M', tasksMax: 32});
+export const READ_TIMEOUT_MS = 5000;
 
 // The owner's reading states (readThermalHeadroom in the thermal owner).
 const READING_OK = 'ok';
@@ -80,7 +106,7 @@ export function expectedTelemetry(reading) {
 
 // Whether one reading stops the run. The owner's hold stops it. So does a reading in which an
 // expected source has no finite temperature, or in which another source answers for it: that
-// source is lost. Nothing in a reading is skipped, and a read that throws is a lost reading.
+// source is lost. Nothing in a reading is skipped, and a read that fails is a lost reading.
 export function judgeReading(reading, expected) {
   if (reading?.state === READING_HOLD) return {reason: STOP_REASON.THERMAL, detail: reading.reason ?? 'hold'};
   const lost = [];
@@ -103,34 +129,182 @@ function compactReading(reading) {
   };
 }
 
-// Kills the scope until it is empty. The kill is written again while anything is left, once per
-// `killEveryMs`. Answers whether the scope emptied within `timeoutMs`.
+// The memory.max the kernel shows for a MemoryMax= setting. systemd reads K, M, G and T as powers
+// of 1024. It takes a percentage of the machine's physical memory in whole pages, rounding down,
+// and the kernel keeps a limit in whole pages, rounding down. Measured on adams-gamla: 25% and 50%
+// of 4013954 pages of 4096 bytes are 4110286848 and 8220577792.
+export function expectedMemoryMaxBytes(spec, {totalBytes, pageSize}) {
+  const match = /^(?:(\d+)%|(\d+)([KMGT]?))$/.exec(spec ?? '');
+  if (!match || !MEMORY_MAX.test(spec)) throw new TypeError(`unusable memory limit: ${spec}`);
+  if (!(Number.isSafeInteger(pageSize) && pageSize >= 1024 && (pageSize & (pageSize - 1)) === 0)) {
+    throw new TypeError(`unusable page size: ${pageSize}`);
+  }
+  if (match[1] !== undefined) {
+    if (!(Number.isSafeInteger(totalBytes) && totalBytes > 0)) throw new TypeError(`unusable physical memory: ${totalBytes}`);
+    const pages = Math.floor(totalBytes / pageSize);
+    return Math.floor((pages * Number(match[1]) * 100) / 10_000) * pageSize;
+  }
+  const bytes = Number(match[2]) * 1024 ** ' KMGT'.indexOf(match[3] || ' ');
+  if (!Number.isSafeInteger(bytes)) throw new TypeError(`unusable memory limit: ${spec}`);
+  return Math.floor(bytes / pageSize) * pageSize;
+}
+
+// Whether the limits the kernel applies to a scope are the ones asked for.
+export function checkLimits(observed, limits, memoryBasis) {
+  const problems = [];
+  const [quota, period] = String(observed.cpuMax ?? '').trim().split(/\s+/);
+  if (quota === 'max' || !(Number(quota) > 0 && Number(period) > 0)) problems.push(`cpu.max is ${observed.cpuMax}`);
+  else if (Math.round((Number(quota) / Number(period)) * 100) !== limits.cpuQuotaPercent) {
+    problems.push(`cpu.max ${observed.cpuMax} is not ${limits.cpuQuotaPercent}%`);
+  }
+  let memory = null;
+  try { memory = expectedMemoryMaxBytes(limits.memoryMax, memoryBasis); } catch (error) { problems.push(error.message); }
+  if (memory !== null && String(observed.memoryMax ?? '').trim() !== String(memory)) {
+    problems.push(`memory.max ${observed.memoryMax} is not ${limits.memoryMax} (${memory} bytes)`);
+  }
+  if (Number(String(observed.pidsMax ?? '').trim()) !== limits.tasksMax) problems.push(`pids.max ${observed.pidsMax} is not ${limits.tasksMax}`);
+  return problems;
+}
+
+function readText(path) {
+  return readFileSync(path, 'utf8');
+}
+
+// cgroup.kill: SIGKILL to every process in the cgroup and its descendants, forks included.
+function killCgroup(dir) {
+  try { writeFileSync(join(dir, 'cgroup.kill'), '1'); return true; } catch { return false; }
+}
+
+// What a scope's cgroup directory shows: `empty` or `gone` (the directory is absent from a
+// readable parent, which systemd removes only once it is empty) are evidence that nothing of it
+// runs. `populated` is not, and neither is `unknown`: anything that cannot be read is unknown.
+export function readScopeState(dir) {
+  let text;
+  try {
+    text = readText(join(dir, 'cgroup.events'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return 'unknown';
+    try { return readdirSync(dirname(dir)).includes(basename(dir)) ? 'unknown' : 'gone'; } catch { return 'unknown'; }
+  }
+  if (/^populated 0$/m.test(text)) return 'empty';
+  if (/^populated 1$/m.test(text)) return 'populated';
+  return 'unknown';
+}
+
+const SETTLED = new Set(['empty', 'gone']);
+
+// Kills the scope until it is proven empty or gone. The kill is written again while anything may be
+// left, once per `killEveryMs`. Answers whether the scope settled within `timeoutMs`, and how.
 export async function emptyScope(scope, {timers = TIMERS, timeoutMs = 10_000, pollMs = 50, killEveryMs = 1000} = {}) {
   const started = timers.now();
-  const populatedAtStart = scope.populated();
+  let state = scope.state();
+  const populatedAtStart = !SETTLED.has(state);
   let kills = 0;
   let lastKill = -Infinity;
-  while (scope.populated()) {
+  while (!SETTLED.has(state)) {
     const now = timers.now();
-    if (now - started >= timeoutMs) return {empty: false, populatedAtStart, kills, waitedMs: now - started};
+    if (now - started >= timeoutMs) return {empty: false, state, populatedAtStart, kills, waitedMs: now - started};
     if (now - lastKill >= killEveryMs) {
       scope.kill();
       kills += 1;
       lastKill = now;
     }
     await timers.sleep(pollMs);
+    state = scope.state();
   }
-  return {empty: true, populatedAtStart, kills, waitedMs: timers.now() - started};
+  return {empty: true, state, populatedAtStart, kills, waitedMs: timers.now() - started};
 }
 
-// Supervises a run already started in `scope`. Answers {stop, done}. `stop(reason, detail)` stops the
-// run, and only the first stop is kept. `done` resolves once the scope is empty, or once emptying it
-// has failed, with the outcome.
-export function superviseRun({read, expected, scope, record, wallMs, intervalMs = 1000, emptyTimeoutMs = 10_000, timers = TIMERS}) {
+// What systemd answers of a unit, from `systemctl show` output: {ok: true, loadState, activeState,
+// controlGroup}, or {ok: false, detail} when the answer is incomplete.
+export function parseUnitShow(text) {
+  const values = {};
+  for (const line of String(text ?? '').split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0) values[line.slice(0, at)] = line.slice(at + 1).trim();
+  }
+  if (!values.LoadState || !values.ActiveState || !('ControlGroup' in values)) return {ok: false, detail: 'incomplete systemctl answer'};
+  return {ok: true, loadState: values.LoadState, activeState: values.ActiveState, controlGroup: values.ControlGroup || null};
+}
+
+function askSystemd(unit) {
+  const result = spawnSync('systemctl', ['--user', 'show', '--property=LoadState', '--property=ActiveState', '--property=ControlGroup', '--', unit],
+    {encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL'});
+  if (result.error || result.status !== 0) {
+    return {ok: false, detail: result.error?.message ?? `systemctl exited ${result.status}: ${String(result.stderr ?? '').trim().slice(0, 200)}`};
+  }
+  return parseUnitShow(result.stdout);
+}
+
+// A cgroup the gate may read and kill: a plain absolute path that ends in the unit's own name.
+const cgroupPathOf = (unit, path) => typeof path === 'string' && /^\/[A-Za-z0-9_.@\/-]+$/.test(path) && !path.split('/').includes('..')
+  && path.split('/').at(-1) === unit;
+
+// The release gate's judgement of one unit. Systemd says where the unit's cgroup is, or that the unit
+// does not exist; the supervisor's record says where it verified it. Every cgroup either names must
+// be empty or gone. A unit is `settled` only on that evidence. It is `populated` when one of its
+// cgroups holds a process, and `unknown` when systemd did not answer, answered something else, or a
+// cgroup could not be read. `kill` lists the cgroups to kill.
+export function judgeUnit({unit, recorded = null, answer, stateOf}) {
+  const notes = [];
+  let unknown = false;
+  const paths = [];
+  if (!answer?.ok) {
+    unknown = true;
+    notes.push(`systemd did not answer: ${answer?.detail ?? 'no answer'}`);
+  } else if (answer.controlGroup) {
+    paths.push(answer.controlGroup);
+  } else if (!(answer.loadState === 'not-found' || (answer.loadState === 'loaded' && ['inactive', 'failed'].includes(answer.activeState)))) {
+    unknown = true;
+    notes.push(`systemd shows ${answer.loadState}/${answer.activeState} and no cgroup`);
+  }
+  if (recorded && !paths.includes(recorded)) paths.push(recorded);
+  const cgroups = {};
+  let populated = false;
+  for (const path of paths) {
+    const state = cgroupPathOf(unit, path) ? stateOf(path) : 'unknown';
+    cgroups[path] = state;
+    if (state === 'populated') populated = true;
+    else if (!SETTLED.has(state)) unknown = true;
+  }
+  return {unit, state: unknown ? 'unknown' : populated ? 'populated' : 'settled',
+    systemd: answer?.ok ? {loadState: answer.loadState, activeState: answer.activeState, controlGroup: answer.controlGroup} : null,
+    cgroups, notes, kill: paths.filter((path) => cgroupPathOf(unit, path) && !SETTLED.has(cgroups[path]))};
+}
+
+// One pass of the release gate over a run's scopes, in runUnits order. Kills what is not settled.
+// Answers {settled, units}: settled only when every unit is.
+export function settleRun({runId, recorded = {}, ask = askSystemd, stateOf, kill}) {
+  const units = [];
+  for (const unit of runUnits(runId)) units.push(judgeUnit({unit, recorded: recorded[unit] ?? null, answer: ask(unit), stateOf}));
+  for (const each of units) for (const path of each.kill) kill(path);
+  return {settled: units.every((each) => each.state === 'settled'), units};
+}
+
+// The supervisor's record of the run's scopes (scopeStateText): {ok: true, recorded: {unit: cgroup}},
+// with nothing recorded when there is no file, or {ok: false, detail} when it cannot be read.
+export function parseScopeRecord(text) {
+  const recorded = {};
+  for (const line of String(text).split('\n')) {
+    if (!line) continue;
+    const match = /^(lab-images-[a-f0-9]{12}(?:-thermal|-supervisor)?\.scope) (\S+)$/.exec(line);
+    if (!match) return {ok: false, detail: `unreadable scope record line: ${line.slice(0, 120)}`};
+    if (match[2] !== '-') recorded[match[1]] = match[2];
+  }
+  return {ok: true, recorded};
+}
+
+// Supervises a run already started in `scope`; `helpers` are scopes that end with it (the thermal
+// reader's). `read` answers a promise of the owner's reading. Answers {stop, done}. `stop(reason,
+// detail)` stops the run, and only the first stop is kept. `done` resolves once every scope has
+// settled, or once settling one has failed, with the outcome.
+export function superviseRun({read, expected, scope, helpers = [], record, wallMs, readTimeoutMs = READ_TIMEOUT_MS,
+  intervalMs = 1000, emptyTimeoutMs = 10_000, timers = TIMERS}) {
   if (!(Number.isFinite(wallMs) && wallMs > 0)) throw new TypeError('superviseRun needs a positive wall limit');
   let first = null;
   let finishing = null;
   let samples = 0;
+  let inFlight = false;
   const peak = {cpu: null, nvme: null};
   let resolveDone;
   const done = new Promise((resolveIt) => { resolveDone = resolveIt; });
@@ -140,7 +314,13 @@ export function superviseRun({read, expected, scope, record, wallMs, intervalMs 
     if (finishing) return finishing;
     timers.clearInterval(tick);
     timers.clearTimeout(wall);
-    finishing = emptyScope(scope, {timers, timeoutMs: emptyTimeoutMs}).then((emptied) => {
+    const all = [scope, ...helpers];
+    finishing = Promise.all(all.map((each) => emptyScope(each, {timers, timeoutMs: emptyTimeoutMs}))).then((results) => {
+      const [own] = results;
+      const scopes = Object.fromEntries(all.map((each, index) => [each.unit ?? `scope-${index}`, {state: results[index].state,
+        kills: results[index].kills, waitedMs: results[index].waitedMs}]));
+      const emptied = {empty: results.every((result) => result.empty), populatedAtStart: own.populatedAtStart, kills: own.kills,
+        waitedMs: Math.max(...results.map((result) => result.waitedMs)), scopes};
       record({t: 'emptied', ...emptied});
       const outcome = {driverCode, stop: first, samples, peak, ...emptied};
       resolveDone(outcome);
@@ -155,14 +335,7 @@ export function superviseRun({read, expected, scope, record, wallMs, intervalMs 
     }
     return finish(null);
   };
-  const sample = () => {
-    if (finishing) return;
-    let reading;
-    try {
-      reading = read();
-    } catch (error) {
-      reading = {state: 'error', reason: String(error?.message ?? error), cpuCelsius: null, nvmeCelsius: null};
-    }
+  const judge = (reading) => {
     samples += 1;
     const compact = compactReading(reading);
     for (const part of PARTS) {
@@ -171,6 +344,25 @@ export function superviseRun({read, expected, scope, record, wallMs, intervalMs 
     record({t: 'thermal', at: new Date(timers.now()).toISOString(), ...compact});
     const verdict = judgeReading(reading, expected);
     if (verdict) stop(verdict.reason, verdict.detail, reading);
+  };
+  // One read at a time, each with its own deadline on this thread. A read that never answers is a
+  // lost reading at its deadline, and the run stops then, whatever the read is doing.
+  const sample = () => {
+    if (finishing || inFlight) return;
+    inFlight = true;
+    const deadline = timers.setTimeout(() => {
+      if (finishing) return;
+      const detail = `no reading within ${readTimeoutMs} ms`;
+      record({t: 'thermal', at: new Date(timers.now()).toISOString(), ...compactReading({state: 'timeout', reason: detail})});
+      stop(STOP_REASON.TELEMETRY, detail);
+    }, readTimeoutMs);
+    Promise.resolve().then(read).then((reading) => reading, (error) => (
+      {state: 'error', reason: String(error?.message ?? error), cpuCelsius: null, nvmeCelsius: null}
+    )).then((reading) => {
+      timers.clearTimeout(deadline);
+      inFlight = false;
+      if (!finishing) judge(reading);
+    });
   };
   tick = timers.setInterval(sample, intervalMs);
   wall = timers.setTimeout(() => stop(STOP_REASON.WALL, `the run passed its wall limit of ${Math.round(wallMs / 1000)} s`), wallMs);
@@ -185,21 +377,80 @@ export function exitCodeOf(outcome) {
   return Number.isInteger(outcome.driverCode) ? outcome.driverCode : 1;
 }
 
-// Whether the limits the kernel applies to the scope are the ones asked for.
-export function checkLimits(observed, limits) {
-  const problems = [];
-  const [quota, period] = String(observed.cpuMax ?? '').trim().split(/\s+/);
-  if (quota === 'max' || !(Number(quota) > 0 && Number(period) > 0)) problems.push(`cpu.max is ${observed.cpuMax}`);
-  else if (Math.round((Number(quota) / Number(period)) * 100) !== limits.cpuQuotaPercent) {
-    problems.push(`cpu.max ${observed.cpuMax} is not ${limits.cpuQuotaPercent}%`);
-  }
-  if (!/^\d+$/.test(String(observed.memoryMax ?? '').trim())) problems.push(`memory.max is ${observed.memoryMax}`);
-  if (Number(String(observed.pidsMax ?? '').trim()) !== limits.tasksMax) problems.push(`pids.max ${observed.pidsMax} is not ${limits.tasksMax}`);
-  return problems;
+// The supervisor's side of the thermal reader: JSON lines from the reader go to whoever listens.
+export function createTelemetryChannel({send}) {
+  let buffer = '';
+  let listener = null;
+  return {
+    push(chunk) {
+      buffer += chunk;
+      let at;
+      while ((at = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, at);
+        buffer = buffer.slice(at + 1);
+        let message;
+        try { message = JSON.parse(line); } catch { message = {t: 'error', message: `unreadable reader line: ${line.slice(0, 200)}`}; }
+        listener?.(message);
+      }
+    },
+    listen(fn) { listener = fn; },
+    send,
+  };
 }
 
-function readText(path) {
-  return readFileSync(path, 'utf8');
+// One reading through the reader. Its deadline is the caller's (superviseRun).
+export function readThroughReader(channel) {
+  return new Promise((resolveIt, rejectIt) => {
+    channel.listen((message) => {
+      if (message.t === 'reading') { channel.listen(null); resolveIt(message.reading); }
+      else if (message.t === 'error') { channel.listen(null); rejectIt(new Error(message.message)); }
+    });
+    channel.send('read');
+  });
+}
+
+// Admission through the reader. The owner may wait between its reads (a hold); the reader reports
+// each read and each wait, and the deadline runs from the last report. A read must answer within
+// `readTimeoutMs`, and an announced wait of `ms` must end within `ms + readTimeoutMs`. Answers
+// {ok, outcome, reading?, reason?}; it never throws.
+export function admitThroughReader(channel, {readTimeoutMs = READ_TIMEOUT_MS, onEvent = () => {}, timers = TIMERS} = {}) {
+  return new Promise((resolveIt) => {
+    let timer = null;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      timers.clearTimeout(timer);
+      channel.listen(null);
+      resolveIt(result);
+    };
+    const arm = (ms, what) => {
+      timers.clearTimeout(timer);
+      timer = timers.setTimeout(() => finish({ok: false, outcome: 'telemetry-timeout', reason: `no ${what} within ${ms} ms`}), ms);
+    };
+    channel.listen((message) => {
+      onEvent(message);
+      if (message.t === 'read') arm(readTimeoutMs, 'decision after a reading');
+      else if (message.t === 'sleep') {
+        if (Number.isFinite(message.ms) && message.ms >= 0) arm(message.ms + readTimeoutMs, `reading after the owner's wait of ${message.ms} ms`);
+        else finish({ok: false, outcome: 'telemetry-error', reason: `unusable wait: ${JSON.stringify(message.ms)}`});
+      } else if (message.t === 'admission') finish({ok: message.ok === true, outcome: message.outcome, reading: message.reading});
+      else if (message.t === 'error') finish({ok: false, outcome: 'telemetry-error', reason: message.message});
+    });
+    arm(readTimeoutMs, 'reading');
+    channel.send('admit');
+  });
+}
+
+// The run's scope file: one line per scope, `<unit> <cgroup>`, or `<unit> -` before it is verified.
+export function scopeStateText(entries) {
+  return entries.map(({unit, cgroup}) => `${unit} ${cgroup ?? '-'}\n`).join('');
+}
+
+function writeScopeState(path, entries) {
+  const temporary = `${path}.tmp`;
+  writeFileSync(temporary, scopeStateText(entries));
+  renameSync(temporary, path);
 }
 
 // The scope's cgroup directory, from a process's /proc/<pid>/cgroup (cgroup v2: `0::<path>`), when
@@ -210,17 +461,18 @@ export function cgroupOf(procCgroupText, unit) {
   return path && path.split('/').at(-1) === unit ? path : null;
 }
 
-// Starts `command args` in a transient systemd user scope named `unit` with the given limits. Answers
-// {ok: true, scope} once the process has joined the scope and the kernel applies the limits, or
-// {ok: false, reason} with nothing left running.
-export async function startScope({unit, limits, command, args, cwd, env = process.env, cgroupRoot = '/sys/fs/cgroup',
-  joinTimeoutMs = 10_000, timers = TIMERS}) {
+// Starts `command args` in a transient systemd user scope named `unit` with the given limits.
+// `onIntent` runs before anything is spawned. Answers {ok: true, scope} once the process has joined
+// the scope and the kernel applies the limits, or {ok: false, reason} with the scope emptied.
+export async function startScope({unit, limits, memoryBasis, command, args, cwd, env = process.env, cgroupRoot = '/sys/fs/cgroup',
+  joinTimeoutMs = 10_000, timers = TIMERS, onIntent = () => {}}) {
+  onIntent();
   const child = spawn('systemd-run', ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`,
     '-p', `CPUQuota=${limits.cpuQuotaPercent}%`, '-p', `MemoryMax=${limits.memoryMax}`, '-p', `TasksMax=${limits.tasksMax}`,
     '--', command, ...args], {cwd, env, stdio: ['pipe', 'pipe', 'inherit']});
   let exitCode = null;
   let exitSignal = null;
-  // A run killed by a signal exits as a shell reports it, 128 plus the signal's number.
+  // A process killed by a signal exits as a shell reports it, 128 plus the signal's number.
   const exited = new Promise((done) => {
     child.on('error', () => { exitCode ??= 127; done(exitCode); });
     child.on('exit', (code, signal) => {
@@ -232,12 +484,12 @@ export async function startScope({unit, limits, command, args, cwd, env = proces
   const started = timers.now();
   let path = null;
   while (!path) {
-    if (exitCode !== null) return {ok: false, reason: `systemd-run exited ${exitCode} before ${unit} held the run`};
+    if (exitCode !== null) return {ok: false, reason: `systemd-run exited ${exitCode} before ${unit} held the process`};
     try { path = cgroupOf(readText(`/proc/${child.pid}/cgroup`), unit); } catch { /* not yet, or gone */ }
     if (path) break;
     if (timers.now() - started >= joinTimeoutMs) {
       child.kill('SIGKILL');
-      return {ok: false, reason: `${unit} did not hold the run within ${joinTimeoutMs} ms`};
+      return {ok: false, reason: `${unit} did not hold the process within ${joinTimeoutMs} ms`};
     }
     await timers.sleep(20);
   }
@@ -246,33 +498,24 @@ export async function startScope({unit, limits, command, args, cwd, env = proces
     unit, child, path, dir, exited,
     get exitSignal() { return exitSignal; },
     // cgroup.kill: SIGKILL to every process in the cgroup and its descendants, forks included.
-    kill() {
-      try { writeFileSync(join(dir, 'cgroup.kill'), '1'); return true; } catch (error) {
-        if (error?.code === 'ENOENT') return false;
-        throw error;
-      }
-    },
-    // A scope that cannot be read is taken as populated: emptiness is never assumed.
-    populated() {
-      try { return !/^populated 0$/m.test(readText(join(dir, 'cgroup.events'))); } catch (error) {
-        return error?.code !== 'ENOENT';
-      }
-    },
+    kill() { return killCgroup(dir); },
+    state() { return readScopeState(dir); },
     observedLimits() {
       const value = (name) => { try { return readText(join(dir, name)).trim(); } catch { return null; } };
       return {cpuMax: value('cpu.max'), memoryMax: value('memory.max'), pidsMax: value('pids.max')};
     },
   };
-  const problems = checkLimits(scope.observedLimits(), limits);
+  const problems = checkLimits(scope.observedLimits(), limits, memoryBasis);
   if (problems.length) {
-    await emptyScope(scope, {timers});
-    return {ok: false, reason: `the scope's limits are not in force: ${problems.join('; ')}`, observed: scope.observedLimits()};
+    const emptied = await emptyScope(scope, {timers});
+    return {ok: false, reason: `the scope's limits are not in force: ${problems.join('; ')}`, observed: scope.observedLimits(), emptied};
   }
   return {ok: true, scope};
 }
 
 export function parseSupervisorArgs(argv) {
-  const options = {runId: null, cpuQuotaPercent: null, memoryMax: null, tasksMax: null, wallSeconds: null, evidence: null, sysRoot: null};
+  const options = {runId: null, cpuQuotaPercent: null, memoryMax: null, tasksMax: null, wallSeconds: null, evidence: null,
+    scopes: null, pageSize: null, sysRoot: null};
   const integer = (text, name) => {
     if (!/^\d+$/.test(text ?? '') || Number(text) <= 0) throw new TypeError(`${name} must be a positive integer`);
     return Number(text);
@@ -290,16 +533,89 @@ export function parseSupervisorArgs(argv) {
     else if (arg === '--tasks-max') options.tasksMax = integer(value(), arg);
     else if (arg === '--wall-seconds') options.wallSeconds = integer(value(), arg);
     else if (arg === '--evidence') options.evidence = value();
+    else if (arg === '--scopes') options.scopes = value();
+    else if (arg === '--page-size') options.pageSize = integer(value(), arg);
     // Simulation only (the lab proof): read sysfs under this directory and no lm-sensors.
     else if (arg === '--sys-root') options.sysRoot = value();
     else throw new TypeError(`unknown argument: ${arg}`);
   }
   if (!RUN_ID.test(options.runId ?? '')) throw new TypeError('--run-id must be 12 lowercase hex digits');
-  if (!MEMORY_MAX.test(options.memoryMax ?? '')) throw new TypeError('--memory-max must be bytes, K, M, G or a percentage');
-  for (const [name, key] of [['--cpu-quota', 'cpuQuotaPercent'], ['--tasks-max', 'tasksMax'], ['--wall-seconds', 'wallSeconds'], ['--evidence', 'evidence']]) {
+  if (!MEMORY_MAX.test(options.memoryMax ?? '')) throw new TypeError('--memory-max must be bytes, K, M, G, T or a percentage of 1 to 100');
+  for (const [name, key] of [['--cpu-quota', 'cpuQuotaPercent'], ['--tasks-max', 'tasksMax'], ['--wall-seconds', 'wallSeconds'],
+    ['--evidence', 'evidence'], ['--scopes', 'scopes'], ['--page-size', 'pageSize']]) {
     if (options[key] === null) throw new TypeError(`${name} is required`);
   }
+  if ((options.pageSize & (options.pageSize - 1)) !== 0 || options.pageSize < 1024) throw new TypeError('--page-size must be a power of two');
   return options;
+}
+
+// The thermal reader (`--thermal-reader`): answers `read` with one reading and `admit` with the
+// owner's admission, reporting each read and each wait of the owner's as it happens. It writes
+// synchronously, so a report is out before the owner's next blocking step.
+async function runThermalReader(argv) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const out = (message) => writeSync(1, `${JSON.stringify(message)}\n`);
+  const at = argv.indexOf('--sys-root');
+  const sysRoot = at === -1 ? null : argv[at + 1];
+  let owner;
+  try { owner = await import(pathToFileURL(join(here, 'thermal-owner.mjs')).href); } catch (error) {
+    out({t: 'error', message: `cannot load the thermal owner: ${error?.message ?? error}`});
+    return 1;
+  }
+  const sources = sysRoot ? {sensors: () => null, sysRoot} : {};
+  const read = () => owner.readThermalHeadroom(sources);
+  const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const lines = createInterface({input: process.stdin});
+  lines.on('line', (line) => {
+    try {
+      if (line === 'read') {
+        out({t: 'reading', reading: read()});
+      } else if (line === 'admit') {
+        const result = owner.waitForThermalHeadroom({
+          read: () => { const reading = read(); out({t: 'read', reading}); return reading; },
+          sleep: (ms) => { out({t: 'sleep', ms}); sleepSync(ms); },
+          log: (text) => out({t: 'log', line: text}),
+        });
+        out({t: 'admission', outcome: result.outcome, ok: result.outcome === owner.HEADROOM.OK, reading: result.reading});
+      } else {
+        out({t: 'error', message: `unknown request: ${line.slice(0, 40)}`});
+      }
+    } catch (error) {
+      out({t: 'error', message: String(error?.message ?? error)});
+    }
+  });
+  return new Promise((done) => lines.on('close', () => done(0)));
+}
+
+// The release gate (`--settle`): one pass of settleRun over the run's scopes. Exits 0 only when every
+// scope is proven empty or gone, and records that as a `settled` fact. Otherwise it kills what it can
+// and exits 1; with `--report` it records what it found as an `unsettled` fact. The remote script
+// runs it until it exits 0, and holds both locks until then.
+function runSettle(argv) {
+  const options = {runId: null, scopes: null, evidence: null, report: false};
+  for (let index = 1; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--report') options.report = true;
+    else if (['--run-id', '--scopes', '--evidence'].includes(arg) && index + 1 < argv.length) {
+      options[{'--run-id': 'runId', '--scopes': 'scopes', '--evidence': 'evidence'}[arg]] = argv[index += 1];
+    } else return SUPERVISOR_EXIT.USAGE;
+  }
+  if (!RUN_ID.test(options.runId ?? '') || !options.scopes || !options.evidence) return SUPERVISOR_EXIT.USAGE;
+  let record;
+  try { record = parseScopeRecord(readText(options.scopes)); } catch (error) {
+    record = error?.code === 'ENOENT' ? {ok: true, recorded: {}} : {ok: false, detail: `cannot read the scope record: ${error?.code ?? error}`};
+  }
+  const result = settleRun({runId: options.runId, recorded: record.ok ? record.recorded : {},
+    stateOf: (path) => readScopeState(join('/sys/fs/cgroup', path)), kill: (path) => killCgroup(join('/sys/fs/cgroup', path))});
+  const settled = result.settled && record.ok;
+  if (settled || options.report) {
+    const line = JSON.stringify({t: settled ? 'settled' : 'unsettled', runId: options.runId, at: new Date().toISOString(),
+      ...(record.ok ? {} : {record: record.detail}), units: result.units.map(({unit, state, systemd, cgroups, notes}) => ({unit, state, systemd, cgroups, notes}))});
+    try { appendFileSync(options.evidence, `${line}\n`); } catch { /* the controller may still get the fact */ }
+    // The session may be gone: a failed write never decides the gate.
+    try { writeSync(1, `LAB ${line}\n`); } catch { /* gone */ }
+  }
+  return settled ? SETTLE_EXIT.SETTLED : SETTLE_EXIT.UNSETTLED;
 }
 
 async function main(argv) {
@@ -311,6 +627,8 @@ async function main(argv) {
   }
   const {runId} = options;
   const unit = unitName(runId);
+  const telemetryUnit = telemetryUnitName(runId);
+  const supervisorUnit = supervisorUnitName(runId);
   let outputLost = false;
   let onOutputLost = () => {};
   process.stdout.on('error', () => {
@@ -326,34 +644,75 @@ async function main(argv) {
     try { appendFileSync(options.evidence, `${line}\n`); } catch { /* the controller still has the fact */ }
     send(`LAB ${line}`);
   };
-  // Both modules load before anything starts, so a missing one refuses the run before it begins.
-  const owner = await import(pathToFileURL(join(here, 'thermal-owner.mjs')).href);
+  const refuse = async (code, fact, scopesToEmpty) => {
+    for (const each of scopesToEmpty) record({t: 'emptied', unit: each.unit, ...(await emptyScope(each))});
+    record({t: 'refused', ...fact});
+    return code;
+  };
+  // Every process this program starts begins in its own scope, which the release gate proves first.
+  let ownCgroup = null;
+  try { ownCgroup = cgroupOf(readText('/proc/self/cgroup'), supervisorUnit); } catch { /* refused below */ }
+  if (!ownCgroup) return refuse(SUPERVISOR_EXIT.SCOPE_REFUSED, {reason: `the supervisor does not run in ${supervisorUnit}`}, []);
+  const bound = [{unit: supervisorUnit, cgroup: ownCgroup}];
+  writeScopeState(options.scopes, bound);
+  // Before the run starts, a signal ends admission; once it runs, a signal stops it.
+  let runStop = null;
+  let abortWith;
+  const aborted = new Promise((resolveIt) => { abortWith = resolveIt; });
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(signal, () => (runStop ? runStop(STOP_REASON.SIGNAL, signal) : abortWith({reason: STOP_REASON.SIGNAL, detail: signal})));
+  }
   const {createFrameReader} = await import(pathToFileURL(join(here, 'lab-session.mjs')).href);
-  const sources = options.sysRoot ? {sensors: () => null, sysRoot: options.sysRoot} : {};
-  const read = () => owner.readThermalHeadroom(sources);
+  const memoryBasis = {totalBytes: totalmem(), pageSize: options.pageSize};
 
-  const admission = owner.waitForThermalHeadroom({read, log: (line) => record({t: 'supervision', phase: 'admission-wait', line})});
+  // The thermal reader, in its own scope.
+  const telemetryStart = await startScope({unit: telemetryUnit, limits: TELEMETRY_LIMITS, memoryBasis, command: process.execPath,
+    args: [fileURLToPath(import.meta.url), '--thermal-reader', ...(options.sysRoot ? ['--sys-root', options.sysRoot] : [])],
+    cwd: process.cwd(), onIntent: () => writeScopeState(options.scopes, [...bound, {unit: telemetryUnit, cgroup: null}])});
+  if (!telemetryStart.ok) {
+    return refuse(SUPERVISOR_EXIT.SCOPE_REFUSED, {reason: `thermal reader scope refused: ${telemetryStart.reason}`}, []);
+  }
+  const telemetry = telemetryStart.scope;
+  bound.push({unit: telemetryUnit, cgroup: telemetry.path});
+  writeScopeState(options.scopes, bound);
+  telemetry.child.stdin.on('error', () => {});
+  const channel = createTelemetryChannel({send: (line) => telemetry.child.stdin.write(`${line}\n`)});
+  telemetry.child.stdout.on('data', (chunk) => channel.push(chunk));
+
+  const admission = await Promise.race([
+    admitThroughReader(channel, {onEvent: (message) => {
+      if (message.t === 'log') record({t: 'supervision', phase: 'admission-wait', line: message.line});
+    }}),
+    aborted.then(({reason, detail}) => ({ok: false, outcome: reason, reason: detail})),
+  ]);
   record({t: 'supervision', phase: 'admission', unit, outcome: admission.outcome, reading: compactReading(admission.reading),
-    simulated: Boolean(options.sysRoot), pid: process.pid});
+    ...(admission.reason ? {reason: admission.reason} : {}), simulated: Boolean(options.sysRoot), pid: process.pid,
+    readerPid: telemetry.child.pid});
   const expected = expectedTelemetry(admission.reading);
-  if (admission.outcome !== owner.HEADROOM.OK || Object.keys(expected).length === 0) {
-    record({t: 'refused', reason: `thermal admission refused: ${admission.outcome} (${admission.reading?.reason ?? 'no reading'})`});
-    return SUPERVISOR_EXIT.ADMISSION_REFUSED;
+  if (!admission.ok || Object.keys(expected).length === 0) {
+    return refuse(SUPERVISOR_EXIT.ADMISSION_REFUSED,
+      {reason: `thermal admission refused: ${admission.outcome} (${admission.reason ?? admission.reading?.reason ?? 'no reading'})`}, [telemetry]);
   }
 
   const limits = {cpuQuotaPercent: options.cpuQuotaPercent, memoryMax: options.memoryMax, tasksMax: options.tasksMax};
-  const started = await startScope({unit, limits, command: process.execPath, args: [join(here, 'driver.mjs')], cwd: process.cwd()});
+  const started = await startScope({unit, limits, memoryBasis, command: process.execPath, args: [join(here, 'driver.mjs')], cwd: process.cwd(),
+    onIntent: () => writeScopeState(options.scopes, [...bound, {unit, cgroup: null}])});
   if (!started.ok) {
-    record({t: 'refused', reason: `run scope refused: ${started.reason}`, ...(started.observed ? {observed: started.observed} : {})});
-    return SUPERVISOR_EXIT.SCOPE_REFUSED;
+    return refuse(SUPERVISOR_EXIT.SCOPE_REFUSED,
+      {reason: `run scope refused: ${started.reason}`, ...(started.observed ? {observed: started.observed} : {})}, [telemetry]);
   }
   const {scope} = started;
-  record({t: 'supervision', phase: 'scope', unit, cgroup: scope.path, driverPid: scope.child.pid, limits, observed: scope.observedLimits(), expected});
+  bound.push({unit, cgroup: scope.path});
+  writeScopeState(options.scopes, bound);
+  record({t: 'supervision', phase: 'scope', unit, cgroup: scope.path, telemetryCgroup: telemetry.path, supervisorCgroup: ownCgroup,
+    driverPid: scope.child.pid, limits, observed: scope.observedLimits(), memoryBasis, expected});
 
-  const run = superviseRun({read, expected, scope, record, wallMs: options.wallSeconds * 1000});
+  const run = superviseRun({read: () => readThroughReader(channel), expected, scope, helpers: [telemetry], record,
+    wallMs: options.wallSeconds * 1000});
+  runStop = run.stop;
+  aborted.then(({reason, detail}) => run.stop(reason, detail));
   onOutputLost = () => run.stop(STOP_REASON.CONTROLLER, 'the session output is gone');
   if (outputLost) onOutputLost();
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => run.stop(STOP_REASON.SIGNAL, signal));
 
   // The driver's facts go out line by line through this one writer.
   let pending = '';
@@ -385,13 +744,19 @@ async function main(argv) {
   const outcome = await run.done;
   record({t: 'supervision', phase: 'finished', unit, driverCode: outcome.driverCode, driverSignal: scope.exitSignal,
     stop: outcome.stop, samples: outcome.samples, peak: outcome.peak, empty: outcome.empty, kills: outcome.kills,
-    waitedMs: outcome.waitedMs});
+    waitedMs: outcome.waitedMs, scopes: outcome.scopes});
   return exitCodeOf(outcome);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2)).then((code) => process.exit(code), (error) => {
-    try { process.stdout.write(`LAB ${JSON.stringify({t: 'error', reason: `supervisor: ${error?.message ?? error}`})}\n`); } catch { /* gone */ }
-    process.exit(1);
-  });
+  const argv = process.argv.slice(2);
+  if (argv[0] === '--settle') {
+    process.exit(runSettle(argv));
+  } else {
+    const entry = argv[0] === '--thermal-reader' ? runThermalReader(argv) : main(argv);
+    entry.then((code) => process.exit(code), (error) => {
+      try { process.stdout.write(`LAB ${JSON.stringify({t: 'error', reason: `supervisor: ${error?.message ?? error}`})}\n`); } catch { /* gone */ }
+      process.exit(1);
+    });
+  }
 }

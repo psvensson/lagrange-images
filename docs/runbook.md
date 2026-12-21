@@ -213,28 +213,51 @@ file's measured time.
 machine's lock, `${LAB_LOCK_DIR:-$HOME/.lab}/machine.lock`, with a wait of 600 s, and writes its
 holder record, as the Lagrange repository's `docs/development/home-lab.md` sets out. A machine held
 for the whole wait refuses the run (exit 98), and its files go to the other workers. Inside that
-lock it takes the checkout's own lock. Then `scripts/lab-supervisor.mjs`:
+lock it takes the checkout's own lock. Then it starts `scripts/lab-supervisor.mjs` in the run's
+first scope, `lab-images-<run id>-supervisor.scope`. The supervisor:
 
-- asks Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`) for headroom. It
-  refuses the run unless the owner answers `headroom-ok`. An unmeasurable host is refused too, and
-  so is a skip. The sources that answered are the run's expected sensors;
+- starts a thermal reader in its own scope, `lab-images-<run id>-thermal.scope`. Every read of the
+  thermal owner happens there, never on the supervisor's own thread, so a read that never returns
+  cannot keep the supervisor from stopping the run;
+- asks Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`), through the reader,
+  for headroom. It refuses the run unless the owner answers `headroom-ok`. An unmeasurable host is
+  refused too, and so is a skip. So is a read that does not answer within 5 s, or a wait of the
+  owner's that overruns its announced length by more than that. The sources that answered are the
+  run's expected sensors;
 - runs the driver in its own transient systemd user scope, `lab-images-<run id>.scope`, with limits
-  for the whole tree, and checks that the kernel applies them. By default the limits are CPU at one
-  core per slot, memory at half the machine's, and 4096 tasks. They can be set per node with
-  `cpuQuota` (percent), `memoryMax` and `tasksMax`;
-- reads the owner once a second and records every reading. It stops the run at the first of:
+  for the whole tree. Before the driver gets any input, it compares the kernel's values with the
+  ones asked for, memory to the byte. By default the limits are CPU at one core per slot, memory at
+  half the machine's, and 4096 tasks. They can be set per node with `cpuQuota` (percent), `memoryMax`
+  (bytes, `K`, `M`, `G`, `T`, or a whole percentage) and `tasksMax`;
+- reads the owner once a second through the reader and records every reading. It stops the run at
+  the first of:
   - the owner's hold (CPU package at 75 °C, NVMe at 78 °C: the owner's policy, not this
     repository's);
   - a reading in which an expected sensor is missing, invalid, or answered by another source;
+  - a read that does not answer within 5 s;
   - the wall limit, which is the controller's timeout plus 120 s;
   - the controller's loss: its input closed before the end command, or its output gone;
   - a signal;
-- stops by writing the scope's `cgroup.kill`. This kills every process in the scope, whatever its
+- stops by writing each scope's `cgroup.kill`. This kills every process in it, whatever its
   session, working directory or parent. A run that ends on its own is emptied the same way.
 
-The script that runs the supervisor releases the locks only once the scope is empty, also when the
-supervisor itself was killed. A stopped worker's files go back on the queue once, as a dropped
-worker's do.
+When the supervisor has exited, however it ended, the script runs the release gate
+(`lab-supervisor.mjs --settle`) until it proves all three scopes empty or gone, and only then
+releases the locks. The gate asks systemd for each unit's cgroup and also reads the cgroups the
+supervisor recorded in `.lab/runs/<run id>.scopes`. The supervisor's scope comes first: everything
+the supervisor starts begins there, so once that scope is settled nothing can join the others. A
+lookup that fails, or a cgroup that cannot be read, is unknown, and an unknown scope keeps both
+locks held. The gate reports what holds them after a second and then twice a minute. A stopped
+worker's files go back on the queue once, as a dropped worker's do.
+
+The verdict has two parts. **Coverage**: every file ran to completion somewhere. **Supervision**:
+every worker's cleanup is confirmed, which needs the gate's `settled` fact. A worker is `clean`
+when the gate settled and the supervisor, if it admitted the run, finished and emptied its scopes
+itself. It is `failed` when the supervisor could not empty them, left no finished record, or the
+gate reported scopes it could not settle. It is `unconfirmed` when the session ended without the
+gate's answer: the worker may still hold the run. Its `.lab/runs/<run id>.jsonl` says how it ended.
+The run is ok only when both parts are. A clean stop does not fail it: the stopped worker's files
+run elsewhere, and the receipt keeps the stop's first cause.
 
 The receipt's `supervision` names, for each worker:
 - the run id;
@@ -242,7 +265,8 @@ The receipt's `supervision` names, for each worker:
 - the admission reading;
 - the scope, and the limits the kernel applied;
 - the first stop;
-- how the scope emptied.
+- how the scopes emptied, and the gate's answer;
+- its supervision verdict.
 
 Every reading is in the `.thermal.jsonl` file beside the receipt, and on the worker in
 `.lab/runs/<run id>.jsonl`. The owner comes from a Lagrange checkout named in `lab.json`. It is never
@@ -252,10 +276,12 @@ copied into this repository, and a run refuses to start without it:
 {"thermalOwner": "/path/to/lagrange/scripts/checks/wait-for-thermal-headroom.js"}
 ```
 
-The supervisor's decisions are proved in CI by `test/lab-supervisor.test.js`. The real scope, the
-kill, the locks and the owner's reader are proved on a lab host by `scripts/lab-supervisor-proof.mjs`.
-That proof uses a harmless tree of sleeping processes and readings from a simulated sysfs tree, and
-its mutants must fail it (see the file).
+The supervisor's and the gate's decisions are proved in CI by `test/lab-supervisor.test.js`, and
+the verdict by `test/lab-suite.test.js`. The real scopes, the kill, the locks, the gate and the
+owner's reader are proved on a lab host by `scripts/lab-supervisor-proof.mjs`. That proof uses a
+harmless tree of sleeping processes, readings from a simulated sysfs tree (a FIFO for a read that
+never returns), and stand-ins for a failing `systemctl` and a wrong memory limit. Its mutants must
+fail it (see the file).
 
 Workers are the inventory's Linux nodes with the `runner` role that answer SSH at the start of the
 run. The controller's own machine is never used (a node whose probed boot id equals the

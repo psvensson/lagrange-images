@@ -15,6 +15,7 @@ import {
   recordTimings,
   renderRemoteScript,
   selectWorkers,
+  judgeSupervision,
   summarizeSupervision,
   simulateSchedule,
   updateLearning,
@@ -22,6 +23,7 @@ import {
 import labSuiteReporter from '../scripts/lab-suite-reporter.mjs';
 import {LANE_FLAGS, parseCommand} from '../scripts/lab-suite-worker.mjs';
 import {createFrameReader} from '../scripts/lab-session.mjs';
+import {SUPERVISOR_EXIT} from '../scripts/lab-supervisor.mjs';
 
 // The lab fan-out (scripts/lab-suite.mjs). These proofs cover its pure parts: which files node
 // would run, which workers qualify, how files are shared out, the program a worker runs, how the
@@ -197,8 +199,8 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   assert.match(script, /DIR="\$HOME"\/'lab\/lagrange-images'/, 'a home-relative directory expands on the worker');
   const machine = script.indexOf('flock -w 600 8');
   const checkout = script.indexOf('flock -w 900 9');
-  const supervisor = script.indexOf('node .lab/supervisor.mjs');
-  const gate = script.indexOf('cgroup.kill');
+  const supervisor = script.indexOf('.lab/supervisor.mjs --run-id');
+  const gate = script.indexOf('.lab/supervisor.mjs --settle');
   assert.ok(machine > 0 && machine < checkout && checkout < supervisor && supervisor < gate,
     'the machine lock comes first, the checkout lock inside it, and the release gate after the supervisor');
   assert.match(script, /exec 8>"\$LAB_LOCK_DIR\/machine\.lock"/);
@@ -211,12 +213,17 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   assert.deepEqual(unpackedSources(script), {
     '.lab/driver.mjs': REMOTE.driverSource, '.lab/lab-session.mjs': REMOTE.sessionSource, '.lab/supervisor.mjs': REMOTE.supervisorSource, '.lab/thermal-owner.mjs': REMOTE.thermalOwnerSource,
   });
-  assert.match(script, /node \.lab\/supervisor\.mjs --run-id "\$RUN" --cpu-quota 300 --memory-max 50% --tasks-max 4096 --wall-seconds 1920 --evidence "\.lab\/runs\/\$RUN\.jsonl"\n/);
+  assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-supervisor\.scope" -- "\$NODE" \.lab\/supervisor\.mjs --run-id "\$RUN" --cpu-quota 300 --memory-max 50% --tasks-max 4096 --wall-seconds 1920 --page-size "\$PAGE" --evidence "\.lab\/runs\/\$RUN\.jsonl" --scopes "\.lab\/runs\/\$RUN\.scopes"\n/,
+    'the supervisor runs in its own scope, so everything it starts is in a scope the gate knows by name');
   assert.doesNotMatch(script, /--sys-root/, 'a real run reads the machine\'s own sensors');
   assert.doesNotMatch(script, /exec node/, 'the script outlives the supervisor, to empty the scope before the locks go');
   assert.match(script, /trap ':' HUP INT TERM/);
-  assert.match(script, /while \[ -n "\$SCOPE" \] && \[ -d "\$SCOPE" \] && ! grep -qx 'populated 0' "\$SCOPE\/cgroup\.events"/);
-  assert.match(script, /done\nexit \$CODE\n$/);
+  // The release gate: the locks go only when the gate exits 0, and nothing else ends the loop.
+  assert.match(script, /\nwhile :; do\n  REPORT=\n  \[ \$\(\(TRIES % 30\)\) -eq 1 \] && REPORT=--report\n  "\$NODE" \.lab\/supervisor\.mjs --settle --run-id "\$RUN" --scopes "\.lab\/runs\/\$RUN\.scopes" --evidence "\.lab\/runs\/\$RUN\.jsonl" \$REPORT <\/dev\/null 2>\/dev\/null && break\n  TRIES=\$\(\(TRIES \+ 1\)\)\n  sleep 1\ndone\nexit \$CODE\n$/);
+  assert.equal((script.match(/\bbreak\b/g) ?? []).length, 1, 'one way out of the gate');
+  assert.doesNotMatch(script, /\bfind \/sys|cgroup\.events|cgroup\.kill/, 'the script itself never looks a scope up or judges it');
+  const preflight = script.indexOf('getconf PAGESIZE');
+  assert.ok(preflight > 0 && preflight < supervisor, 'node and the page size are checked before anything starts');
   assert.match(renderRemoteScript({...REMOTE, thermalSimulation: {sysRoot: '/tmp/proof/sys'}}), /--sys-root '\/tmp\/proof\/sys'\n/);
 });
 
@@ -236,28 +243,81 @@ test('the worker program refuses a directory, limit, identity or holder value it
   assert.throws(() => renderRemoteScript({...REMOTE, thermalSimulation: {sysRoot: '/tmp/$(id)'}}), /simulated sysfs root/);
 });
 
+// One worker's supervision facts, as the supervisor and the release gate send them.
+const RUN_FACTS = Object.freeze({
+  admission: {t: 'supervision', phase: 'admission', runId: '0123456789ab', outcome: 'headroom-ok', reading: {cpu: 50}, simulated: false},
+  scope: {t: 'supervision', phase: 'scope', runId: '0123456789ab', unit: 'lab-images-0123456789ab.scope', cgroup: '/x', limits: {}, observed: {}, expected: {cpu: 'c'}},
+  finished: {t: 'supervision', phase: 'finished', runId: '0123456789ab', driverCode: 0, samples: 2, peak: {cpu: 50}, empty: true, kills: 1, waitedMs: 12},
+  settled: {t: 'settled', runId: '0123456789ab', at: 'T', units: [{unit: 'lab-images-0123456789ab.scope', state: 'settled', systemd: null, cgroups: {}}]},
+});
+const JOB = Object.freeze({id: 1, lane: 'fast', file: 'test/a.test.js'});
+const DONE = Object.freeze({t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 0, ms: 5});
+const cleanRun = (...middle) => [RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, ...middle, RUN_FACTS.finished, RUN_FACTS.settled];
+
 test('a refused or stopped worker is noted, its files run elsewhere, and the receipt keeps its supervision', () => {
-  const job = {id: 1, lane: 'fast', file: 'test/a.test.js'};
-  const supervision = [
-    {t: 'supervision', phase: 'admission', runId: '0123456789ab', outcome: 'headroom-ok', reading: {cpu: 50}, simulated: false},
-    {t: 'supervision', phase: 'scope', unit: 'lab-images-0123456789ab.scope', cgroup: '/x', limits: {}, observed: {}, expected: {cpu: 'c'}},
-    {t: 'ready'},
+  const stoppedRun = [
+    RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'},
     {t: 'thermal', cpu: 70}, {t: 'thermal', cpu: 76},
-    {t: 'stopped', reason: 'thermal-hold', detail: 'cpu 76C >= 75C', at: 'T', reading: {cpu: 76}},
-    {t: 'supervision', phase: 'finished', driverCode: null, samples: 2, peak: {cpu: 76}, empty: true, kills: 1, waitedMs: 12},
+    {t: 'stopped', runId: '0123456789ab', reason: 'thermal-hold', detail: 'cpu 76C >= 75C', at: 'T', reading: {cpu: 76}},
+    {...RUN_FACTS.finished, driverCode: null, peak: {cpu: 76}},
+    RUN_FACTS.settled,
   ];
   const verdict = aggregate([
-    {name: 'hot', facts: supervision, dispatched: [job], sshCode: 76},
+    {name: 'hot', facts: stoppedRun, dispatched: [JOB], sshCode: 76},
     {name: 'busy', facts: [{t: 'refused', reason: 'machine busy: another run holds its lock'}], dispatched: [], sshCode: 98},
-    {name: 'cool', facts: [{t: 'ready'}, {t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 0, ms: 5}], dispatched: [job], sshCode: 0},
+    {name: 'cool', facts: cleanRun(DONE), dispatched: [JOB], sshCode: 0},
   ]);
-  assert.equal(verdict.ok, true, JSON.stringify(verdict.problems));
+  assert.equal(verdict.ok, true, JSON.stringify([verdict.problems, verdict.supervision]));
+  assert.deepEqual([verdict.coverage.ok, verdict.supervision.state], [true, 'clean']);
+  assert.deepEqual(verdict.supervision.workers.hot, {state: 'clean', started: true, admitted: true, reasons: [],
+    firstStop: {reason: 'thermal-hold', detail: 'cpu 76C >= 75C', at: 'T'}}, 'a confirmed clean stop is clean, and keeps its first cause');
+  assert.deepEqual(verdict.supervision.workers.busy, {state: 'clean', started: false, reasons: [], firstStop: null});
   assert.ok(verdict.notes.includes('hot: stopped by its supervisor: thermal-hold (cpu 76C >= 75C)'));
   assert.ok(verdict.notes.includes('busy: refused the run: machine busy: another run holds its lock'));
-  const summary = summarizeSupervision(supervision);
-  assert.deepEqual([summary.runId, summary.admission.outcome, summary.scope.unit, summary.stop.reason, summary.readings, summary.finished.empty],
-    ['0123456789ab', 'headroom-ok', 'lab-images-0123456789ab.scope', 'thermal-hold', 2, true]);
+  const summary = summarizeSupervision(stoppedRun);
+  assert.deepEqual([summary.runId, summary.admission.outcome, summary.scope.unit, summary.stop.reason, summary.readings, summary.finished.empty, summary.settled.at],
+    ['0123456789ab', 'headroom-ok', 'lab-images-0123456789ab.scope', 'thermal-hold', 2, true, 'T']);
   assert.equal(summarizeSupervision([{t: 'refused', reason: 'x'}]).refused, 'x');
+});
+
+test('every file passing is not enough: the run is ok only when each worker\'s cleanup is confirmed', () => {
+  const judged = (facts, sshCode = 0) => {
+    const verdict = aggregate([{name: 'w', facts, dispatched: [JOB], sshCode}]);
+    return {ok: verdict.ok, coverage: verdict.coverage.ok, supervision: verdict.supervision.state, worker: verdict.supervision.workers.w};
+  };
+  assert.deepEqual(judged(cleanRun(DONE)).ok, true);
+  // The last file passed, then the session was lost before the supervisor and the gate answered.
+  const lost = judged([RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE], 255);
+  assert.deepEqual([lost.ok, lost.coverage, lost.supervision], [false, true, 'unconfirmed']);
+  assert.match(lost.worker.reasons[0], /without the release gate's answer \(ssh exit 255\)/);
+  // The supervisor finished, but the gate's answer never arrived.
+  assert.equal(judged([...cleanRun(DONE)].slice(0, -1), 255).supervision, 'unconfirmed');
+  // The supervisor could not empty its scopes: failed, even if the gate settled them later.
+  const notEmpty = judged([RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE,
+    {...RUN_FACTS.finished, empty: false, scopes: {'lab-images-0123456789ab.scope': {state: 'unknown'}}}, RUN_FACTS.settled], SUPERVISOR_EXIT.NOT_EMPTY);
+  assert.deepEqual([notEmpty.ok, notEmpty.coverage, notEmpty.supervision], [false, true, 'failed']);
+  assert.match(notEmpty.worker.reasons[0], /could not empty its scopes/);
+  assert.equal(judged([RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE, RUN_FACTS.settled], SUPERVISOR_EXIT.NOT_EMPTY).supervision, 'failed', 'exit 77 alone');
+  // The gate reported scopes it could not settle, and the session ended without its answer.
+  const held = judged([...cleanRun(DONE).slice(0, -1), {t: 'unsettled', runId: '0123456789ab', units: [{unit: 'lab-images-0123456789ab.scope', state: 'unknown'}]}], 255);
+  assert.deepEqual([held.supervision, held.worker.reasons], ['failed', ['the release gate could not settle: lab-images-0123456789ab.scope unknown']]);
+  // The supervisor died after admitting the run: the gate settled, but the run's record is missing.
+  const killed = judged([RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE, RUN_FACTS.settled], 137);
+  assert.deepEqual([killed.supervision, killed.worker.reasons], ['failed', ['the supervisor admitted the run and left no finished record']]);
+  // Nothing arrived at all: nobody knows what the worker started.
+  assert.equal(judged([], 255).supervision, 'unconfirmed');
+  assert.equal(judged([{t: 'ready'}, DONE], 0).supervision, 'unconfirmed', 'files without supervision evidence');
+  // A refusal of the supervisor's is clean once the gate settled.
+  assert.equal(judged([RUN_FACTS.admission, {t: 'refused', runId: '0123456789ab', reason: 'thermal admission refused'}, RUN_FACTS.settled], 73).supervision, 'clean');
+});
+
+test('the first stop is the one the receipt keeps', () => {
+  const facts = cleanRun(
+    {t: 'stopped', runId: '0123456789ab', reason: 'telemetry-lost', detail: 'no reading within 5000 ms', at: 'T1'},
+    {t: 'stopped', runId: '0123456789ab', reason: 'controller-lost', detail: 'later', at: 'T2'},
+  );
+  assert.deepEqual(judgeSupervision({facts, sshCode: 76}).firstStop, {reason: 'telemetry-lost', detail: 'no reading within 5000 ms', at: 'T1'});
+  assert.equal(summarizeSupervision(facts).stop.reason, 'telemetry-lost');
 });
 
 test('the driver splits the session into the snapshot and the commands, whatever the chunk boundaries', () => {
@@ -314,7 +374,8 @@ test('the verdict sums every worker, counts sweeps by name, and times each file 
     ]},
     {name: 'c', dispatched: [], sshCode: 255, facts: []},
   ]);
-  assert.equal(green.ok, true);
+  assert.equal(green.coverage.ok, true);
+  assert.deepEqual([green.supervision.state, green.ok], ['unconfirmed', false], 'these sessions carry no supervision evidence, and c never answered');
   assert.deepEqual(green.totals.fast, {tests: 5, pass: 5});
   assert.equal(green.totals.recovery.sweeps, 1);
   assert.deepEqual(green.fileMs.fast['test/a.test.js'], {ms: 900, worker: 'a'}, 'the file\'s whole process, not its tests\' sum');
@@ -346,7 +407,8 @@ test('a lost file, a crash without a reported failure, a worker error or an undi
     {name: 'flaky', sshCode: 255, dispatched: dispatched([1, 'fast', 'test/a.test.js']), facts: [{t: 'ready'}]},
     {name: 'steady', dispatched: dispatched([1, 'fast', 'test/a.test.js']), facts: [{t: 'ready'}, {t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 0, ms: 10}]},
   ]);
-  assert.equal(rerun.ok, true, 'a file lost with a dropped worker and completed on another is not a failure');
+  assert.equal(rerun.coverage.ok, true, 'a file lost with a dropped worker and completed on another is not a coverage failure');
+  assert.equal(rerun.supervision.workers.flaky.state, 'unconfirmed', 'the dropped worker\'s cleanup is not confirmed');
   assert.match(rerun.notes[0], /flaky: \[fast\] test\/a\.test\.js was lost when the worker dropped \(ssh exit 255\) and re-run on another worker/);
 
   const locked = aggregate([{name: 'a', dispatched: [], facts: [{t: 'error', reason: 'another lab run holds this worker'}]}]);
@@ -443,9 +505,10 @@ test('the reporter classifies a test as node counts it: a failing todo or skip i
   assert.deepEqual(real.filter(({t}) => t === 'result').map(({name, nesting, status}) => [name, nesting, status]),
     [['plain child fails', 1, 'fail'], ['plain parent', 0, 'fail']]);
 
-  // The run's FAIL lines are the verdict's failures and its EXIT= is the verdict's `ok`.
-  const verdict = (facts, code) => aggregate([{name: 'w', dispatched: dispatched([1, 'fast', 'test/t.test.js']),
-    facts: [{t: 'ready'}, ...facts, {t: 'done', id: 1, lane: 'fast', file: 'test/t.test.js', code, ms: 80}]}]);
+  // The run's FAIL lines are the verdict's failures and its EXIT= is the verdict's `ok`, here with
+  // the worker's cleanup confirmed.
+  const verdict = (facts, code) => aggregate([{name: 'w', dispatched: dispatched([1, 'fast', 'test/t.test.js']), sshCode: 0,
+    facts: cleanRun(...facts, {t: 'done', id: 1, lane: 'fast', file: 'test/t.test.js', code, ms: 80})}]);
   const todoRun = verdict(directives, 0);
   assert.deepEqual(todoRun.failures, [], 'no FAIL line for a todo or skipped test');
   assert.equal(todoRun.ok, true, 'node exits 0 for this file, and so does the lab run');
