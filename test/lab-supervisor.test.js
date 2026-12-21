@@ -7,6 +7,7 @@ import {join} from 'node:path';
 
 import {
   MEMORY_MAX,
+  SETTLE_GATE,
   STOP_REASON,
   SUPERVISOR_EXIT,
   admitThroughReader,
@@ -16,10 +17,12 @@ import {
   emptyScope,
   expectedMemoryMaxBytes,
   exitCodeOf,
+  gateUnits,
   judgeReading,
   judgeUnit,
   noteSources,
   parseScopeRecord,
+  parseSettleArgs,
   parseSupervisorArgs,
   parseUnitShow,
   readScopeState,
@@ -426,7 +429,7 @@ test('one pass of the release gate asks for the supervisor\'s scope first, kills
   const killed = [];
   const answers = {[SUPERVISOR_UNIT]: notFound, [THERMAL_UNIT]: active(THERMAL_UNIT), [RUN_UNIT]: active(RUN_UNIT)};
   const states = {[cgroupFor(THERMAL_UNIT)]: 'empty', [cgroupFor(RUN_UNIT)]: 'populated'};
-  const pass = () => settleRun({runId: RUN, recorded: {[RUN_UNIT]: cgroupFor(RUN_UNIT)}, ask: (unit) => { asked.push(unit); return answers[unit]; },
+  const pass = () => settleRun({runId: RUN, gate: SETTLE_GATE.GUARDIAN, recorded: {[RUN_UNIT]: cgroupFor(RUN_UNIT)}, ask: (unit) => { asked.push(unit); return answers[unit]; },
     stateOf: (path) => states[path] ?? 'unknown', kill: (path) => killed.push(path)});
   const first = pass();
   assert.deepEqual(asked, [SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT]);
@@ -445,17 +448,32 @@ test('the script\'s gate proves the guardian\'s scope first, then the supervisor
   const killed = [];
   const answers = {[GUARDIAN_UNIT]: notFound, [SUPERVISOR_UNIT]: notFound, [THERMAL_UNIT]: notFound, [RUN_UNIT]: notFound};
   const states = {[cgroupFor(GUARDIAN_UNIT)]: 'populated'};
-  const pass = (guardian) => settleRun({runId: RUN, guardian, recorded: {[GUARDIAN_UNIT]: cgroupFor(GUARDIAN_UNIT)},
+  const pass = (gate) => settleRun({runId: RUN, gate, recorded: {[GUARDIAN_UNIT]: cgroupFor(GUARDIAN_UNIT)},
     ask: (unit) => { asked.push(unit); return answers[unit]; }, stateOf: (path) => states[path] ?? 'unknown', kill: (path) => killed.push(path)});
-  const first = pass(true);
+  const first = pass(SETTLE_GATE.SCRIPT);
   assert.deepEqual(asked, runUnitsWithGuardian(RUN));
   assert.deepEqual([first.settled, first.units[0].state, killed], [false, 'populated', [cgroupFor(GUARDIAN_UNIT)]],
     'a launch left in the guardian\'s scope is killed before the locks can go');
   states[cgroupFor(GUARDIAN_UNIT)] = 'gone';
-  assert.equal(pass(true).settled, true);
+  assert.equal(pass(SETTLE_GATE.SCRIPT).settled, true);
   asked.length = 0;
-  assert.equal(pass(false).settled, true);
+  assert.equal(pass(SETTLE_GATE.GUARDIAN).settled, true);
   assert.deepEqual(asked, runUnits(RUN));
+  assert.throws(() => pass('controller'), /unknown release gate/);
+});
+
+test('each release gate names itself: the guardian\'s proves the run\'s three scopes, the script\'s all four with the guardian\'s record, and nothing else is a gate', () => {
+  assert.deepEqual(gateUnits(RUN, 'guardian'), runUnits(RUN));
+  assert.deepEqual(gateUnits(RUN, 'script'), runUnitsWithGuardian(RUN));
+  const base = ['--run-id', RUN, '--scopes', 's', '--evidence', 'e'];
+  assert.deepEqual(parseSettleArgs(['--settle', '--gate', 'guardian', ...base]),
+    {gate: 'guardian', runId: RUN, scopes: 's', evidence: 'e', guardian: null, report: false});
+  assert.deepEqual(parseSettleArgs(['--settle', '--gate', 'script', ...base, '--guardian', 'g', '--report']),
+    {gate: 'script', runId: RUN, scopes: 's', evidence: 'e', guardian: 'g', report: true});
+  for (const argv of [base, ['--gate', 'controller', ...base], ['--gate', 'script', ...base], ['--gate', 'guardian', ...base, '--guardian', 'g'],
+    ['--gate', 'guardian', '--run-id', 'x', '--scopes', 's', '--evidence', 'e'], ['--gate', 'guardian', ...base, '--extra']]) {
+    assert.equal(parseSettleArgs(['--settle', ...argv]), null, argv.join(' '));
+  }
 });
 
 test('the scope record names each scope once it is verified', () => {

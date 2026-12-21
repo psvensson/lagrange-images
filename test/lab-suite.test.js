@@ -24,7 +24,7 @@ import {
 import labSuiteReporter from '../scripts/lab-suite-reporter.mjs';
 import {LANE_FLAGS, parseCommand} from '../scripts/lab-suite-worker.mjs';
 import {createFrameReader} from '../scripts/lab-session.mjs';
-import {GUARDIAN_EXIT, SUPERVISOR_EXIT} from '../scripts/lab-supervisor.mjs';
+import {GUARDIAN_EXIT, SUPERVISOR_EXIT, runUnits, runUnitsWithGuardian} from '../scripts/lab-supervisor.mjs';
 
 // The lab fan-out (scripts/lab-suite.mjs). These proofs cover its pure parts: which files node
 // would run, which workers qualify, how files are shared out, the program a worker runs, how the
@@ -203,7 +203,7 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   const checkout = script.indexOf('flock -w 900 9');
   const guardian = script.indexOf('--unit="lab-images-$RUN-guardian.scope"');
   const verify = script.indexOf('bash .lab/guardian.sh --verify');
-  const go = script.indexOf('go=%s:%s');
+  const go = script.indexOf('"go=$GPID:');
   const wait = script.indexOf('do wait "$GPID"; done');
   const gate = script.lastIndexOf('\nsettle\n');
   assert.ok(machine > 0 && machine < checkout && checkout < guardian && guardian < verify && verify < go && go < wait && wait < gate,
@@ -213,11 +213,15 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   assert.match(script, /exit 98/, 'a busy machine exits 98, as the convention says');
   assert.match(script, /"project":"lagrange-images"/);
   assert.match(script, /'claude:idhw' 'workstation' 'test:fast' 'f{40}' "\$\(date -u \+%Y-%m-%dT%H:%M:%SZ\)" 3 \$\$\)\n/);
-  assert.match(script, /\nprintf '%s\\n' "\$HOLDER" > "\$LAB_LOCK_DIR\/\.machine\.holder\.\$\$\.tmp" && mv -f "\$LAB_LOCK_DIR\/\.machine\.holder\.\$\$\.tmp" "\$LAB_LOCK_DIR\/machine\.holder\.json"\n/,
-    'the holder record is replaced whole');
+  // Every record goes in whole or not at all, renamed onto its place and never into a directory there;
+  // a write or rename that fails answers non-zero and leaves nothing behind.
+  assert.match(script, /\nput\(\) \{ \{ printf '%s\\n' "\$3" > "\$1" && mv -fT -- "\$1" "\$2"; \} 2>\/dev\/null \|\| \{ rm -f -- "\$1" 2>\/dev\/null; return 1; \}; \}\n/);
+  assert.match(script, /\nput "\$LAB_LOCK_DIR\/\.machine\.holder\.\$\$\.tmp" "\$LAB_LOCK_DIR\/machine\.holder\.json" "\$HOLDER" \|\| \{ emit '\{"t":"error","reason":"cannot write the machine holder record"\}'; exit 70; \}\n/,
+    'the holder record is replaced whole, or the run is refused before anything starts');
   assert.match(script, /trap '\[ "\$\(cat "\$LAB_LOCK_DIR\/machine\.holder\.json" 2>\/dev\/null\)" = "\$HOLDER" \] && rm -f "\$LAB_LOCK_DIR\/machine\.holder\.json"' EXIT/,
     'the record goes only while it is still this script\'s');
-  assert.match(script, /\nprintf '%s\\n' "\$HOLDER" > "\.lab\/runs\/\$RUN\.holder"\n/, 'the guardian is told which record is this run\'s');
+  assert.match(script, /\nput "\.lab\/runs\/\.\$RUN\.holder\.tmp" "\.lab\/runs\/\$RUN\.holder" "\$HOLDER" \|\| \{ emit '\{"t":"error","reason":"cannot write the run holder record"\}'; exit 70; \}\n/,
+    'the guardian is told which record is this run\'s, or the run is refused before the guardian starts');
   assert.match(script, /\.lab\/owner/, 'a non-empty directory without the owner marker is refused, never cleaned');
   assert.deepEqual(unpackedSources(script), {
     '.lab/driver.mjs': REMOTE.driverSource, '.lab/lab-session.mjs': REMOTE.sessionSource, '.lab/supervisor.mjs': REMOTE.supervisorSource,
@@ -228,10 +232,15 @@ test('the worker program is valid bash, holds the machine and then the checkout,
     'the guardian runs in its own scope and session and gets the session\'s input');
   assert.doesNotMatch(script, /--unit="lab-images-\$RUN-supervisor\.scope"/, 'only the guardian starts the supervisor');
   // Not ready in 10 s, or gone: the launcher is fenced, the gate runs, and the run is refused.
-  assert.match(script, /\nREADY_BY=\$\(\(SECONDS \+ 10\)\)\nuntil PROOF=\$\(bash \.lab\/guardian\.sh --verify "\$RUN" "\$GPID" "\$LAB_LOCK_DIR\/machine\.lock" "\$DIR\/\.lab\/lock" \$\$ <\/dev\/null 2>&1\); do\n  if ! kill -0 "\$GPID" 2>\/dev\/null \|\| \[ \$SECONDS -ge \$READY_BY \]; then\n.*\n    kill -KILL "\$GPID" 2>\/dev\/null\n.*\n    settle\n    exit 72\n  fi\n  sleep 0\.1\ndone\n/);
+  assert.match(script, /\nREADY_BY=\$\(\(SECONDS \+ 10\)\)\nuntil PROOF=\$\(bash \.lab\/guardian\.sh --verify "\$RUN" "\$GPID" "\$LAB_LOCK_DIR\/machine\.lock" "\$DIR\/\.lab\/lock" \$\$ <\/dev\/null 2>&1\); do\n  if ! kill -0 "\$GPID" 2>\/dev\/null \|\| \[ \$SECONDS -ge \$READY_BY \]; then\n    refuse "the lock guardian was not ready: .*"\n  fi\n  sleep 0\.1\ndone\n/);
+  // A refusal once the guardian may exist: its launcher fenced, the gate settled, exit 72.
+  assert.match(script, /\nrefuse\(\) \{\n  kill -KILL "\$GPID" 2>\/dev\/null\n  emit '\{"t":"refused","reason":"'"\$1"'"\}'\n  settle\n  exit 72\n\}\n/);
   assert.equal(GUARDIAN_EXIT.NOT_READY, 72);
-  assert.match(script, /\nprintf 'lab-images-%s-guardian\.scope %s\\n' "\$RUN" "\$\{PROOF#\* \}" > "\$GUARD\.tmp" && mv -f "\$GUARD\.tmp" "\$GUARD"\n/,
-    'the gate is told the guardian\'s verified cgroup');
+  // No go unless the gate's record of the guardian's verified cgroup is in place first.
+  const guard = script.indexOf('\nput ".lab/runs/.$RUN.guardian-scope.tmp" "$GUARD" "lab-images-$RUN-guardian.scope ${PROOF#* }" || refuse \'cannot write the guardian scope record\'\n');
+  const goRecord = script.indexOf('\nput ".lab/runs/.$RUN.go.tmp" ".lab/runs/$RUN.go" "go=$GPID:${PROOF%% *}" || refuse \'cannot write the go record\'\n');
+  assert.ok(verify < guard && guard < goRecord && goRecord < wait, 'the guardian\'s scope record, then the go, each checked');
+  assert.equal((script.match(/\bgo=/g) ?? []).length, 1, 'one way to say go');
   // A guardian that left without its done record was lost: the gate stops and settles the run.
   assert.match(script, /\nwhile kill -0 "\$GPID" 2>\/dev\/null; do wait "\$GPID"; done\nif \[ ! -s "\.lab\/runs\/\$RUN\.guardian-done" \]; then\n.*guardian-lost.*\n  settle\n  exit 78\nfi\nsettle\nCODE=\$\(sed -n 's\/\^code=\/\/p' "\.lab\/runs\/\$RUN\.guardian-done"\)\nexit "\$\{CODE:-78\}"\n$/);
   assert.equal(GUARDIAN_EXIT.LOST, 78);
@@ -240,7 +249,7 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   assert.match(script, /trap ':' HUP INT TERM/);
   // The release gate: the locks go only when the gate exits 0, and nothing else ends the loop. It
   // proves the guardian's scope first.
-  assert.match(script, /\nsettle\(\) \{\n  TRIES=0\n  while :; do\n    REPORT=\n    \[ \$\(\(TRIES % 30\)\) -eq 1 \] && REPORT=--report\n    "\$NODE" \.lab\/supervisor\.mjs --settle --run-id "\$RUN" --scopes "\.lab\/runs\/\$RUN\.scopes" --guardian "\$GUARD" --evidence "\.lab\/runs\/\$RUN\.jsonl" \$REPORT <\/dev\/null 2>\/dev\/null && break\n    TRIES=\$\(\(TRIES \+ 1\)\)\n    sleep 1\n  done\n\}\n/);
+  assert.match(script, /\nsettle\(\) \{\n  TRIES=0\n  while :; do\n    REPORT=\n    \[ \$\(\(TRIES % 30\)\) -eq 1 \] && REPORT=--report\n    "\$NODE" \.lab\/supervisor\.mjs --settle --gate script --run-id "\$RUN" --scopes "\.lab\/runs\/\$RUN\.scopes" --guardian "\$GUARD" --evidence "\.lab\/runs\/\$RUN\.jsonl" \$REPORT <\/dev\/null 2>\/dev\/null && break\n    TRIES=\$\(\(TRIES \+ 1\)\)\n    sleep 1\n  done\n\}\n/);
   assert.equal((script.match(/\bbreak\b/g) ?? []).length, 1, 'one way out of the gate');
   assert.equal((script.match(/\n *settle\n/g) ?? []).length, 3, 'the gate runs on every way out once anything may have started');
   assert.doesNotMatch(script, /\bfind \/sys|cgroup\.events|cgroup\.kill/, 'the script itself never looks a scope up or judges it');
@@ -264,10 +273,18 @@ test('the lock guardian is valid bash: proven ready from outside, it starts the 
   const ready = guardian.indexOf('"$RUNS/$RUN.guardian"');
   const go = guardian.indexOf('= "go=$ME:$ME_START" ]');
   const supervisor = guardian.indexOf('--unit="lab-images-$RUN-supervisor.scope" -- "$@" <&0 &');
-  const gate = guardian.indexOf('"$NODE" .lab/supervisor.mjs --settle --run-id "$RUN" --scopes "$RUNS/$RUN.scopes" --evidence "$EVIDENCE" $REPORT </dev/null 2>/dev/null && break');
+  const gate = guardian.indexOf('"$NODE" .lab/supervisor.mjs --settle --gate guardian --run-id "$RUN" --scopes "$RUNS/$RUN.scopes" --evidence "$EVIDENCE" $REPORT </dev/null 2>/dev/null && break');
   const done = guardian.indexOf('"$RUNS/$RUN.guardian-done"');
   assert.ok(ready > 0 && ready < go && go < supervisor && supervisor < gate && gate < done, 'ready, go, supervisor, gate, done');
   assert.doesNotMatch(guardian, /--guardian/, 'its own gate cannot include the scope it runs in');
+  // Its records go in whole or not at all, the same way as the script's; a readiness record it cannot
+  // write ends it before anything starts, and a takeover it cannot record is reported as such.
+  const putOf = (text) => text.split('\n').find((line) => line.startsWith('put() {'));
+  assert.equal(putOf(guardian), putOf(renderRemoteScript(REMOTE)));
+  assert.match(guardian, /\nif ! put "\$RUNS\/\.\$RUN\.guardian\.tmp" "\$RUNS\/\$RUN\.guardian" .*; then\n  fact '"phase":"left","reason":"cannot write its readiness record"'; leave 71\nfi\nfact '"phase":"started"'\n/);
+  assert.match(guardian, /\n    if put "\$LOCKDIR\/\.machine\.holder\.\$ME\.tmp" "\$LOCKDIR\/machine\.holder\.json" "\$mine"; then\n      MINE=\$mine\n/);
+  assert.match(guardian, /"record\\":\\"not rewritten: the write failed\\"/);
+  assert.equal((guardian.match(/\bmv\b/g) ?? []).length, 1, 'every record goes through put');
   assert.doesNotMatch(guardian.replace(/#.*$/gm, ''), /\bflock\b|exec [89][<>]/, 'it never re-opens or re-acquires a lock');
 });
 
@@ -287,12 +304,25 @@ test('the worker program refuses a directory, limit, identity or holder value it
   assert.throws(() => renderRemoteScript({...REMOTE, thermalSimulation: {sysRoot: '/tmp/$(id)'}}), /simulated sysfs root/);
 });
 
+// The release gate's answers for one run. Each holder of the locks runs the gate and names it: the
+// guardian's proves the run's three scopes, the script's all four, the guardian's first.
+const RUN = '0123456789ab';
+const gateUnits = (gate, runId = RUN) => (gate === 'script' ? runUnitsWithGuardian(runId) : runUnits(runId))
+  .map((unit) => ({unit, state: 'settled', systemd: null, cgroups: {}}));
+const GATES = Object.freeze({
+  guardian: {t: 'settled', gate: 'guardian', runId: RUN, at: 'TG', units: gateUnits('guardian')},
+  script: {t: 'settled', gate: 'script', runId: RUN, at: 'T', units: gateUnits('script')},
+  scriptHeld: {t: 'unsettled', gate: 'script', runId: RUN, at: 'TU', units: gateUnits('script').map((each, index) => (index === 0 ? {...each, state: 'unknown'} : each))},
+  takeover: {t: 'guardian', runId: RUN, pid: 7, phase: 'takeover', script: 5},
+  lost: {t: 'guardian-lost', runId: RUN, pid: 7},
+});
+
 // One worker's supervision facts, as the supervisor and the release gate send them.
 const RUN_FACTS = Object.freeze({
   admission: {t: 'supervision', phase: 'admission', runId: '0123456789ab', outcome: 'headroom-ok', reading: {cpu: 50}, simulated: false},
   scope: {t: 'supervision', phase: 'scope', runId: '0123456789ab', unit: 'lab-images-0123456789ab.scope', cgroup: '/x', limits: {}, observed: {}, expected: {cpu: 'c'}},
   finished: {t: 'supervision', phase: 'finished', runId: '0123456789ab', driverCode: 0, samples: 2, peak: {cpu: 50}, empty: true, kills: 1, waitedMs: 12},
-  settled: {t: 'settled', runId: '0123456789ab', at: 'T', units: [{unit: 'lab-images-0123456789ab.scope', state: 'settled', systemd: null, cgroups: {}}]},
+  settled: GATES.script,
 });
 const JOB = Object.freeze({id: 1, lane: 'fast', file: 'test/a.test.js'});
 const DONE = Object.freeze({t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 0, ms: 5});
@@ -313,7 +343,7 @@ test('a refused or stopped worker is noted, its files run elsewhere, and the rec
   ]);
   assert.equal(verdict.ok, true, JSON.stringify([verdict.problems, verdict.supervision]));
   assert.deepEqual([verdict.coverage.ok, verdict.supervision.state], [true, 'clean']);
-  assert.deepEqual(verdict.supervision.workers.hot, {state: 'clean', started: true, admitted: true, reasons: [],
+  assert.deepEqual(verdict.supervision.workers.hot, {state: 'clean', started: true, lifecycle: 'normal', admitted: true, reasons: [],
     firstStop: {reason: 'thermal-hold', detail: 'cpu 76C >= 75C', at: 'T'}}, 'a confirmed clean stop is clean, and keeps its first cause');
   assert.deepEqual(verdict.supervision.workers.busy, {state: 'clean', started: false, reasons: [], firstStop: null});
   assert.ok(verdict.notes.includes('hot: stopped by its supervisor: thermal-hold (cpu 76C >= 75C)'));
@@ -333,7 +363,7 @@ test('every file passing is not enough: the run is ok only when each worker\'s c
   // The last file passed, then the session was lost before the supervisor and the gate answered.
   const lost = judged([RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE], 255);
   assert.deepEqual([lost.ok, lost.coverage, lost.supervision], [false, true, 'unconfirmed']);
-  assert.match(lost.worker.reasons[0], /without the release gate's answer \(ssh exit 255\)/);
+  assert.match(lost.worker.reasons[0], /before the script's release gate answered \(ssh exit 255\)/);
   // The supervisor finished, but the gate's answer never arrived.
   assert.equal(judged([...cleanRun(DONE)].slice(0, -1), 255).supervision, 'unconfirmed');
   // The supervisor could not empty its scopes: failed, even if the gate settled them later.
@@ -343,8 +373,8 @@ test('every file passing is not enough: the run is ok only when each worker\'s c
   assert.match(notEmpty.worker.reasons[0], /could not empty its scopes/);
   assert.equal(judged([RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE, RUN_FACTS.settled], SUPERVISOR_EXIT.NOT_EMPTY).supervision, 'failed', 'exit 77 alone');
   // The gate reported scopes it could not settle, and the session ended without its answer.
-  const held = judged([...cleanRun(DONE).slice(0, -1), {t: 'unsettled', runId: '0123456789ab', units: [{unit: 'lab-images-0123456789ab.scope', state: 'unknown'}]}], 255);
-  assert.deepEqual([held.supervision, held.worker.reasons], ['failed', ['the release gate could not settle: lab-images-0123456789ab.scope unknown']]);
+  const held = judged([...cleanRun(DONE).slice(0, -1), {...GATES.scriptHeld, units: gateUnits('script').map((each) => (each.unit === 'lab-images-0123456789ab.scope' ? {...each, state: 'unknown'} : each))}], 255);
+  assert.deepEqual([held.supervision, held.worker.reasons], ['failed', ['the script\'s release gate could not settle: lab-images-0123456789ab.scope unknown']]);
   // The supervisor died after admitting the run: the gate settled, but the run's record is missing.
   const killed = judged([RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE, RUN_FACTS.settled], 137);
   assert.deepEqual([killed.supervision, killed.worker.reasons], ['failed', ['the supervisor admitted the run and left no finished record']]);
@@ -363,6 +393,93 @@ test('every file passing is not enough: the run is ok only when each worker\'s c
   assert.deepEqual([lostGuardian.ok, lostGuardian.supervision], [false, 'failed']);
   assert.match(lostGuardian.worker.reasons.at(-1), /lock guardian was lost before its gate settled/);
   assert.equal(judged([...cleanRun(DONE)], GUARDIAN_EXIT.LOST).supervision, 'failed', 'exit 78 alone');
+});
+
+// One worker's session, judged on each part separately: coverage, supervision, the overall verdict,
+// and the settlement the receipt keeps.
+function judgedSession(facts, sshCode) {
+  const verdict = aggregate([{name: 'w', facts, dispatched: [JOB], sshCode}]);
+  const receipt = summarizeSupervision(facts);
+  return {coverage: verdict.coverage.ok, supervision: verdict.supervision.state, ok: verdict.ok, reasons: verdict.supervision.workers.w.reasons,
+    notes: verdict.notes, lifecycle: receipt.lifecycle,
+    settled: receipt.settled && {gate: receipt.settled.gate, at: receipt.settled.at, units: receipt.settled.units.length}};
+}
+// A run that passed its one file, then `more`.
+const passedRun = (...more) => [{t: 'guardian', runId: RUN, pid: 7, phase: 'started'}, RUN_FACTS.admission, RUN_FACTS.scope, {t: 'ready'}, DONE, ...more];
+
+test('[V1] the guardian\'s gate settled and the session ended before the script\'s answered: unconfirmed, and the receipt names no settlement', () => {
+  const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.guardian), 255);
+  assert.equal(run.coverage, true, 'coverage');
+  assert.equal(run.supervision, 'unconfirmed', 'the guardian\'s three scopes were taken for the run\'s four');
+  assert.equal(run.ok, false, 'verdict');
+  assert.deepEqual(run.reasons, ['the session ended before the script\'s release gate answered (ssh exit 255)']);
+  assert.equal(run.settled, null, 'the receipt\'s settlement');
+  assert.equal(run.lifecycle, 'normal');
+});
+
+test('[V2] the guardian\'s gate settled, the script\'s could not, and the session ended: failed, and the receipt names no settlement', () => {
+  const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.guardian, GATES.scriptHeld), 255);
+  assert.equal(run.coverage, true, 'coverage');
+  assert.equal(run.supervision, 'failed', 'an unresolved script gate was hidden by the guardian\'s answer');
+  assert.equal(run.ok, false, 'verdict');
+  assert.deepEqual(run.reasons, [`the script's release gate could not settle: lab-images-${RUN}-guardian.scope unknown`]);
+  assert.equal(run.settled, null, 'the receipt\'s settlement');
+});
+
+test('[V3] both gates settled: clean, and the receipt keeps the script\'s answer over all four scopes', () => {
+  const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.guardian, GATES.script), 0);
+  assert.equal(run.coverage, true, 'coverage');
+  assert.equal(run.supervision, 'clean', 'supervision');
+  assert.equal(run.ok, true, 'verdict');
+  assert.deepEqual(run.reasons, []);
+  assert.deepEqual(run.settled, {gate: 'script', at: 'T', units: 4}, 'the receipt kept the guardian\'s answer, or no gate');
+  assert.equal(run.lifecycle, 'normal');
+});
+
+test('[V4] the script lost and the guardian took the run over: the guardian\'s gate settles it, before or after its takeover', () => {
+  for (const facts of [passedRun(GATES.takeover, RUN_FACTS.finished, GATES.guardian), passedRun(RUN_FACTS.finished, GATES.guardian, GATES.takeover)]) {
+    const run = judgedSession(facts, 255);
+    assert.equal(run.coverage, true, 'coverage');
+    assert.equal(run.supervision, 'clean', 'supervision');
+    assert.equal(run.ok, true, 'verdict');
+    assert.deepEqual(run.settled, {gate: 'guardian', at: 'TG', units: 3}, 'the receipt\'s settlement');
+    assert.equal(run.lifecycle, 'takeover');
+    assert.ok(run.notes.includes('w: the remote script was lost; its lock guardian took the run over and settled it'), JSON.stringify(run.notes));
+  }
+  // Taken over, but the session ended before the guardian's gate answered.
+  const unanswered = judgedSession(passedRun(GATES.takeover, RUN_FACTS.finished), 255);
+  assert.deepEqual([unanswered.coverage, unanswered.supervision, unanswered.ok, unanswered.settled], [true, 'unconfirmed', false, null]);
+  assert.deepEqual(unanswered.reasons, ['the session ended before the guardian\'s release gate answered (ssh exit 255)']);
+});
+
+test('[V5] the guardian lost: failed, and the receipt keeps the script\'s answer, from the gate that stopped and settled the run', () => {
+  for (const facts of [passedRun(RUN_FACTS.finished, GATES.guardian, GATES.lost, GATES.script), passedRun(GATES.lost, GATES.script)]) {
+    const run = judgedSession(facts, GUARDIAN_EXIT.LOST);
+    assert.equal(run.coverage, true, 'coverage');
+    assert.equal(run.supervision, 'failed', 'supervision');
+    assert.equal(run.ok, false, 'verdict');
+    assert.ok(run.reasons.includes('the lock guardian was lost before its gate settled: the script\'s gate stopped and settled the run'), JSON.stringify(run.reasons));
+    assert.deepEqual(run.settled, {gate: 'script', at: 'T', units: 4}, 'the receipt\'s settlement');
+    assert.equal(run.lifecycle, 'guardian-lost');
+  }
+  const unanswered = judgedSession(passedRun(GATES.lost), GUARDIAN_EXIT.LOST);
+  assert.deepEqual([unanswered.coverage, unanswered.supervision, unanswered.ok, unanswered.settled], [true, 'failed', false, null]);
+});
+
+test('[V6] a settled answer that does not prove every scope of its gate, or names no gate, does not settle the run', () => {
+  const other = 'ba9876543210';
+  for (const [what, answer, state] of [
+    ['the guardian\'s scope left out', {...GATES.script, units: gateUnits('guardian')}, 'failed'],
+    ['a scope it could not prove', {...GATES.script, units: gateUnits('script').map((each, index) => (index === 3 ? {...each, state: 'unknown'} : each))}, 'failed'],
+    ['another run\'s scopes', {...GATES.script, runId: other, units: gateUnits('script', other)}, 'failed'],
+    ['no gate named', {t: 'settled', runId: RUN, at: 'T', units: gateUnits('script')}, 'unconfirmed'],
+  ]) {
+    const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.guardian, answer), 0);
+    assert.equal(run.coverage, true, `${what}: coverage`);
+    assert.equal(run.supervision, state, `${what}: supervision`);
+    assert.equal(run.ok, false, `${what}: verdict`);
+    assert.equal(run.settled, null, `${what}: the receipt's settlement`);
+  }
 });
 
 test('the first stop is the one the receipt keeps', () => {

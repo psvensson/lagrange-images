@@ -12,9 +12,15 @@
 // - the readings come from a simulated sysfs tree that the case writes. A sensor file replaced by a
 //   FIFO is a read that never returns;
 // - some cases put a stand-in first on PATH: a `systemctl` that fails while a flag file exists, a
-//   `systemd-run` that puts a different memory limit in force than the one asked for, and for the
-//   guardian's startup a `systemd-run` or `setsid` that is slow, fails, or does not give the guardian
-//   its own scope, session or lock descriptors.
+//   `systemd-run` that puts a different memory limit in force than the one asked for, for the
+//   guardian's startup a `systemd-run` or `setsid` that is slow, fails, waits until the script is
+//   gone, or does not give the guardian its own scope, session or lock descriptors, and an `mv` that
+//   cannot rename onto one of the run's records;
+// - a record that cannot be written is a read-only file in the place where it is first written, and
+//   a holder record that cannot be renamed into place may also be a directory of that name;
+// - one case gives the script its input from a FIFO whose writer is the proof alone, so that the
+//   writer outlives the script, as sshd does. Elsewhere the proof's own pipe is the input, and Node
+//   closes it when the script exits.
 // Nothing heats the machine. The machine lock the cases take lives in a temporary LAB_LOCK_DIR, so
 // the proof itself runs under the host's real lock, taken by whoever starts it.
 //
@@ -36,7 +42,13 @@
 // with two independent contenders, one blocked in flock on each lock from before the fault, that
 // neither lock is free until the release gate has said the run is settled, and that both are free
 // promptly after. A contender records the time it got its lock and the state of the run's cgroups at
-// that moment.
+// that moment. The settlement each case waits for is the one that counts for its run: the script's
+// gate's, over all four scopes, unless the script was gone and the guardian took the run over. Each
+// case also checks that the controller's choice (settlementOf in lab-suite.mjs) is that answer.
+//
+// The registration cases (R) make one record of the holders' fail to be written or renamed into
+// place: the run is refused before anything of it starts, no go is ever written, and the locks go
+// only as the gate allows.
 //
 // Run ids: random, or taken in order from LAB_PROOF_RUN_IDS (comma-separated, 12 hex digits each)
 // when a containment wrapper must register each unit before it is launched.
@@ -45,12 +57,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, unlinkSync, writeFileSync,
+  writeSync} from 'node:fs';
 import {tmpdir, totalmem} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-import {renderRemoteScript} from './lab-suite.mjs';
+import * as suite from './lab-suite.mjs';
 import {GUARDIAN_EXIT, READ_TIMEOUT_MS, SUPERVISOR_EXIT, cgroupPathOf, expectedMemoryMaxBytes, guardianUnitName, runUnitsWithGuardian, supervisorUnitName,
   telemetryUnitName, unitName} from './lab-supervisor.mjs';
 
@@ -66,7 +79,7 @@ function which(name) {
   if (!found.startsWith('/')) throw new Error(`no ${name} on this host`);
   return found;
 }
-const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run'), setsid: which('setsid'), perl: which('perl')});
+const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run'), setsid: which('setsid'), perl: which('perl'), mv: which('mv')});
 
 // Run ids handed out in order, or random.
 const RUN_IDS = (process.env.LAB_PROOF_RUN_IDS ?? '').split(',').filter(Boolean);
@@ -134,7 +147,7 @@ const MUTANTS = {
   },
   // Settle the run's own scope alone, as the reviewed gate did.
   'gate-run-scope-only': {
-    supervisor: [['  const order = guardian ? runUnitsWithGuardian(runId) : runUnits(runId);', '  const order = (guardian ? runUnitsWithGuardian(runId) : runUnits(runId)).slice(-1);']],
+    supervisor: [['  const order = gateUnits(runId, gate);', '  const order = gateUnits(runId, gate).slice(-1);']],
     script: [],
   },
   // Take any number in memory.max as the limit asked for, as the reviewed check did.
@@ -174,11 +187,37 @@ const MUTANTS = {
     guardian: [['  alive_as "$PID" "$START" || no', '  echo "$START $(ready cgroup)"; exit 0\n  alive_as "$PID" "$START" || no']],
   },
   // The script's gate leaves the guardian's scope out.
-  'gate-excludes-guardian': {supervisor: [], script: [[' --guardian "$GUARD"', '']]},
-  // A guardian that is not ready is left to run.
-  'no-fence': {supervisor: [], script: [['    kill -KILL "$GPID" 2>/dev/null\n', '']]},
+  'gate-excludes-guardian': {
+    supervisor: [['  if (gate === SETTLE_GATE.SCRIPT) return runUnitsWithGuardian(runId);', '  if (gate === SETTLE_GATE.SCRIPT) return runUnits(runId);']],
+    script: [],
+  },
+  // A guardian that is not ready, or whose registration failed, is left to run.
+  'no-fence': {supervisor: [], script: [['  kill -KILL "$GPID" 2>/dev/null\n', '']]},
   // The guardian never takes the holder record over.
   'no-takeover': {supervisor: [], script: [], guardian: [['  [ -z "$TOOK" ] || return 0\n  shell_alive && return 0', '  return 0']]},
+  // Every gate's answer says it is the script's.
+  'gate-misnamed': {supervisor: [['gate: options.gate, runId: options.runId', "gate: 'script', runId: options.runId"]], script: []},
+  // The script goes on when a holder record could not be written, as the reviewed script did.
+  'unchecked-holder-records': {
+    supervisor: [],
+    script: [[` || { emit '{"t":"error","reason":"cannot write the machine holder record"}'; exit 70; }`, ''],
+      [` || { emit '{"t":"error","reason":"cannot write the run holder record"}'; exit 70; }`, '']],
+  },
+  // The script says go when the guardian's scope record, or the go itself, could not be written.
+  'unchecked-guardian-records': {
+    supervisor: [],
+    script: [[" || refuse 'cannot write the guardian scope record'", ''], [" || refuse 'cannot write the go record'", '']],
+  },
+  // The guardian goes on when its readiness record could not be written, as the reviewed guardian did.
+  'unchecked-readiness': {supervisor: [], script: [], guardian: [[`fact '"phase":"left","reason":"cannot write its readiness record"'; leave 71`, ':']]},
+  // A record renamed onto a directory of its name moves into it.
+  'rename-into-directory': {supervisor: [], script: [['mv -fT -- "$1" "$2"', 'mv -f -- "$1" "$2"']]},
+  // A takeover is reported as recorded whether or not its record was renamed into place.
+  'takeover-claimed': {
+    supervisor: [], script: [],
+    guardian: [['    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine"; then',
+      '    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine" || :; then']],
+  },
 };
 
 function mutate(text, replacements) {
@@ -376,14 +415,20 @@ function contend(lock, paths, waitSeconds = 600) {
 }
 
 // One run of the remote script with the fake driver. Answers handles for the case to drive it.
+// `standIns` maps a command to a stand-in's text, or to a function of the run id and the case's root
+// directory answering it. `failingRename` ({target: run id => file name, from: 'start' | 'flag'})
+// makes `mv` fail to rename onto that file from the start, or while `run.renameFails` exists.
+// `prepare` gets {root, dir, lockDir, runId} before the script starts. `input: 'independent'` gives
+// the script a FIFO as its input, whose writer is this process alone.
 async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limits = LIMITS, failingSystemctl = false, memoryInForce = null,
-  standIns = {}, launch = 'plain'} = {}) {
+  standIns = {}, launch = 'plain', failingRename = null, prepare = null, input = 'pipe'} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'lab-idhw-proof-'));
   const lockDir = join(root, 'lock');
   const sysRoot = join(root, 'sys');
   const dir = join(root, 'w', 'lagrange-images');
   const stand = join(root, 'bin');
   const systemctlFails = join(root, 'systemctl-fails');
+  const renameFails = join(root, 'rename-fails');
   mkdirSync(lockDir, {recursive: true});
   mkdirSync(stand, {recursive: true});
   writeSysfs(sysRoot, sys);
@@ -398,14 +443,21 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
   }
   const runId = nextRunId();
   for (const [name, text] of Object.entries(standIns)) {
-    writeFileSync(join(stand, name), typeof text === 'function' ? text(runId) : text);
+    writeFileSync(join(stand, name), typeof text === 'function' ? text(runId, root) : text);
     chmodSync(join(stand, name), 0o755);
   }
+  if (failingRename) {
+    if (failingRename.from === 'start') writeFileSync(renameFails, '');
+    writeFileSync(join(stand, 'mv'), `#!/bin/bash\nfor a in "$@"; do last=$a; done\nif [ -e '${renameFails}' ]; then\n` +
+      `  case $last in */'${failingRename.target(runId)}') echo "mv: cannot move onto $last (proof)" >&2; exit 1 ;; esac\nfi\nexec '${REAL.mv}' "$@"\n`);
+    chmodSync(join(stand, 'mv'), 0o755);
+  }
+  prepare?.({root, dir, lockDir, runId});
   const token = randomBytes(8).toString('hex');
   const mutant = MUTANT ? MUTANTS[MUTANT] : null;
   const supervisorSource = mutate(readFileSync(join(HERE, 'lab-supervisor.mjs'), 'utf8'), mutant?.supervisor ?? []);
   const guardianSource = mutate(readFileSync(join(HERE, 'lab-guardian.sh'), 'utf8'), mutant?.guardian ?? []);
-  const script = mutate(renderRemoteScript({
+  const script = mutate(suite.renderRemoteScript({
     dir, nodeBinDir: dirname(process.execPath), driverSource: FAKE_DRIVER,
     sessionSource: readFileSync(join(HERE, 'lab-session.mjs'), 'utf8'), supervisorSource, guardianSource,
     thermalOwnerSource: readFileSync(OWNER_PATH, 'utf8'), runId, limits, wallSeconds,
@@ -420,11 +472,26 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
     for (let tries = 0; tries < 100 && lockFree(machineLock); tries += 1) await sleep(20);
   }
   const env = {...process.env, LAB_LOCK_DIR: lockDir, LAB_PROOF_TOKEN: token, PATH: `${stand}:${process.env.PATH}`};
+  // The script's input: this process's pipe, which Node closes when the script exits, or a FIFO whose
+  // one writer is this process, which outlives the script as sshd's end of the session does. The FIFO
+  // is opened for reading and writing first, so that neither of the two ends blocks as it opens; the
+  // script gets the reading end alone, and this process keeps the writing end alone.
+  let stdin = 'pipe';
+  let inputFd = null;
+  if (input === 'independent') {
+    const fifo = join(root, 'input');
+    assert.equal(spawnSync('mkfifo', [fifo]).status, 0, 'mkfifo');
+    const both = openSync(fifo, 'r+');
+    stdin = openSync(fifo, 'r');
+    inputFd = openSync(fifo, 'w');
+    closeSync(both);
+  }
   // The remote script as ssh starts it, in its own process group and session, or in a scope of its
   // own. Each way its pid is the script's.
   const bash = launch === 'session-scope'
-    ? spawn(REAL.systemdRun, ['--user', '--scope', '--quiet', '--collect', `--unit=${sessionUnitName(runId)}`, '--', 'bash', '-c', script], {env, stdio: ['pipe', 'pipe', 'pipe']})
-    : spawn('bash', ['-c', script], {env, stdio: ['pipe', 'pipe', 'pipe'], detached: launch === 'detached'});
+    ? spawn(REAL.systemdRun, ['--user', '--scope', '--quiet', '--collect', `--unit=${sessionUnitName(runId)}`, '--', 'bash', '-c', script], {env, stdio: [stdin, 'pipe', 'pipe']})
+    : spawn('bash', ['-c', script], {env, stdio: [stdin, 'pipe', 'pipe'], detached: launch === 'detached'});
+  if (typeof stdin === 'number') closeSync(stdin);
   const facts = [];
   let buffer = '';
   let stderr = '';
@@ -441,12 +508,17 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
     }
   });
   bash.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4000); });
-  bash.stdin.on('error', () => {});
+  bash.stdin?.on('error', () => {});
   bash.stdout.on('error', () => {});
   const exited = new Promise((done) => bash.on('exit', (code, signal) => done({code, signal})));
   let exitedYet = null;
   exited.then((result) => { exitedYet = result; for (const waiter of waiters) waiter(); });
-  bash.stdin.write('TAR 0\n');
+  const write = (text) => (inputFd === null ? bash.stdin.write(text) : writeSync(inputFd, text));
+  const endInput = () => {
+    if (inputFd === null) bash.stdin.end();
+    else { closeSync(inputFd); inputFd = null; }
+  };
+  write('TAR 0\n');
   const brief = () => JSON.stringify(facts.map(({t, phase, reason}) => [t, phase, reason]));
   const fact = (predicate, timeoutMs = 15_000) => new Promise((done, fail) => {
     const check = () => {
@@ -466,14 +538,16 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
   };
   let stopWatching = null;
   const contenders = [];
-  const run = {root, lockDir, sysRoot, dir, runId, unit: unitName(runId), token, bash, facts, fact, exited, within, systemctlFails, contenders,
-    machineLock, checkoutLock: join(dir, '.lab', 'lock'),
+  const run = {root, lockDir, sysRoot, dir, runId, unit: unitName(runId), token, bash, facts, fact, exited, within, systemctlFails, renameFails,
+    contenders, machineLock, checkoutLock: join(dir, '.lab', 'lock'), write,
     get stderr() { return stderr; }, get exitedYet() { return exitedYet; },
     set stopWatching(stop) { stopWatching = stop; }};
   run.cleanup = async () => {
     await stopWatching?.();
     for (const contender of contenders) contender.kill();
     rmSync(systemctlFails, {force: true});
+    rmSync(renameFails, {force: true});
+    if (inputFd !== null) endInput();
     // Only the unit's own cgroup, by the gate's rule: a record written by broken code may name any
     // cgroup, the proof's own included (a readiness check that lets a guardian outside its scope pass
     // records the cgroup it runs in).
@@ -603,18 +677,20 @@ async function laterFact(run, predicate, timeoutMs = 15_000) {
   }
 }
 
-// The gate's first `settled` fact, from the session or the evidence file.
-function settledAt(run) {
-  const fact = run.facts.find((each) => each.t === 'settled') ?? evidenceOf(run).find((each) => each.t === 'settled');
+// The time the named gate ('script' or 'guardian') said the run was settled, from the session or the
+// evidence file, or null.
+function settledAt(run, gate) {
+  const named = (each) => each.t === 'settled' && each.gate === gate;
+  const fact = run.facts.find(named) ?? evidenceOf(run).find(named);
   return fact ? Date.parse(fact.at) : null;
 }
 
-// Both contenders got their lock only after the release gate said the run was settled, and
-// promptly after; at that moment every cgroup they looked at was empty or gone.
-async function assertContendersAfterSettle(run, contenders, {promptMs = 10_000, timeoutMs = 120_000} = {}) {
+// Both contenders got their lock only after the gate whose answer counts for this run (`gate`) said
+// the run was settled, and promptly after; at that moment every cgroup they looked at was empty or gone.
+async function assertContendersAfterSettle(run, contenders, {gate, promptMs = 10_000, timeoutMs = 120_000}) {
   const got = await run.within(Promise.all(contenders.map((each) => each.got)), timeoutMs, 'both contenders\' locks');
-  const settled = settledAt(run);
-  assert.ok(settled, 'the release gate said the run was settled');
+  const settled = settledAt(run, gate);
+  assert.ok(settled, `the ${gate}'s release gate said the run was settled`);
   for (const [index, each] of got.entries()) {
     const name = index === 0 ? 'machine' : 'checkout';
     assert.ok(each, `the ${name} contender gave up`);
@@ -625,6 +701,25 @@ async function assertContendersAfterSettle(run, contenders, {promptMs = 10_000, 
     }
   }
   return got;
+}
+
+// The controller's choice of the settlement that counts for this run (settlementOf in lab-suite.mjs),
+// made from the facts the session delivered, is the `gate`'s answer, for the `lifecycle` the case made.
+async function assertSettlement(run, {lifecycle, gate}) {
+  const answer = await laterFact(run, (fact) => fact.t === 'settled' && fact.gate === gate);
+  // The session delivers it too, a moment later than the evidence file may have it.
+  for (const end = Date.now() + 5000; !run.facts.some((fact) => fact.t === 'settled' && fact.gate === gate) && Date.now() < end;) await sleep(50);
+  assert.equal(typeof suite.settlementOf, 'function', 'the controller has no rule for which settlement counts');
+  const chosen = suite.settlementOf(run.facts);
+  assert.deepEqual([chosen.lifecycle, chosen.gate, chosen.settled?.at], [lifecycle, gate, answer.at],
+    `the controller took ${JSON.stringify([chosen.lifecycle, chosen.gate, chosen.settled?.at])} as the run's settlement`);
+}
+
+// Kills a unit's cgroup as systemd names it, only when that is the unit's own (the gate's rule).
+function killUnitCgroup(unit) {
+  const path = unitState(unit).controlGroup;
+  assert.ok(cgroupPathOf(unit, path), `systemd names ${path} as ${unit}'s cgroup`);
+  writeFileSync(join(CGROUP_ROOT, path, 'cgroup.kill'), '1');
 }
 
 // After one holder was lost, with the gate kept from settling: past every short-lived process that
@@ -792,10 +887,14 @@ test('[S9] [G6] a run that ends on its own leaves nothing behind, the guardian s
     assert.ok(order.every((index, position) => index >= 0 && (position === 0 || index > order[position - 1])), `the guardian's order: ${JSON.stringify(order)}`);
     assert.equal(run.facts.find((fact) => fact.t === 'guardian' && fact.phase === 'settled').code, 0);
     const gates = run.facts.filter((fact) => fact.t === 'settled');
-    assert.equal(gates.length, 2, 'the guardian\'s gate, then the script\'s');
+    assert.deepEqual(gates.map(({gate}) => gate), ['guardian', 'script'], 'the guardian\'s gate, then the script\'s, each named');
     assert.deepEqual(gates[0].units.map(({unit}) => unit), [supervisorUnitName(run.runId), telemetryUnitName(run.runId), run.unit]);
     assert.deepEqual(gates[1].units.map(({unit}) => unit), runUnitsWithGuardian(run.runId));
     assert.equal(run.facts.some((fact) => fact.t === 'guardian-lost' || (fact.t === 'guardian' && fact.phase === 'takeover')), false);
+    // The script's answer, over all four scopes, is the run's settlement, and the locks go after it.
+    await assertSettlement(run, {lifecycle: 'normal', gate: 'script'});
+    const free = samples.find((sample) => sample.machineFree && sample.checkoutFree);
+    assert.ok(free && free.at >= settledAt(run, 'script'), `both locks were free at ${free?.at}, before the script's gate settled at ${settledAt(run, 'script')}`);
     await assertStoppedClean(run, {samples, exit, code: 0});
   } finally {
     await run.cleanup();
@@ -1014,26 +1113,57 @@ for (const [label, sys, cool, expected] of [
 // ---- The lock guardian (G0-G7) ----
 const GCASE = {timeout: 150_000};
 
-// A guardian that does not prove itself ready. The gate cannot ask systemd from the start, so the
-// refusal's gate is held until the case lets it settle: the contenders are blocked meanwhile.
-for (const [id, label, standIns, reason] of [
-  ['G0a', 'a guardian that dies as it starts', {setsid: guardianSetsid('kill -KILL $$')}, /no readiness record yet/],
-  ['G0b', 'a guardian launcher too slow to start its scope', {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), slowLaunch(25))}, /no readiness record yet/],
+// A checkout that is already there, with a read-only file where the run's `<name>` record is first
+// written (`.lab/runs/.<run id>.<name>.tmp`): writing that record fails.
+const unwritableRecord = (name) => ({dir, runId}) => {
+  mkdirSync(join(dir, '.lab', 'runs'), {recursive: true});
+  writeFileSync(join(dir, '.lab', 'owner'), 'lagrange-images lab checkout (proof)\n');
+  const file = join(dir, '.lab', 'runs', `.${runId}.${name}.tmp`);
+  writeFileSync(file, '');
+  chmodSync(file, 0o444);
+};
+const runRecord = (run, name) => join(run.dir, '.lab', 'runs', `${run.runId}.${name}`);
+
+// A guardian that does not prove itself ready, or one that is ready but whose registration fails
+// (R4-R6). The gate cannot ask systemd from the start, so the refusal's gate is held until the case
+// lets it settle: the contenders are blocked meanwhile.
+for (const [id, label, options, reason, check = async () => {}] of [
+  ['G0a', 'a guardian that dies as it starts', {standIns: {setsid: guardianSetsid('kill -KILL $$')}}, /^the lock guardian was not ready: no readiness record yet$/],
+  ['G0b', 'a guardian launcher too slow to start its scope', {standIns: {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), slowLaunch(25))}},
+    /^the lock guardian was not ready: no readiness record yet$/],
   ['G0c', 'a guardian scope that cannot be started',
-    {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), "echo 'Failed to start transient scope unit (proof)' >&2; exit 1")}, /no readiness record yet/],
-  ['G0d', 'a guardian without the lock descriptors', {setsid: guardianSetsid(`exec 8>&- 9>&-; exec '${REAL.setsid}' "$@"`)},
-    /fd 8 of the guardian does not hold the machine lock/],
-  ['G0e', 'a guardian left in the script\'s session', {setsid: guardianSetsid('exec "$@"')}, /the guardian does not lead a session of its own/],
+    {standIns: {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), "echo 'Failed to start transient scope unit (proof)' >&2; exit 1")}},
+    /^the lock guardian was not ready: no readiness record yet$/],
+  ['G0d', 'a guardian without the lock descriptors', {standIns: {setsid: guardianSetsid(`exec 8>&- 9>&-; exec '${REAL.setsid}' "$@"`)}},
+    /^the lock guardian was not ready: fd 8 of the guardian does not hold the machine lock$/],
+  ['G0e', 'a guardian left in the script\'s session', {standIns: {setsid: guardianSetsid('exec "$@"')}},
+    /^the lock guardian was not ready: the guardian does not lead a session of its own/],
   ['G0f', 'a guardian outside its own scope',
-    {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')},
-    /the guardian is not in lab-images-[a-f0-9]{12}-guardian\.scope/],
+    {standIns: {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')}},
+    /^the lock guardian was not ready: the guardian is not in lab-images-[a-f0-9]{12}-guardian\.scope/],
+  ['R4', 'a ready guardian whose scope record the script cannot rename into place',
+    {failingRename: {target: (runId) => `${runId}.guardian-scope`, from: 'start'}}, /^cannot write the guardian scope record$/,
+    async (run) => assert.equal(existsSync(runRecord(run, 'guardian-scope')), false, 'the guardian scope record is in place')],
+  ['R5', 'a ready guardian whose go record the script cannot rename into place',
+    {failingRename: {target: (runId) => `${runId}.go`, from: 'start'}}, /^cannot write the go record$/,
+    async (run) => assert.ok(existsSync(runRecord(run, 'guardian-scope')), 'the guardian scope record was not in place before the go')],
+  ['R6', 'a guardian that cannot write its readiness record', {prepare: unwritableRecord('guardian')},
+    /^the lock guardian was not ready: no readiness record yet$/,
+    async (run, refusedAfterMs) => {
+      const left = await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'left');
+      assert.equal(left.reason, 'cannot write its readiness record');
+      assert.ok(refusedAfterMs < 5000, `the refusal came ${refusedAfterMs} ms after the start, not as soon as the guardian left`);
+    }],
 ]) {
   test(`[${id}] ${label}: the run is refused before anything of it starts, the launcher is fenced, and both locks stay held until the gate settles`, GCASE, async () => {
-    const run = await startRun({standIns, failingSystemctl: 'from-start'});
+    const begun = Date.now();
+    const run = await startRun({...options, failingSystemctl: 'from-start'});
     try {
       const contenders = await contendBoth(run, []);
-      const refused = await run.fact((fact) => fact.t === 'refused' && /lock guardian was not ready/.test(fact.reason), 20_000);
+      const refused = await run.fact((fact) => fact.t === 'refused', 20_000);
+      const refusedAfterMs = Date.now() - begun;
       assert.match(refused.reason, reason);
+      await check(run, refusedAfterMs);
       await run.fact((fact) => fact.t === 'unsettled', 15_000);
       await sleep(2000);
       for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock before the gate settled');
@@ -1041,12 +1171,56 @@ for (const [id, label, standIns, reason] of [
       unlinkSync(run.systemctlFails);
       const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
       assert.equal(exit.code, GUARDIAN_EXIT.NOT_READY, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
-      await assertContendersAfterSettle(run, contenders);
+      await assertContendersAfterSettle(run, contenders, {gate: 'script'});
+      await assertSettlement(run, {lifecycle: 'normal', gate: 'script'});
       for (const unit of [supervisorUnitName(run.runId), telemetryUnitName(run.runId), run.unit]) {
         assert.equal(unitState(unit).loadState, 'not-found', `${unit} was started`);
       }
-      assert.equal(existsSync(join(run.dir, '.lab', 'runs', `${run.runId}.go`)), false, 'a guardian that was not proven ready was told to go');
+      assert.equal(existsSync(runRecord(run, 'go')), false, 'a guardian that was not proven ready and registered was told to go');
       await assertNothingLeft(run);
+    } finally {
+      await run.cleanup();
+    }
+  });
+}
+
+// The script's own registration fails before the guardian exists: the run is refused (exit 70) with
+// nothing of it started, and the holder record is left as it was before.
+const MACHINE_RECORD_DIR_ENTRY = 'left by someone else';
+for (const [id, label, options, reason, check] of [
+  ['R1', 'the machine\'s holder record cannot be renamed into place', {failingRename: {target: () => 'machine.holder.json', from: 'start'}},
+    'cannot write the machine holder record', (run) => {
+      assert.equal(existsSync(join(run.lockDir, 'machine.holder.json')), false, 'a holder record is in place');
+      assert.equal(existsSync(run.dir), false, 'the checkout was touched');
+    }],
+  ['R2', 'the place of the machine\'s holder record is a directory', {prepare: ({lockDir}) => {
+    mkdirSync(join(lockDir, 'machine.holder.json'));
+    writeFileSync(join(lockDir, 'machine.holder.json', 'note'), `${MACHINE_RECORD_DIR_ENTRY}\n`);
+  }}, 'cannot write the machine holder record', (run) => {
+    assert.deepEqual(readdirSync(join(run.lockDir, 'machine.holder.json')), ['note'], 'the record was moved into the directory');
+    assert.equal(existsSync(run.dir), false, 'the checkout was touched');
+  }],
+  ['R3', 'the run\'s holder record cannot be written', {prepare: unwritableRecord('holder')}, 'cannot write the run holder record', (run) => {
+    assert.equal(existsSync(runRecord(run, 'holder')), false, 'the run holder record is in place');
+    assert.equal(existsSync(join(run.dir, '.lab', 'runs', `.${run.runId}.holder.tmp`)), false, 'the unwritable temporary record was left behind');
+    assert.equal(lockFree(run.checkoutLock), true, 'the checkout lock is held after the run');
+  }],
+]) {
+  test(`[${id}] ${label}: the run is refused before the guardian or anything else of it starts`, GCASE, async () => {
+    const run = await startRun(options);
+    try {
+      const error = await run.fact((fact) => fact.t === 'error', 15_000);
+      assert.equal(error.reason, reason);
+      const exit = await run.within(run.exited, 15_000, 'the remote script\'s exit');
+      assert.equal(exit.code, 70, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+      for (const unit of runUnitsWithGuardian(run.runId)) assert.equal(unitState(unit).loadState, 'not-found', `${unit} was started`);
+      assert.equal(existsSync(runRecord(run, 'go')), false, 'the run was told to go');
+      assert.equal(run.facts.some((fact) => typeof fact.runId === 'string'), false, 'something of the run reported');
+      await sleep(1000);
+      assert.deepEqual(tokenProcesses(run.token), [], 'a process of the refused run is alive');
+      assert.equal(lockFree(run.machineLock), true, 'the machine lock is held after the run');
+      assert.deepEqual(readdirSync(run.lockDir).filter((name) => name.endsWith('.tmp')), [], 'a temporary holder record was left behind');
+      check(run);
     } finally {
       await run.cleanup();
     }
@@ -1068,7 +1242,8 @@ test('[G1] the remote script killed while the owner waits out a hold: the guardi
     const admission = await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'admission', 45_000);
     assert.equal(admission.outcome, 'headroom-ok');
     await holdersGone(run, guardian);
-    await assertContendersAfterSettle(run, contenders);
+    await assertContendersAfterSettle(run, contenders, {gate: 'guardian'});
+    await assertSettlement(run, {lifecycle: 'takeover', gate: 'guardian'});
     assert.ok(run.facts.some((fact) => fact.t === 'guardian' && fact.phase === 'takeover'));
     await assertNothingLeft(run);
   } finally {
@@ -1082,7 +1257,7 @@ for (const [id, label, launch, kill] of [
   ['G2', 'the remote script killed while the tree runs', 'plain', (run) => process.kill(run.bash.pid, 'SIGKILL')],
   ['G5a', 'the remote script\'s whole process group killed while the tree runs', 'detached', (run) => process.kill(-run.bash.pid, 'SIGKILL')],
   ['G5b', 'the remote script\'s whole scope killed while the tree runs', 'session-scope',
-    (run) => writeFileSync(join(CGROUP_ROOT, unitState(sessionUnitName(run.runId)).controlGroup, 'cgroup.kill'), '1')],
+    (run) => killUnitCgroup(sessionUnitName(run.runId))],
 ]) {
   test(`[${id}] ${label}: the guardian, in its own session and scope, keeps both locks and the holder record until the gate settles`, GCASE, async (t) => {
     const run = await startedTree({failingSystemctl: true, launch});
@@ -1095,7 +1270,8 @@ for (const [id, label, launch, kill] of [
       t.diagnostic(`stop: ${JSON.stringify(run.facts.find((fact) => fact.t === 'stopped') ?? null)}`);
       unlinkSync(run.systemctlFails);
       await holdersGone(run, run.guardian);
-      await assertContendersAfterSettle(run, contenders);
+      await assertContendersAfterSettle(run, contenders, {gate: 'guardian'});
+      await assertSettlement(run, {lifecycle: 'takeover', gate: 'guardian'});
       for (const [name, pid] of Object.entries(run.tree.pids)) assert.equal(alive(pid), false, `${name} survived`);
       await assertNothingLeft(run, {except: [run.sibling.pid]});
     } finally {
@@ -1118,7 +1294,8 @@ test('[G3] the remote script killed while the gate cannot settle: the guardian k
     await assertSurvivorHolds(run, contenders, {holder: run.guardian.pid});
     chmodSync(events, 0o444);
     await holdersGone(run, run.guardian);
-    await assertContendersAfterSettle(run, contenders);
+    await assertContendersAfterSettle(run, contenders, {gate: 'guardian'});
+    await assertSettlement(run, {lifecycle: 'takeover', gate: 'guardian'});
     await assertNothingLeft(run, {except: [run.sibling.pid]});
   } finally {
     try { chmodSync(events, 0o444); } catch { /* gone */ }
@@ -1137,9 +1314,10 @@ test('[G4] the guardian killed while the tree runs: the remote script\'s gate st
     assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record names the remote script');
     const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
     assert.equal(exit.code, GUARDIAN_EXIT.LOST, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
-    assert.ok(settledAt(run), 'the script left without its gate\'s answer');
+    assert.ok(settledAt(run, 'script'), 'the script left without its gate\'s answer');
     assert.equal(runSettled(run), true, 'the script left before every scope of the run was settled');
-    await assertContendersAfterSettle(run, contenders);
+    await assertContendersAfterSettle(run, contenders, {gate: 'script'});
+    await assertSettlement(run, {lifecycle: 'guardian-lost', gate: 'script'});
     for (const [name, pid] of Object.entries(run.tree.pids)) assert.equal(alive(pid), false, `${name} survived`);
     await assertNothingLeft(run, {except: [run.sibling.pid]});
   } finally {
@@ -1163,7 +1341,8 @@ test('[G4b] the guardian killed while its gate cannot settle: the remote script\
     chmodSync(events, 0o444);
     const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
     assert.equal(exit.code, GUARDIAN_EXIT.LOST, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
-    await assertContendersAfterSettle(run, contenders);
+    await assertContendersAfterSettle(run, contenders, {gate: 'script'});
+    await assertSettlement(run, {lifecycle: 'guardian-lost', gate: 'script'});
     await assertNothingLeft(run, {except: [run.sibling.pid]});
   } finally {
     try { chmodSync(events, 0o444); } catch { /* gone */ }
@@ -1189,7 +1368,103 @@ test('[G7] a supervisor start left in flight by a lost guardian: the script\'s g
       assert.equal(unitState(supervisorUnitName(run.runId)).loadState, 'not-found', 'the supervisor started after the run was settled');
       await sleep(500);
     }
-    await assertContendersAfterSettle(run, contenders);
+    await assertContendersAfterSettle(run, contenders, {gate: 'script'});
+    await assertSettlement(run, {lifecycle: 'guardian-lost', gate: 'script'});
+    await assertNothingLeft(run);
+  } finally {
+    await run.cleanup();
+  }
+});
+
+test('[R7] the guardian cannot rename its holder record into place as it takes the run over: it says so, keeps both locks until its gate settles, and removes the script\'s record as the last holder', GCASE, async () => {
+  const run = await startedTree({failingSystemctl: true, failingRename: {target: () => 'machine.holder.json', from: 'flag'}});
+  try {
+    const contenders = await contendBoth(run);
+    writeFileSync(run.systemctlFails, '');
+    writeFileSync(run.renameFails, '');
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    const takeover = await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'takeover');
+    assert.equal(takeover.record, 'not rewritten: the write failed', `the guardian reported a takeover it could not record: ${JSON.stringify(takeover)}`);
+    await sleep(5000);
+    for (const [index, each] of contenders.entries()) {
+      assert.equal(await gotYet(each), 'waiting', `the ${index === 0 ? 'machine' : 'checkout'} contender got its lock before the gate settled`);
+    }
+    assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free before the gate settled');
+    assert.ok(alive(run.guardian.pid), 'the guardian is gone');
+    assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the record names someone other than the script whose record it still is');
+    unlinkSync(run.systemctlFails);
+    await holdersGone(run, run.guardian);
+    await assertContendersAfterSettle(run, contenders, {gate: 'guardian'});
+    await assertSettlement(run, {lifecycle: 'takeover', gate: 'guardian'});
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
+test('[G8] the remote script killed while its input\'s writer lives on, as sshd does: the run goes on under the guardian, takes the controller\'s end command, and the guardian\'s gate settles it before either lock is free', GCASE, async (t) => {
+  const run = await startedTree({input: 'independent'});
+  try {
+    const contenders = await contendBoth(run);
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    // Past the guardian's takeover and several of the supervisor's readings.
+    await sleep(5000);
+    const stop = run.facts.find((fact) => fact.t === 'stopped') ?? evidenceOf(run).find((fact) => fact.t === 'stopped') ?? null;
+    const tree = Object.fromEntries(Object.entries(run.tree.pids).map(([name, pid]) => [name, alive(pid)]));
+    t.diagnostic(`5 s after the script's death: stop ${JSON.stringify(stop)}; tree alive ${JSON.stringify(tree)}; holder ${holderRecord(run)?.pid}`);
+    assert.equal(stop, null, 'the run stopped although its input is still open');
+    assert.ok(Object.values(tree).every(Boolean), 'the tree did not outlive the script');
+    assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the run goes on');
+    assert.equal(holderRecord(run)?.pid, run.guardian.pid, 'the holder record does not name the guardian');
+    for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the run goes on');
+    // The controller ends the run through the input that outlived the script.
+    run.write('{"end":true}\n');
+    const finished = await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'finished', 30_000);
+    assert.deepEqual([finished.driverCode, finished.stop, finished.empty], [0, null, true], JSON.stringify(finished));
+    await holdersGone(run, run.guardian);
+    assert.equal((await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'settled')).code, 0);
+    await assertContendersAfterSettle(run, contenders, {gate: 'guardian'});
+    await assertSettlement(run, {lifecycle: 'takeover', gate: 'guardian'});
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
+test('[G9] a guardian that starts only once the remote script is gone: it starts nothing, takes the holder record over and removes it, and both locks go when it leaves', GCASE, async () => {
+  // The guardian's launcher, in the guardian's scope, waits until the script is gone.
+  const run = await startRun({standIns: {setsid: (runId, root) => guardianSetsid(
+    `parent=$PPID\n: > '${join(root, 'launcher-waits')}'\nwhile kill -0 "$parent" 2>/dev/null; do sleep 0.05; done`)}});
+  try {
+    for (const end = Date.now() + 10_000; !existsSync(join(run.root, 'launcher-waits'));) {
+      if (Date.now() > end) throw new Error('the guardian\'s launcher did not start');
+      await sleep(20);
+    }
+    const unit = guardianUnitName(run.runId);
+    const launcher = unitState(unit).controlGroup;
+    assert.ok(cgroupPathOf(unit, launcher), `systemd names ${launcher} as the guardian's scope`);
+    const contenders = await contendBoth(run, [launcher]);
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    const left = await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'left', 15_000);
+    assert.equal(left.reason, 'the script was gone before the guardian started');
+    const takeover = await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'takeover');
+    assert.equal(takeover.record, undefined, `the guardian did not take the record over: ${JSON.stringify(takeover)}`);
+    const got = await run.within(Promise.all(contenders.map((each) => each.got)), 30_000, 'both contenders\' locks');
+    for (const [index, each] of got.entries()) {
+      const name = index === 0 ? 'machine' : 'checkout';
+      assert.ok(each, `the ${name} contender gave up`);
+      assert.ok(['populated=0', 'gone'].includes(each.states[launcher]), `when the ${name} contender got its lock, the guardian's scope was ${each.states[launcher]}`);
+    }
+    for (const each of [supervisorUnitName(run.runId), telemetryUnitName(run.runId), run.unit]) {
+      assert.equal(unitState(each).loadState, 'not-found', `${each} was started`);
+    }
+    assert.equal(existsSync(runRecord(run, 'guardian')), false, 'the late guardian wrote a readiness record');
+    assert.equal(existsSync(runRecord(run, 'go')), false, 'the late guardian was told to go');
     await assertNothingLeft(run);
   } finally {
     await run.cleanup();

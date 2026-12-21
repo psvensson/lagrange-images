@@ -18,16 +18,21 @@
 #  1. writes its readiness record (.lab/runs/<run id>.guardian) and waits until the script, having
 #     proven it from outside (`--verify`: the launched process, alive, fd 8 and fd 9 each holding its
 #     flock, a session and the guardian's scope of its own), writes a go record naming it. It starts
-#     nothing before that; a script that is gone or a go that does not come ends it here;
+#     nothing before that; a readiness record it cannot write, a script that is gone or a go that does
+#     not come ends it here;
 #  2. starts the supervisor in lab-images-<run id>-supervisor.scope, with the session's input and
 #     output;
-#  3. once the supervisor has exited, however it ended, runs the release gate
-#     (`supervisor.mjs --settle`) until it proves every scope of the run empty or gone. It holds both
-#     locks until then. The gate is the only place that decides; the guardian decides nothing itself;
-#  4. records that it settled (.lab/runs/<run id>.guardian-done) and leaves.
+#  3. once the supervisor has exited, however it ended, runs its release gate
+#     (`supervisor.mjs --settle --gate guardian`) until it proves the run's three scopes empty or
+#     gone. It holds both locks until then. The gate is the only place that decides; the guardian
+#     decides nothing itself;
+#  4. records that it settled (.lab/runs/<run id>.guardian-done) and leaves. If that record cannot be
+#     written, it says so: the script then takes it as lost, and its own gate stops and settles the run.
 # Throughout, once the script is gone it takes the holder record over (only if the record is still
 # the one the script wrote), so the record names the holder that is left, and as the last holder it
-# removes the record before it leaves. A script that outlives the guardian removes it itself.
+# removes the record before it leaves. A record it cannot rewrite still names the script, and it says
+# so. A script that outlives the guardian removes the record itself.
+# Every record goes in whole or not at all (`put`): written beside its place, then renamed onto it.
 #
 # The script, after the guardian has left, runs the same gate with the guardian's scope first. Every
 # process of the run starts in that scope, so this also fences a start the guardian left in flight.
@@ -85,6 +90,10 @@ EVIDENCE=$RUNS/$RUN.jsonl
 ME=$$
 ME_START=$(proc_field "$ME" 22)
 emit() { printf '%s\n' "$1" >> "$EVIDENCE" 2>/dev/null; printf 'LAB %s\n' "$1" 2>/dev/null || :; }
+# A record, whole or not at all: `put <temporary> <record> <text>` writes the text beside the record
+# and renames it onto the record, never into a directory of that name. When either step fails it
+# answers non-zero and leaves no temporary file.
+put() { { printf '%s\n' "$3" > "$1" && mv -fT -- "$1" "$2"; } 2>/dev/null || { rm -f -- "$1" 2>/dev/null; return 1; }; }
 fact() { emit "{\"t\":\"guardian\",\"runId\":\"$RUN\",\"pid\":$ME,$1}"; }
 
 # The holder record lives beside the machine lock this guardian holds.
@@ -102,13 +111,17 @@ take_over() {
   [ -z "$TOOK" ] || return 0
   shell_alive && return 0
   TOOK=1
-  local theirs now
+  local theirs now mine
   theirs=$(cat "$SHELL_RECORD" 2>/dev/null)
   now=$(cat "$LOCKDIR/machine.holder.json" 2>/dev/null)
   if [ -n "$theirs" ] && [ "$now" = "$theirs" ]; then
-    MINE="${theirs%\"pid\":*}\"pid\":$ME}"
-    printf '%s\n' "$MINE" > "$LOCKDIR/.machine.holder.$ME.tmp" && mv -f "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json"
-    fact "\"phase\":\"takeover\",\"script\":$SHELL_PID"
+    mine="${theirs%\"pid\":*}\"pid\":$ME}"
+    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine"; then
+      MINE=$mine
+      fact "\"phase\":\"takeover\",\"script\":$SHELL_PID"
+    else
+      fact "\"phase\":\"takeover\",\"script\":$SHELL_PID,\"record\":\"not rewritten: the write failed\""
+    fi
   else
     fact "\"phase\":\"takeover\",\"script\":$SHELL_PID,\"record\":\"not this run's, left alone\""
   fi
@@ -132,8 +145,9 @@ leave() {
 if [ -z "$SHELL_START" ]; then fact '"phase":"left","reason":"the script was gone before the guardian started"'; leave 71; fi
 
 CGROUP=$(sed -n 's/^0:://p' "/proc/$ME/cgroup" 2>/dev/null)
-printf 'pid=%s\nstart=%s\nsid=%s\ncgroup=%s\n' "$ME" "$ME_START" "$(proc_field "$ME" 6)" "$CGROUP" > "$RUNS/.$RUN.guardian.tmp" &&
-  mv -f "$RUNS/.$RUN.guardian.tmp" "$RUNS/$RUN.guardian"
+if ! put "$RUNS/.$RUN.guardian.tmp" "$RUNS/$RUN.guardian" "$(printf 'pid=%s\nstart=%s\nsid=%s\ncgroup=%s' "$ME" "$ME_START" "$(proc_field "$ME" 6)" "$CGROUP")"; then
+  fact '"phase":"left","reason":"cannot write its readiness record"'; leave 71
+fi
 fact '"phase":"started"'
 
 # 1. Nothing starts until the script has proven this guardian ready and says go.
@@ -161,12 +175,13 @@ while :; do
   take_over
   REPORT=
   [ $((TRIES % 30)) -eq 1 ] && REPORT=--report
-  "$NODE" .lab/supervisor.mjs --settle --run-id "$RUN" --scopes "$RUNS/$RUN.scopes" --evidence "$EVIDENCE" $REPORT </dev/null 2>/dev/null && break
+  "$NODE" .lab/supervisor.mjs --settle --gate guardian --run-id "$RUN" --scopes "$RUNS/$RUN.scopes" --evidence "$EVIDENCE" $REPORT </dev/null 2>/dev/null && break
   TRIES=$((TRIES + 1))
   sleep 1
 done
 
 # 4. Settled: say so, and leave.
-printf 'code=%s\n' "$CODE" > "$RUNS/.$RUN.guardian-done.tmp" && mv -f "$RUNS/.$RUN.guardian-done.tmp" "$RUNS/$RUN.guardian-done"
+put "$RUNS/.$RUN.guardian-done.tmp" "$RUNS/$RUN.guardian-done" "code=$CODE" ||
+  fact '"phase":"unrecorded","reason":"cannot write its done record: the script takes it as lost"'
 fact "\"phase\":\"settled\",\"code\":$CODE"
 leave "$CODE"

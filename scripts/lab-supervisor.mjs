@@ -39,9 +39,12 @@
 // before the scope gets any input. The release gate is this same file run with `--settle`. Once
 // this program has exited, however it ended, each holder of the locks (the guardian, then the remote
 // script) runs the gate until it proves every scope of the run empty or gone, and holds both locks
-// until then; the script's gate (`--guardian`) proves the guardian's scope first. The gate asks
-// systemd where each unit's cgroup is, and also reads the cgroups the records name. Anything it
-// cannot read or that systemd does not answer is unknown, and an unknown scope keeps the machine held.
+// until then. Each names itself (`--gate guardian|script`), and every answer of the gate's carries
+// that name: the guardian's gate proves the run's three scopes, the script's all four, the guardian's
+// first. Which answer settles the run is the controller's rule (settlementOf in lab-suite.mjs). The
+// gate asks systemd where each unit's cgroup is, and also reads the cgroups the records name.
+// Anything it cannot read or that systemd does not answer is unknown, and an unknown scope keeps the
+// machine held.
 //
 // This program decides when to stop. When a machine is too hot is the owner's policy, never this
 // file's. The first reason a run stopped is kept and never replaced. Every reading and event goes
@@ -95,6 +98,14 @@ export const runUnits = (runId) => [supervisorUnitName(runId), telemetryUnitName
 // process of the run starts in the guardian's scope, so once it is settled nothing can start the
 // supervisor's. The guardian's own gate cannot include the scope it runs in.
 export const runUnitsWithGuardian = (runId) => [guardianUnitName(runId), ...runUnits(runId)];
+// The two release gates, one per holder of the locks, and the scopes each proves, in order: the
+// guardian's cannot include the scope it runs in; the script's proves that one first.
+export const SETTLE_GATE = Object.freeze({GUARDIAN: 'guardian', SCRIPT: 'script'});
+export function gateUnits(runId, gate) {
+  if (gate === SETTLE_GATE.SCRIPT) return runUnitsWithGuardian(runId);
+  if (gate === SETTLE_GATE.GUARDIAN) return runUnits(runId);
+  throw new TypeError(`unknown release gate: ${gate}`);
+}
 export const SETTLE_EXIT = Object.freeze({SETTLED: 0, UNSETTLED: 1});
 // The reader's scope: one node process and the owner's `sensors`.
 export const TELEMETRY_LIMITS = Object.freeze({cpuQuotaPercent: 50, memoryMax: '256M', tasksMax: 32});
@@ -302,11 +313,11 @@ export function judgeUnit({unit, recorded = null, answer, stateOf}) {
     cgroups, notes, kill: paths.filter((path) => cgroupPathOf(unit, path) && !SETTLED.has(cgroups[path]))};
 }
 
-// One pass of the release gate over a run's scopes, in runUnits order (runUnitsWithGuardian order
-// with `guardian`). Kills what is not settled. Answers {settled, units}: settled only when every unit is.
-export function settleRun({runId, guardian = false, recorded = {}, ask = askSystemd, stateOf, kill}) {
+// One pass of one release gate (`gate`, a SETTLE_GATE) over the scopes it proves, in gateUnits order.
+// Kills what is not settled. Answers {settled, units}: settled only when every unit is.
+export function settleRun({runId, gate, recorded = {}, ask = askSystemd, stateOf, kill}) {
   const units = [];
-  const order = guardian ? runUnitsWithGuardian(runId) : runUnits(runId);
+  const order = gateUnits(runId, gate);
   for (const unit of order) units.push(judgeUnit({unit, recorded: recorded[unit] ?? null, answer: ask(unit), stateOf}));
   for (const each of units) for (const path of each.kill) kill(path);
   return {settled: units.every((each) => each.state === 'settled'), units};
@@ -630,21 +641,30 @@ async function runThermalReader(argv) {
   return new Promise((done) => lines.on('close', () => done(0)));
 }
 
-// The release gate (`--settle`): one pass of settleRun over the run's scopes. Exits 0 only when every
-// scope is proven empty or gone, and records that as a `settled` fact. Otherwise it kills what it can
-// and exits 1; with `--report` it records what it found as an `unsettled` fact. Each holder of the
-// locks (the guardian, then the remote script with `--guardian <record>`, which proves the guardian's
-// scope first) runs it until it exits 0, and holds both locks until then.
-function runSettle(argv) {
-  const options = {runId: null, scopes: null, evidence: null, guardian: null, report: false};
+// The release gate (`--settle --gate guardian|script`): one pass of settleRun over the scopes that
+// gate proves. Exits 0 only when every one is proven empty or gone, and records that as a `settled`
+// fact. Otherwise it kills what it can and exits 1; with `--report` it records what it found as an
+// `unsettled` fact. Each fact names its gate. Each holder of the locks runs its own gate until it
+// exits 0, and holds both locks until then: the guardian its gate, then the remote script its own,
+// with `--guardian <record>`, the guardian's verified scope.
+export function parseSettleArgs(argv) {
+  const options = {gate: null, runId: null, scopes: null, evidence: null, guardian: null, report: false};
+  const names = {'--gate': 'gate', '--run-id': 'runId', '--scopes': 'scopes', '--evidence': 'evidence', '--guardian': 'guardian'};
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--report') options.report = true;
-    else if (['--run-id', '--scopes', '--evidence', '--guardian'].includes(arg) && index + 1 < argv.length) {
-      options[{'--run-id': 'runId', '--scopes': 'scopes', '--evidence': 'evidence', '--guardian': 'guardian'}[arg]] = argv[index += 1];
-    } else return SUPERVISOR_EXIT.USAGE;
+    else if (names[arg] && index + 1 < argv.length) options[names[arg]] = argv[index += 1];
+    else return null;
   }
-  if (!RUN_ID.test(options.runId ?? '') || !options.scopes || !options.evidence) return SUPERVISOR_EXIT.USAGE;
+  if (!Object.values(SETTLE_GATE).includes(options.gate) || !RUN_ID.test(options.runId ?? '') || !options.scopes || !options.evidence) return null;
+  // The script's gate needs the guardian's record; the guardian's gate never reads it.
+  if ((options.gate === SETTLE_GATE.SCRIPT) !== Boolean(options.guardian)) return null;
+  return options;
+}
+
+function runSettle(argv) {
+  const options = parseSettleArgs(argv);
+  if (!options) return SUPERVISOR_EXIT.USAGE;
   // The supervisor's record of its scopes and, with --guardian, the remote script's record of the
   // guardian's verified scope. A record that is absent names nothing; one that cannot be read is
   // unknown.
@@ -656,11 +676,11 @@ function runSettle(argv) {
   const records = [readRecord(options.scopes), ...(options.guardian ? [readRecord(options.guardian)] : [])];
   const unreadable = records.find((each) => !each.ok);
   const record = unreadable ?? {ok: true, recorded: Object.assign({}, ...records.map((each) => each.recorded))};
-  const result = settleRun({runId: options.runId, guardian: Boolean(options.guardian), recorded: record.ok ? record.recorded : {},
+  const result = settleRun({runId: options.runId, gate: options.gate, recorded: record.ok ? record.recorded : {},
     stateOf: (path) => readScopeState(join('/sys/fs/cgroup', path)), kill: (path) => killCgroup(join('/sys/fs/cgroup', path))});
   const settled = result.settled && record.ok;
   if (settled || options.report) {
-    const line = JSON.stringify({t: settled ? 'settled' : 'unsettled', runId: options.runId, at: new Date().toISOString(),
+    const line = JSON.stringify({t: settled ? 'settled' : 'unsettled', gate: options.gate, runId: options.runId, at: new Date().toISOString(),
       ...(record.ok ? {} : {record: record.detail}), units: result.units.map(({unit, state, systemd, cgroups, notes}) => ({unit, state, systemd, cgroups, notes}))});
     try { appendFileSync(options.evidence, `${line}\n`); } catch { /* the controller may still get the fact */ }
     // The session may be gone: a failed write never decides the gate.
