@@ -28,8 +28,11 @@ import {createSqliteApplicationRuntime} from './support/sqlite-application-runti
 //     one transaction, a change to the first victim meets the first put before any other change
 //     meets the first conditional append, and each conflict keeps its own identity.
 //  O  The collector's read order: a change committed during planning, after any one of its reads.
-//  C  The collector at its transaction, and its controls: branch pin, no-op, dry run, and the
-//     frontier its receipt reports as committed.
+//  C  The collector at its transaction (C1); a branch pin (C2); controls for no-op and dry run in
+//     sequence (C3, C4); the committed frontier apart from V1's observation (C5); and a dry run or
+//     an empty plan while the head moves (C6, C7).
+//  Exact outcomes hold for the orderings tested here, one writer at a time on the mock and SQLite;
+//  on true overlap, ADR 0109's not-committed and unknown outcomes apply.
 
 const IMAGE = 'cx';
 const BACKENDS = [
@@ -41,7 +44,9 @@ const settle = (promise) => promise.then((value) => ({ok: true, value}), (error)
 const said = (outcome) => (outcome.ok ? 'ok' : `${outcome.error?.name}: ${outcome.error?.message}`);
 
 const typeError = (message) => ({name: 'TypeError', message});
-const referencedRemoval = (id, by) => typeError(`cannot sweep a referenced record: ${IMAGE}/${id} (named by ${by})`);
+// It names the removed record only: a surviving referrer's identity stays internal unless the caller
+// is authorized to learn it (review of ff90582).
+const referencedRemoval = (id) => typeError(`cannot sweep a referenced record: ${IMAGE}/${id}`);
 const kindChange = (id) => typeError(`record already exists with another kind: ${IMAGE}/${id}`);
 const rootRemoval = (id) => typeError(`cannot sweep image rootObjectId: ${IMAGE}/${id}`);
 const stale = (expectedRevision, actualRevision) =>
@@ -100,6 +105,8 @@ const CHANGES = {
 };
 const changeToA = async ({images, version}) => images.putObject(IMAGE,
   {id: 'a', shape: ref('shape'), slots: {n: integerValue(7), next: integerValue(0)}}, {expectedVersion: await version('a')});
+const twoNewObjects = ({images}) => images.putObjects(IMAGE, ['n1', 'n2'].map((id) =>
+  ({id, shape: ref('shape'), slots: {n: integerValue(1), next: integerValue(0)}})));
 
 for (const [backendName, create] of BACKENDS) {
   // R1, in sequence: sweepRecords removes a Shape a live, reachable Object still names.
@@ -107,7 +114,7 @@ for (const [backendName, create] of BACKENDS) {
     await withImage(create, async ({backend, images}) => {
       const {outcome, before, calls} = await observe(backend, () => images.sweepRecords(IMAGE, ['s2']));
       assert.deepEqual(await danglingReferences(backend, IMAGE), [], `sweepRecords([s2]): ${said(outcome)}`);
-      assertRefused(outcome, referencedRemoval('s2', 'u'), 'sweepRecords([s2])');
+      assertRefused(outcome, referencedRemoval('s2'), 'sweepRecords([s2])');
       assert.deepEqual(await rawState(backend, IMAGE), before, 'the refused removal changed stored state');
       assert.equal(calls, 0, 'the refused removal ran a transaction');
     });
@@ -121,7 +128,7 @@ for (const [backendName, create] of BACKENDS) {
       const frontier = await images.frontier(IMAGE);
       const {outcome, before, calls} = await observe(backend, () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier));
       assert.deepEqual(await danglingReferences(backend, IMAGE), [], `publication removing s2: ${said(outcome)}`);
-      assertRefused(outcome, referencedRemoval('s2', 'u'), 'the publication removing s2');
+      assertRefused(outcome, referencedRemoval('s2'), 'the publication removing s2');
       assert.deepEqual(await rawState(backend, IMAGE), before, 'the refused removal changed stored state');
       assert.equal(calls, 0, 'the refused removal ran a transaction');
     });
@@ -141,7 +148,7 @@ for (const [backendName, create] of BACKENDS) {
       assert.equal(outcome.heldReachedTransaction, true);
       assert.deepEqual(await danglingReferences(backend, IMAGE), [],
         `update of u: ${said(outcome.held)}; sweepRecords([s2]): ${said(outcome.other)}`);
-      assertRefused(outcome.other, referencedRemoval('s2', 'u'), 'sweepRecords([s2])');
+      assertRefused(outcome.other, referencedRemoval('s2'), 'sweepRecords([s2])');
       assert.deepEqual(outcome.afterOther, before, 'the refused removal changed stored state');
       assert.equal(outcome.held.ok, true, `the update of u: ${said(outcome.held)}`);
       const stored = await backend.get(records(IMAGE), 'u');
@@ -238,7 +245,7 @@ for (const [backendName, create] of BACKENDS) {
       for (const id of plan.sweptIds) removals.push({remove: id, expectedVersion: await version(id)});
       await images.setRoot(IMAGE, 'a');
       const {outcome, before, calls} = await observe(backend, () => images.publishRecordChangesAtFrontier(IMAGE, removals, plan.frontier));
-      assertRefused(outcome, stale(plan.frontier, plan.frontier + 1), 'the stale publication');
+      assertRefused(outcome, stale(plan.frontier, before.head), 'the stale publication');
       assert.deepEqual(await rawState(backend, IMAGE), before);
       assert.equal(calls, 0);
     });
@@ -277,12 +284,16 @@ for (const [backendName, create] of BACKENDS) {
   // P4 and P5, controls: a change committed after the publication compared its frontier, at the
   // entry of its one transaction. A change to the first victim meets the first put; any other
   // change meets the first conditional append. Neither error is converted, and nothing retries.
+  // A stale refusal names the head the winner left, which is F plus the winner's event count, not
+  // F+1: the batch of two new objects is a disjoint winner of two events. These hold for the
+  // orderings tested here (one writer at a time); on true overlap ADR 0109's outcomes apply.
   const PAST_PREFLIGHT = {
-    'a change to the first victim a': {change: changeToA, refusal: ({vA}) => versionConflict('a', vA, vA + 1)},
+    'a change to the first victim a': {change: changeToA, events: 1, refusal: ({vA}) => versionConflict('a', vA, vA + 1)},
     ...Object.fromEntries(Object.entries(CHANGES).map(([name, change]) =>
-      [name, {change, refusal: ({frontier}) => stale(frontier, frontier + 1)}])),
+      [name, {change, events: 1, refusal: ({frontier, head}) => stale(frontier, head)}])),
+    'two new objects in one batch': {change: twoNewObjects, events: 2, refusal: ({frontier, head}) => stale(frontier, head)},
   };
-  for (const [changeName, {change, refusal}] of Object.entries(PAST_PREFLIGHT)) {
+  for (const [changeName, {change, events, refusal}] of Object.entries(PAST_PREFLIGHT)) {
     test(`P4/P5 control ${backendName}: the publication removing a and s3, with ${changeName} committed at its transaction's entry`, async () => {
       await withImage(create, async (context) => {
         const {backend, images, version} = context;
@@ -294,7 +305,8 @@ for (const [backendName, create] of BACKENDS) {
           other: () => change(context)});
         assert.equal(outcome.heldReachedTransaction, true);
         assert.equal(outcome.other.ok, true, `${changeName}: ${said(outcome.other)}`);
-        assertRefused(outcome.held, refusal({vA, frontier}), 'the publication');
+        assert.equal(outcome.afterOther.head, frontier + events, `${changeName} wrote ${events} event(s)`);
+        assertRefused(outcome.held, refusal({vA, frontier, head: outcome.afterOther.head}), 'the publication');
         assert.deepEqual(await rawState(backend, IMAGE), outcome.afterOther, 'the refused publication changed stored state');
         assert.deepEqual([outcome.transactionCalls, outcome.transactionAttempts], [2, 2]);
         assert.deepEqual(await danglingReferences(backend, IMAGE), []);
@@ -340,7 +352,7 @@ for (const [backendName, create] of BACKENDS) {
   // C1: the collector at its transaction's entry. Same classification as P4 and P5. Today
   // sweepRecords reads each victim inside its transaction, so it tombstones a changed `a` at its
   // new version, and it checked the root before.
-  for (const [changeName, {change, refusal}] of Object.entries(PAST_PREFLIGHT)) {
+  for (const [changeName, {change, events, refusal}] of Object.entries(PAST_PREFLIGHT)) {
     test(`C1 ${backendName}: collectUnreachableImageRecords, with ${changeName} committed at its transaction's entry`, async () => {
       await withImage(create, async (context) => {
         const {backend, images, version} = context;
@@ -353,7 +365,8 @@ for (const [backendName, create] of BACKENDS) {
         assert.equal(outcome.heldReachedTransaction, true);
         assert.equal(outcome.other.ok, true, `${changeName}: ${said(outcome.other)}`);
         assert.deepEqual(await danglingReferences(backend, IMAGE), [], `collection: ${said(outcome.held)}`);
-        assertRefused(outcome.held, refusal({vA, frontier}), 'the collection');
+        assert.equal(outcome.afterOther.head, frontier + events, `${changeName} wrote ${events} event(s)`);
+        assertRefused(outcome.held, refusal({vA, frontier, head: outcome.afterOther.head}), 'the collection');
         assert.deepEqual(await rawState(backend, IMAGE), outcome.afterOther, 'the refused collection changed stored state');
         assert.deepEqual([outcome.transactionCalls, outcome.transactionAttempts], [2, 2]);
       });
@@ -407,9 +420,11 @@ for (const [backendName, create] of BACKENDS) {
     });
   });
 
-  // C5: the receipt reports the frontier the collection committed at, not a later read. Another
-  // write commits as soon as the removal returns; the receipt must not count it.
-  test(`C5 ${backendName}: the receipt's afterFrontier is the frontier the collection committed at`, async () => {
+  // C5: the receipt tells the frontier the collection committed at apart from what it observed.
+  // Another write commits as soon as the removal returns. V1's afterFrontier keeps its meaning, a
+  // read after the collection (here F+3); the committed frontier, F+2, is reported on its own. Its
+  // name, committedFrontier, is a proposal of S1's review.
+  test(`C5 ${backendName}: the receipt reports the committed frontier apart from its afterFrontier observation`, async () => {
     await withImage(create, async ({backend, images, version}) => {
       const frontier = await images.frontier(IMAGE);
       let afterRemoval = null;
@@ -428,10 +443,50 @@ for (const [backendName, create] of BACKENDS) {
       });
       const receipt = await collectUnreachableImageRecords({images: view, imageId: IMAGE});
       assert.equal(afterRemoval, frontier + 3, 'the later write did not commit after the removal');
-      assert.deepEqual([receipt.sweptIds, receipt.beforeFrontier, receipt.afterFrontier], [['a', 's3'], frontier, frontier + 2]);
+      assert.deepEqual([receipt.sweptIds, receipt.beforeFrontier, receipt.afterFrontier], [['a', 's3'], frontier, frontier + 3]);
+      assert.equal(receipt.committedFrontier, frontier + 2, 'the receipt does not report the frontier the collection committed at');
       assert.deepEqual(receipt.receipts.map(({id, kind}) => [id, kind]), [['a', 'swept'], ['s3', 'swept']]);
     });
   });
+}
+
+// C6 and C7, for each backend: a dry run, and a plan with nothing to remove, while the head moves
+// during planning. Its report would be labelled F and built from reads made at F and after it, a
+// mixture of states. Proposed: the plan reads the head again after its last decision read and is
+// refused as stale when it moved, with no transaction and no change.
+for (const [backendName, create] of BACKENDS) {
+  const MOVING = {
+    'C6: a dry run, with an edge from the root to a committed after its listRecords()': {
+      setup: async () => {},
+      collect: (images) => collectUnreachableImageRecords({images, imageId: IMAGE, dryRun: true}),
+      change: async ({images, version}) => images.putObject(IMAGE,
+        {id: 'r0', shape: ref('shape'), slots: {n: integerValue(0), next: ref('a')}}, {expectedVersion: await version('r0')}),
+    },
+    'C7: a collection with nothing to remove, with a new unreachable object committed after its listRecords()': {
+      setup: ({images}) => collectUnreachableImageRecords({images, imageId: IMAGE}),
+      collect: (images) => collectUnreachableImageRecords({images, imageId: IMAGE}),
+      change: ({images}) => images.putObject(IMAGE, {id: 'z', shape: ref('shape'), slots: {n: integerValue(1), next: integerValue(0)}}),
+    },
+  };
+  for (const [name, {setup, collect, change}] of Object.entries(MOVING)) {
+    test(`${name.slice(0, 2)} ${backendName}${name.slice(2)}: refused as stale, with no transaction`, async () => {
+      await withImage(create, async (context) => {
+        const {backend, images} = context;
+        await setup(context);
+        const frontier = await images.frontier(IMAGE);
+        const paused = await pausedAfter(images, 'listRecords', async () => {
+          const changed = await settle(Promise.resolve().then(() => change(context)));
+          return {changed, afterChange: await rawState(backend, IMAGE), calls: backend.transactionCalls};
+        });
+        const outcome = await settle(collect(paused.view));
+        const {changed, afterChange, calls} = paused.result() ?? {};
+        assert.equal(changed?.ok, true, `the change did not commit: ${changed && said(changed)}`);
+        assertRefused(outcome, stale(frontier, afterChange.head), 'the collection');
+        assert.deepEqual(await rawState(backend, IMAGE), afterChange, 'the refused collection changed stored state');
+        assert.equal(backend.transactionCalls, calls, 'the refused collection ran a transaction');
+      });
+    });
+  }
 }
 
 // A view of the service that, after the first call of `read` has answered, runs `meanwhile` once

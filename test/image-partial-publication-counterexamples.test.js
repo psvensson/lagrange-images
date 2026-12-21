@@ -39,10 +39,11 @@ import {createSqliteApplicationRuntime} from './support/sqlite-application-runti
 //  M2 a member record that exists but is not linked (seeded): adding its key links it. Today the
 //     existing-member path answers ok and never links it.
 //  M3 migrateImageObjectsToShape: a reader at each of its transactions sees o1 and o2 on one
-//     Shape; and with a change to o2 committed after the migration listed the objects, the
+//     Shape, and there is one transaction, run once; and with a change to o2 committed after the migration listed the objects, the
 //     migration is refused as stale and leaves nothing.
 //  M4 evolveSmalltalkClassShape over a class with an instance and a subclass with an instance:
-//     a reader at each of its transactions sees nothing of the evolution; and with a change to the
+//     a reader at each of its transactions sees nothing of the evolution, and there is one
+//     transaction, run once; and with a change to the
 //     metaclass committed after the evolution read the class, the evolution is refused as stale
 //     and leaves nothing. The unit is the whole evolution: class, metaclass, instance Shapes,
 //     subclass registries, instances and subclasses.
@@ -86,18 +87,20 @@ function pausedAfter(images, {method, when, meanwhile}) {
 }
 
 // A backend that, while `state.watch` is set, awaits it at the entry of every transaction() it is
-// given, before the transaction starts, and counts those entries.
+// given, before the transaction starts, and counts those entries and every run of their work.
 function entryWatched(inner) {
-  const state = {watch: null, entries: 0};
+  const state = {watch: null, entries: 0, attempts: 0};
   const backend = new Proxy(inner, {
     get(target, property) {
       if (property === 'transaction') {
         return async (work, options) => {
-          if (state.watch) {
-            state.entries += 1;
-            await state.watch();
-          }
-          return await target.transaction(work, options);
+          if (!state.watch) return await target.transaction(work, options);
+          state.entries += 1;
+          await state.watch();
+          return await target.transaction((candidate) => {
+            state.attempts += 1;
+            return work(candidate);
+          }, options);
         };
       }
       const value = Reflect.get(target, property, target);
@@ -191,6 +194,8 @@ for (const [backendName, create] of BACKENDS) {
       assert.equal(migration.ok, true, said(migration));
       assert.deepEqual(seen.filter(([o1, o2]) => o1 !== o2), [], `readers at the migration's ${state.entries} transactions saw ${JSON.stringify(seen)}`);
       assert.deepEqual(await Promise.all(['o1', 'o2'].map(async (id) => (await images.getObject(IMAGE, id)).shape.objectId)), ['to', 'to']);
+      // An acceptance gate needs the count, not only the reader: one transaction, run once.
+      assert.deepEqual([state.entries, state.attempts], [1, 1], 'the migration did not commit in one transaction run once');
     });
   });
 
@@ -271,6 +276,7 @@ for (const [backendName, create] of BACKENDS) {
       }
       const partial = seen.findIndex((entry) => JSON.stringify(entry) !== JSON.stringify(before));
       assert.equal(partial, -1, `of ${state.entries} transactions, the reader at number ${partial + 1} saw part of the evolution: ${JSON.stringify(seen[partial])}`);
+      assert.deepEqual([state.entries, state.attempts], [1, 1], 'the evolution did not commit in one transaction run once');
     });
   });
 

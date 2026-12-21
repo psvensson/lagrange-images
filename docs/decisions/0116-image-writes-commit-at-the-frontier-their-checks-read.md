@@ -1,6 +1,6 @@
 # ADR 0116: A write to an Image commits at the frontier its checks read
 
-Status: proposed (revised after the independent reviews of 856da75 and e5d2e11)
+Status: proposed (revised after the independent reviews of 856da75, e5d2e11 and ff90582)
 Proven by: not yet. The evidence is the red tests listed under Evidence, on branch
 `investigation/ft9p-inkr-check-then-commit-20261221` (based on main `95e5e04`), and step I4 on
 branch `fix/project-work-item-update-one-read-20261221`.
@@ -51,7 +51,31 @@ The revision `e5d2e11` answered them:
   are not enough.
 - **The evidence limitations now cover the previous runs and the gate.**
 
-Step I4 was implemented separately and is reviewed on its own.
+**The review of `ff90582`** (Codex, 2026-12-21, on bead `lagrange-images-ft9p`):
+- accepted the ordering of P1–P5, and the narrow direction of S1 for local collection, for
+  planning;
+- kept the ADR proposed and authorized no implementation;
+- asked for eight changes.
+
+This revision makes them:
+
+| Asked for | Where it is answered |
+|---|---|
+| Scope the exact outcomes to the orderings tested | Decision 3 and the test header |
+| A stale refusal names the head the winner left, not F+1, shown with a disjoint winner of two events | Decision 3 and the P4/P5 and C1 cases |
+| Keep ADR 0109's outcomes on true overlap | Decision 3 |
+| C2 is a red case, not a control | Decision 3 |
+| Define dry-run and empty plans when the head moves | Decision 3 and C6, C7 |
+| Keep public V1 stable, and report the committed frontier apart from the observation | Decision 3 and C5 |
+| One real run cannot establish that every scan is complete | Decision 3 |
+| The R message must not disclose a surviving referrer | Decision 4 and R1–R3 |
+| M3 and M4 check one transaction, run once | M3 and M4 |
+
+The tests changed by this revision have not been run. Heavy lab runs of this repository are
+suspended until the lab's thermal stop is verified (`lagrange-images-idhw`). The results under
+"Results of this revision" are those of `d984ce1`, before these changes.
+
+Step I4 is reviewed on its own (PR #429).
 
 ## Finding
 
@@ -107,6 +131,7 @@ There are two Beads, both older than ADR 0105.
 - **Where this revision's tests run.** On approved lab workers, through `scripts/lab-suite.mjs`.
   The run holds the worker's machine lock, and Lagrange's thermal owner
   (`scripts/checks/wait-for-thermal-headroom.js`) admits it. Nothing runs on the workstation.
+  Heavy runs are suspended until the in-run thermal stop is verified (`lagrange-images-idhw`).
 
 **Results on main `95e5e04`:** see the table under "Results of this revision" at the end. It names
 the commit and the receipts.
@@ -286,9 +311,13 @@ But a frontier only orders operations. It serializes an unsafe removal just as w
      and the history for pinned frontiers;
    - carries each victim's version from that view;
    - publishes its removals, in plan order, through `publishRecordChangesAtFrontier` at F;
-   - keeps the V1 plan and receipt formats;
-   - on a commit, reports as `afterFrontier` the frontier the publication returns, not a later
-     read (C5);
+   - reads the head again after its last decision read. If the head moved, the plan is refused
+     as stale, with no transaction. This holds for a dry run and for a plan with nothing to
+     remove too, so no report labelled F is built from a mixture of states (C6, C7);
+   - keeps the public V1 plan and receipt stable. `afterFrontier` keeps its V1 meaning, an
+     observation read after the collection. The frontier the publication returned is reported
+     on its own, apart from that observation. The proposed field is `committedFrontier`, `null`
+     when nothing was committed (C5);
    - neither catches, converts nor retries any error.
 
    **The publication:**
@@ -306,21 +335,29 @@ But a frontier only orders operations. It serializes an unsafe removal just as w
    | When the change committed | What the caller gets | Transactions |
    |---|---|---|
    | None; the publication removes the current root | `TypeError: cannot sweep image rootObjectId` (P2) | 0 |
-   | Before the comparison (during planning, or between plan and publication) | `StreamRevisionConflictError` {history, F, the head} (P1, O, C2) | 0 |
+   | Before the comparison (during planning, or between plan and publication) | `StreamRevisionConflictError` {history, F, the head} (P1, O, C2, C6, C7) | 0 |
    | After the comparison, to the first victim | `VersionConflictError` {records, first victim, planned version, its new version} from the first put (P4, C1) | 1 call, 1 run |
-   | After the comparison, anything else | `StreamRevisionConflictError` {history, F, F+1} from the first conditional append (P5, C1) | 1 call, 1 run |
+   | After the comparison, anything else | `StreamRevisionConflictError` {history, F, the head the winner left} from the first conditional append (P5, C1) | 1 call, 1 run |
    | A failure that is not a conflict, after the first put was issued | `RecordPublicationNotCommittedError` or `RecordPublicationOutcomeUnknownError`, as ADR 0109 defines | 1 call, 1 run |
 
    Every refused case leaves the raw state as the competing change left it.
 
-   **Controls** (all in sequence and green today):
-   - a branch created during planning makes the plan stale (C2);
+   **The head a stale refusal names is the one the winner left:** F plus the winner's event count.
+   A winner that writes two events leaves F+2. The cases assert the actual head, and one disjoint
+   winner writes two events.
+
+   **This table holds for the orderings tested:** one writer at a time, on the mock and SQLite,
+   with the competing change committed whole at the moment named. On a true overlap on Core, the
+   publication's transaction can end in ADR 0109's other outcomes. Those are
+   `RecordPublicationNotCommittedError` with its settlement, or
+   `RecordPublicationOutcomeUnknownError`, and S1 keeps them as they are.
+
+   **Controls, in sequence and green today:**
    - a plan with nothing to remove runs no transaction (C3);
    - a dry run runs no transaction and reports the plan (C4).
 
-   The collector does not read the head again after an empty or dry-run plan. Its receipt then
-   reports the plan's frontier as `afterFrontier`. Whether that is the V1 meaning is for S1's
-   review. C3 and C4 run in sequence, where the two meanings agree.
+   C2 is not a control. A branch created during planning is a red case: the collection is told
+   ok today.
 
    **Read completeness and write overlap are separate questions.**
    - **Read completeness:** an unchanged frontier says no commit happened after F. It does not
@@ -328,15 +365,20 @@ But a frontier only orders operations. It serializes an unsafe removal just as w
    - **Write overlap:** two publications at one frontier, overlapping on Core, must not both
      commit. The real lane covers that today, for the scenario it runs.
 
-   A green real scenario proves only the scope it tests.
+   A green real scenario proves only the scope it tests. No number of real runs establishes that
+   every scan is complete. That stays a property of the backend, to be established on its own.
 4. **The removal contract (R) comes before any further removal step.** Proposed rule: a removal
    commits only if no live record of the Image that survives it, in the publication's final
    overlay, names what it removes.
 
-   The proposed refusal is `TypeError: cannot sweep a referenced record: <image>/<id> (named by
-   <survivor>)`, made before any transaction. In a publication it is a staging refusal, held until
-   the frontier is compared. R1–R3 require it, word for word, and the message is part of R's
-   review. Under R, the update in R3 must succeed and the removal must be refused.
+   The proposed refusal is `TypeError: cannot sweep a referenced record: <image>/<id>`, made
+   before any transaction. In a publication it is a staging refusal, held until the frontier is
+   compared. R1–R3 require it, word for word, and the message is part of R's review. Under R, the
+   update in R3 must succeed and the removal must be refused.
+
+   **The message does not name the surviving referrer.** Its identity is the Image's content, and
+   the caller may not be authorized to learn it. Whether an authorized caller can learn which
+   record refers is part of R's review.
 
    Three ways to establish the rule, none adopted:
    - **(a)** Only the collector, whose plan proved it, removes. `sweepRecords`, `deleteBranch`
@@ -407,13 +449,13 @@ managed installation and publication.
 | Step | State | Depends on | Proof |
 |---|---|---|---|
 | I4 `updateProjectWorkItem` from one observation | implemented; draft PR #429 at `37ef15d`; ordinary lane green on a lab worker; review pending | nothing | red 4/6 before, 6/6 after, red 4/6 with the defect restored, both orders and backends; ordinary suite on a lab worker; exact-head CI |
-| S1 the collector publishes at its plan's frontier | proposed; classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, P3, O and C1, C2, C5 green; P2, the P3 control, P4, P5, C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
+| S1 the collector publishes at its plan's frontier | proposed; classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, P3, O and C1, C2, C5, C6, C7 green; P2, the P3 control, P4/P5 (four), C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
 | R removal contract | to decide | Decision 4 | R1–R3 green; R4 stays green |
 | K kind contract | to decide | Decision 5 | K green; K control and ADR 0109's reintroduction stay green |
 | S2 `sweepRecords` at its own frontier | after R | R | `sweepRecords` against `setRoot`; R3 |
 | S3 `setRoot` at a frontier | after S2 | keep `IMAGE_COLLECTION` and `image.root-set` | the `setRoot` writer cases |
 | S4, S5 single and batch writes at a frontier | after R and K; cost measured first | R, K | writer cases |
-| I1–I3 migration, `addProjectMember`, class evolution | after their atomic units are decided | Decision 6 | M1–M4 and the inkr cases |
+| I1–I3 migration, `addProjectMember`, class evolution | after their atomic units are decided | Decision 6 | M1–M4, including one transaction run once for M3 and M4, and the inkr cases other than the collection |
 
 S1 covers only a stale collector. When the collector commits first, the writer-side cases stay
 open until S3–S5.
@@ -429,7 +471,8 @@ open until S3–S5.
 - **R** (Decision 4): its owner, and how it learns referrers without an unauthorized scan.
 - **The atomic units** (Decision 6), and the cost of class evolution as one unit.
 - **D3.** Removals refuse peer topology (Decision 8).
-- **The receipt of an empty or dry-run collection** (Decision 3): what `afterFrontier` means.
+- **The committed frontier in the receipt** (Decision 3): its name, and whether an additive
+  field keeps the V1 format or needs a new one.
 
 ## Costs
 
@@ -491,6 +534,16 @@ open until S3–S5.
 - Exact-head CI and an independent review before merge.
 
 ## Results of this revision
+
+These are the results of `d984ce1`. Since then:
+- the R refusal no longer names the survivor;
+- the stale cases assert the actual head;
+- a disjoint two-event winner was added;
+- C5 reports the committed frontier on its own;
+- C6 and C7 were added;
+- M3 and M4 count their transactions.
+
+None of these changes has been run yet (see the review history).
 
 **The run.** The tests are those of commit `d984ce1`, clean, over main `95e5e04`'s code. They ran
 on lab worker adams-gamla twice:
