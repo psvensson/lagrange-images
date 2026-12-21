@@ -47,13 +47,27 @@
 //
 // SAFETY ON THE WORKER. The checkout directory must be named `lagrange-images`, and it is cleaned
 // only when it is empty or carries this script's owner marker, so a misconfigured path cannot wipe
-// someone's directory. One run at a time per worker (`flock`), everything under `nice`.
+// someone's directory. Everything runs under `nice`. A run on a worker:
+// - holds the machine's lock (`${LAB_LOCK_DIR:-$HOME/.lab}/machine.lock`, with its holder record,
+//   as the Lagrange repository's docs/development/home-lab.md sets out), then the checkout's lock;
+// - is admitted only when Lagrange's thermal owner answers headroom-ok;
+// - runs in its own transient systemd scope, `lab-images-<run id>.scope`, whose CPU, memory and
+//   task limits bound the whole tree;
+// - is stopped by scripts/lab-supervisor.mjs when the owner answers hold, an expected sensor is lost,
+//   the wall limit passes, or the controller is lost.
+// The locks are released only once the scope is empty (bead lagrange-images-idhw). The thermal
+// owner comes from a Lagrange checkout named by `thermalOwner` in lab.json. It is never copied
+// into this repository, and a run refuses to start without it.
 
 import {spawn, execFileSync} from 'node:child_process';
+import {createHash, randomBytes} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {mkdir, readFile, rm, writeFile} from 'node:fs/promises';
-import {homedir, tmpdir} from 'node:os';
+import {homedir, hostname, tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {gzipSync} from 'node:zlib';
+import {MEMORY_MAX, RUN_ID} from './lab-supervisor.mjs';
 
 export const LANES = Object.freeze({
   fast: Object.freeze({flag: '--test-skip-pattern=exhaustive-recovery:', sweepsOnly: false}),
@@ -68,6 +82,10 @@ const SAFE_PATH = /^[~A-Za-z0-9_./-]+$/;
 const SAFE_TEST_FILE = /^test\/[A-Za-z0-9_./-]+\.(?:c|m)?js$/;
 const SAFE_NODE_NAME = /^[A-Za-z0-9_.-]+$/;
 const SAFE_SSH = /^[A-Za-z0-9_.@:-]+$/;
+// A holder-record value: no quote and no backslash (home-lab.md).
+const HOLDER_TEXT = /^[A-Za-z0-9_.:@+\/-]{1,120}$/;
+const DEFAULT_MEMORY_MAX = '50%';
+const DEFAULT_TASKS_MAX = 4096;
 
 // --- pure planning --------------------------------------------------------------------------
 
@@ -128,7 +146,14 @@ export function selectWorkers(inventory, config = {}, probes = {}, {only = null,
     // time looks faster per file than a big one running eleven (measured: a 4-core machine with the
     // best learned factor, given the longest file, finished 70 s after the 12-core one).
     const singleThread = probed ?? speed;
-    workers.push({name, ssh: node.ssh, dir, nodeBinDir, cores, slots, speed, speedSource, singleThread});
+    // The run scope's limits for the whole tree on this worker: by default one core per slot, half the
+    // memory, and 4096 tasks (threads count as tasks).
+    const limits = {
+      cpuQuotaPercent: perNode.cpuQuota ?? slots * 100,
+      memoryMax: perNode.memoryMax ?? DEFAULT_MEMORY_MAX,
+      tasksMax: perNode.tasksMax ?? DEFAULT_TASKS_MAX,
+    };
+    workers.push({name, ssh: node.ssh, dir, nodeBinDir, cores, slots, speed, speedSource, singleThread, limits});
   }
   if (only) {
     for (const name of only) {
@@ -313,29 +338,83 @@ function shellQuote(value) {
 // The bash program one worker runs: guard the checkout directory, take the worker's lock, clean the
 // directory, install the driver and hand the session's stdin to it. Everything it interpolates is
 // validated against a closed character set first; the driver source travels base64-encoded.
-export function renderRemoteScript({dir, nodeBinDir, driverSource, lockWaitSeconds = 900}) {
+function packSource(source) {
+  return gzipSync(Buffer.from(source, 'utf8')).toString('base64');
+}
+
+// The program a worker runs for one session (see the header: SAFETY ON THE WORKER). It holds the
+// machine's lock and then the checkout's. It installs the driver, its session framing, the
+// supervisor and the thermal owner, and runs the supervisor. It releases the locks only once the
+// run's scope is empty, also when the supervisor was killed or left something behind.
+// `thermalSimulation` ({sysRoot}) is for the lab proof alone: the owner then reads that sysfs tree
+// instead of the machine's sensors.
+export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource, supervisorSource, thermalOwnerSource, runId, limits,
+  wallSeconds, holder, lockWaitSeconds = 900, machineLockWaitSeconds = 600, thermalSimulation = null}) {
   if (!SAFE_PATH.test(dir) || dir.split('/').filter(Boolean).at(-1) !== 'lagrange-images' || dir.split('/').filter(Boolean).length < 2) {
     throw new TypeError(`lab checkout directory must be a plain path ending in /lagrange-images: ${dir}`);
   }
   if (nodeBinDir !== null && !SAFE_PATH.test(nodeBinDir)) throw new TypeError(`unusable node directory: ${nodeBinDir}`);
-  if (typeof driverSource !== 'string' || driverSource.length === 0) throw new TypeError('driverSource must be the worker driver\'s source text');
+  for (const [name, source] of [['driverSource', driverSource], ['sessionSource', sessionSource], ['supervisorSource', supervisorSource],
+    ['thermalOwnerSource', thermalOwnerSource]]) {
+    if (typeof source !== 'string' || source.length === 0) throw new TypeError(`${name} must be that program's source text`);
+  }
+  if (!RUN_ID.test(runId ?? '')) throw new TypeError('runId must be 12 lowercase hex digits');
+  const positive = (value) => Number.isInteger(value) && value > 0;
+  if (!positive(limits?.cpuQuotaPercent) || !positive(limits?.tasksMax) || !MEMORY_MAX.test(limits?.memoryMax ?? '')) {
+    throw new TypeError(`unusable run limits: ${JSON.stringify(limits)}`);
+  }
+  if (!positive(wallSeconds) || !positive(lockWaitSeconds) || !positive(machineLockWaitSeconds)) throw new TypeError('wait and wall limits must be positive integers');
+  for (const key of ['agent', 'controller', 'purpose', 'sha']) {
+    if (!HOLDER_TEXT.test(holder?.[key] ?? '')) throw new TypeError(`unusable holder ${key}: ${holder?.[key]}`);
+  }
+  if (!positive(holder.expectedMinutes)) throw new TypeError('holder expectedMinutes must be a positive integer');
+  if (thermalSimulation !== null && !SAFE_PATH.test(thermalSimulation?.sysRoot ?? '')) throw new TypeError('unusable simulated sysfs root');
   const expandedDir = dir.startsWith('~/') ? `"$HOME"/${shellQuote(dir.slice(2))}` : shellQuote(dir);
-  const driver = Buffer.from(driverSource, 'utf8').toString('base64');
+  const simulation = thermalSimulation ? ` --sys-root ${shellQuote(thermalSimulation.sysRoot)}` : '';
   return `set -u
 DIR=${expandedDir}
-emit() { printf 'LAB %s\\n' "$1"; }
+RUN=${runId}
+UNIT=lab-images-$RUN.scope
+# A write to a closed session must not kill this script before the run's scope is empty.
+emit() { ( trap '' PIPE; printf 'LAB %s\\n' "$1" ) 2>/dev/null || :; }
+# A signal stops the supervisor, not this script, which still empties the scope before the locks go.
+trap ':' HUP INT TERM
+mkdir -p "\${LAB_LOCK_DIR:=$HOME/.lab}" || { emit '{"t":"error","reason":"cannot create the machine lock directory"}'; exit 70; }
+exec 8>"$LAB_LOCK_DIR/machine.lock"
+if ! flock -w ${machineLockWaitSeconds} 8; then
+  cat "$LAB_LOCK_DIR/machine.holder.json" >&2 2>/dev/null
+  emit '{"t":"refused","reason":"machine busy: another run holds its lock"}'; exit 98
+fi
+printf '{"project":"lagrange-images","agent":"%s","controller":"%s","purpose":"%s","sha":"%s","startedAt":"%s","expectedMinutes":%s,"pid":%s}\\n' ${shellQuote(holder.agent)} ${shellQuote(holder.controller)} ${shellQuote(holder.purpose)} ${shellQuote(holder.sha)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ${holder.expectedMinutes} $$ > "$LAB_LOCK_DIR/machine.holder.json"
+trap 'rm -f "$LAB_LOCK_DIR/machine.holder.json"' EXIT
 if [ -e "$DIR" ] && [ ! -f "$DIR/.lab/owner" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
   emit '{"t":"error","reason":"checkout directory is not empty and is not a lab checkout"}'; exit 70
 fi
-mkdir -p "$DIR/.lab" || { emit '{"t":"error","reason":"cannot create checkout directory"}'; exit 70; }
+mkdir -p "$DIR/.lab/runs" || { emit '{"t":"error","reason":"cannot create checkout directory"}'; exit 70; }
 printf '%s\\n' ${shellQuote(OWNER_MARKER)} > "$DIR/.lab/owner"
 exec 9>"$DIR/.lab/lock"
 if ! flock -w ${Number(lockWaitSeconds)} 9; then emit '{"t":"error","reason":"another lab run holds this worker"}'; exit 75; fi
 cd "$DIR" || exit 70
 find . -mindepth 1 -maxdepth 1 ! -name node_modules ! -name .lab -exec rm -rf {} +
-printf '%s' ${shellQuote(driver)} | base64 -d > .lab/driver.mjs || { emit '{"t":"error","reason":"cannot install the driver"}'; exit 70; }
+unpack() { printf '%s' "$2" | base64 -d | gzip -dc > "$1"; }
+unpack .lab/driver.mjs ${shellQuote(packSource(driverSource))} &&
+  unpack .lab/lab-session.mjs ${shellQuote(packSource(sessionSource))} &&
+  unpack .lab/supervisor.mjs ${shellQuote(packSource(supervisorSource))} &&
+  unpack .lab/thermal-owner.mjs ${shellQuote(packSource(thermalOwnerSource))} || { emit '{"t":"error","reason":"cannot install the driver"}'; exit 70; }
 ${nodeBinDir ? `export PATH=${shellQuote(nodeBinDir)}:"$PATH"` : ':'}
-exec node .lab/driver.mjs
+node .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --evidence ".lab/runs/$RUN.jsonl"${simulation}
+CODE=$?
+# The release gate: the locks go only once the run's scope is empty. A scope that will not empty
+# keeps the machine held.
+SCOPE=$(find /sys/fs/cgroup/user.slice -maxdepth 6 -type d -name "$UNIT" -print -quit 2>/dev/null)
+TRIES=0
+while [ -n "$SCOPE" ] && [ -d "$SCOPE" ] && ! grep -qx 'populated 0' "$SCOPE/cgroup.events" 2>/dev/null; do
+  echo 1 > "$SCOPE/cgroup.kill" 2>/dev/null
+  TRIES=$((TRIES + 1))
+  [ $((TRIES % 30)) -eq 1 ] && emit '{"t":"error","reason":"the run scope is not empty yet; the machine stays held"}'
+  sleep 1
+done
+exit $CODE
 `;
 }
 
@@ -386,6 +465,12 @@ export function aggregate(sessions, {undispatched = []} = {}) {
         ready = true;
       } else if (fact.t === 'error') {
         problems.push(`${name}: ${fact.reason}`);
+      } else if (fact.t === 'refused') {
+        // A worker refused before it took any file (a busy machine, no thermal headroom, no scope):
+        // its files run elsewhere, and a file nobody runs fails the run below.
+        notes.push(`${name}: refused the run: ${fact.reason}`);
+      } else if (fact.t === 'stopped') {
+        notes.push(`${name}: stopped by its supervisor: ${fact.reason} (${fact.detail})`);
       }
     }
     if (!ready && dispatched.length === 0) notes.push(`${name}: never became ready (ssh exit ${sshCode}); it took no files`);
@@ -526,8 +611,8 @@ async function probeWorkers(inventory) {
 }
 
 // One worker's session: the snapshot first, then job commands as the scheduler releases them.
-function openSession(worker, {tarBuffer, driverSource, onFact, onClose}) {
-  const script = renderRemoteScript({dir: worker.dir, nodeBinDir: worker.nodeBinDir, driverSource});
+function openSession(worker, {tarBuffer, remote, onFact, onClose}) {
+  const script = renderRemoteScript({dir: worker.dir, nodeBinDir: worker.nodeBinDir, limits: worker.limits, ...remote});
   const encoded = Buffer.from(script, 'utf8').toString('base64');
   const ssh = spawn('ssh', sshArgs(worker.ssh, `bash -c "$(printf %s ${encoded} | base64 -d)"`), {stdio: ['pipe', 'pipe', 'pipe']});
   const facts = [];
@@ -558,7 +643,7 @@ function openSession(worker, {tarBuffer, driverSource, onFact, onClose}) {
 }
 
 // Drives the scheduler from the sessions' facts until every session has closed.
-function runSessions({workers, jobs, tarBuffer, driverSource, timeoutMs, startWaitMs = 20_000, log}) {
+function runSessions({workers, jobs, tarBuffer, remote, timeoutMs, startWaitMs = 20_000, log}) {
   return new Promise((finish) => {
     const scheduler = new LabScheduler(jobs, workers);
     const started = Date.now();
@@ -614,6 +699,12 @@ function runSessions({workers, jobs, tarBuffer, driverSource, timeoutMs, startWa
         log(`${at} ${name.padEnd(16)} npm ci`);
       } else if (fact.t === 'error') {
         log(`${at} ${name.padEnd(16)} ERROR ${fact.reason}`);
+      } else if (fact.t === 'refused') {
+        log(`${at} ${name.padEnd(16)} REFUSED ${fact.reason}`);
+      } else if (fact.t === 'stopped') {
+        log(`${at} ${name.padEnd(16)} STOPPED ${fact.reason}: ${fact.detail}`);
+      } else if (fact.t === 'supervision' && fact.phase === 'admission') {
+        log(`${at} ${name.padEnd(16)} thermal ${fact.outcome} cpu ${fact.reading?.cpu ?? '-'} nvme ${fact.reading?.nvme ?? '-'}`);
       } else if (fact.t === 'result' && fact.status === 'fail') {
         log(`${at} ${name.padEnd(16)} not ok ${fact.name}`);
       }
@@ -650,8 +741,46 @@ function runSessions({workers, jobs, tarBuffer, driverSource, timeoutMs, startWa
       log(`     timed out after ${Math.round(timeoutMs / 1000)}s`);
       for (const session of sessions.values()) session.kill();
     }, timeoutMs);
-    for (const worker of workers) sessions.set(worker.name, openSession(worker, {tarBuffer, driverSource, onFact, onClose}));
+    for (const worker of workers) sessions.set(worker.name, openSession(worker, {tarBuffer, remote, onFact, onClose}));
   });
+}
+
+// One worker's supervision, from its facts, for the receipt: how it was admitted, the scope and the
+// limits the kernel applied, the first stop and how the scope emptied.
+export function summarizeSupervision(facts) {
+  const phase = (name) => facts.find((fact) => fact.t === 'supervision' && fact.phase === name) ?? null;
+  const admission = phase('admission');
+  const scope = phase('scope');
+  const finished = phase('finished');
+  const stopped = facts.find((fact) => fact.t === 'stopped') ?? null;
+  const refused = facts.find((fact) => fact.t === 'refused') ?? null;
+  return {
+    runId: admission?.runId ?? null,
+    admission: admission && {outcome: admission.outcome, reading: admission.reading, simulated: admission.simulated},
+    scope: scope && {unit: scope.unit, cgroup: scope.cgroup, limits: scope.limits, observed: scope.observed, expected: scope.expected},
+    refused: refused?.reason ?? null,
+    stop: stopped && {reason: stopped.reason, detail: stopped.detail, at: stopped.at, reading: stopped.reading ?? null},
+    readings: facts.filter((fact) => fact.t === 'thermal').length,
+    finished: finished && {driverCode: finished.driverCode, samples: finished.samples, peak: finished.peak, empty: finished.empty,
+      kills: finished.kills, waitedMs: finished.waitedMs},
+  };
+}
+
+// The thermal owner, read from the Lagrange checkout lab.json names: its source, digest and revision.
+function readThermalOwner(config) {
+  const path = config.thermalOwner;
+  if (typeof path !== 'string' || !path.endsWith('/scripts/checks/wait-for-thermal-headroom.js')) {
+    throw new Error('lab runs are supervised: set "thermalOwner" in ~/.config/lagrange-images/lab.json to a Lagrange checkout\'s scripts/checks/wait-for-thermal-headroom.js');
+  }
+  const source = readFileSync(path, 'utf8');
+  const repo = dirname(dirname(dirname(path)));
+  const revision = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
+  const dirty = execFileSync('git', ['-C', repo, 'status', '--porcelain', '--', 'scripts/checks/wait-for-thermal-headroom.js'], {encoding: 'utf8'}).trim() !== '';
+  return {source, path, sha256: createHash('sha256').update(source).digest('hex'), revision, dirty};
+}
+
+function holderText(value, fallback) {
+  return HOLDER_TEXT.test(value ?? '') ? value : fallback;
 }
 
 async function readJson(path, fallback) {
@@ -718,14 +847,33 @@ async function main(argv) {
   process.stdout.write(`jobs  ${costed.length} (${options.lanes.map((lane) => `${lane} ${costed.filter((job) => job.lane === lane).length}`).join(', ')}), predicted ${Math.round(prediction.makespanMs / 1000)}s\n`);
   for (const worker of workers) {
     const predicted = prediction.workers[worker.name];
-    process.stdout.write(`plan  ${worker.name.padEnd(16)} slots ${String(worker.slots).padStart(2)}  speed ${worker.speed.toFixed(2)} (${worker.speedSource})  ~${predicted.jobs} files  est ${Math.round(predicted.finishMs / 1000)}s  ${worker.dir}\n`);
+    process.stdout.write(`plan  ${worker.name.padEnd(16)} slots ${String(worker.slots).padStart(2)}  speed ${worker.speed.toFixed(2)} (${worker.speedSource})  ~${predicted.jobs} files  est ${Math.round(predicted.finishMs / 1000)}s  ${worker.dir}  limits cpu ${worker.limits.cpuQuotaPercent}% mem ${worker.limits.memoryMax} tasks ${worker.limits.tasksMax}\n`);
   }
+  const thermalOwner = readThermalOwner(config);
+  process.stdout.write(`therm ${thermalOwner.path} sha256 ${thermalOwner.sha256.slice(0, 16)} (Lagrange ${thermalOwner.revision.slice(0, 12)}${thermalOwner.dirty ? ', modified' : ''})\n`);
   if (options.dryRun) return 0;
 
   const tarBuffer = execFileSync('git', ['archive', '--format=tar', snapshot.tree], {cwd: REPO, maxBuffer: 1024 * 1024 * 1024});
-  const driverSource = git(['show', `${snapshot.tree}:scripts/lab-suite-worker.mjs`]);
+  const runId = randomBytes(6).toString('hex');
+  const remote = {
+    runId,
+    driverSource: git(['show', `${snapshot.tree}:scripts/lab-suite-worker.mjs`]),
+    sessionSource: git(['show', `${snapshot.tree}:scripts/lab-session.mjs`]),
+    supervisorSource: git(['show', `${snapshot.tree}:scripts/lab-supervisor.mjs`]),
+    thermalOwnerSource: thermalOwner.source,
+    // The worker's own wall limit outlasts the controller's timeout, which ends the sessions first.
+    wallSeconds: Math.ceil(options.timeoutMs / 1000) + 120,
+    holder: {
+      agent: holderText(process.env.LAGRANGE_LAB_AGENT, `lagrange-images:${process.pid}`),
+      controller: holderText(hostname(), 'controller'),
+      purpose: `test:${options.lanes.join('+')}`,
+      sha: snapshot.head,
+      expectedMinutes: Math.max(1, Math.ceil(prediction.makespanMs / 60_000)),
+    },
+  };
+  process.stdout.write(`run   ${runId} (scope lab-images-${runId}.scope on each worker)\n`);
   const run = await runSessions({
-    workers, jobs: costed, tarBuffer, driverSource, timeoutMs: options.timeoutMs,
+    workers, jobs: costed, tarBuffer, remote, timeoutMs: options.timeoutMs,
     log: (text) => process.stdout.write(`${text}\n`),
   });
   const verdict = aggregate(run.sessions, {undispatched: run.undispatched});
@@ -751,6 +899,13 @@ async function main(argv) {
     // why a run took as long as it did.
     fileTimes: Object.entries(verdict.fileMs).flatMap(([lane, entries]) => Object.entries(entries)
       .map(([file, {ms, worker}]) => ({lane, file, worker, ms}))).sort((x, y) => y.ms - x.ms),
+    // Each worker's admission, scope, limits, first stop and release; every reading is in the
+    // `.thermal.jsonl` file beside the receipt.
+    supervision: {
+      runId,
+      thermalOwner: {path: thermalOwner.path, sha256: thermalOwner.sha256, revision: thermalOwner.revision, dirty: thermalOwner.dirty},
+      workers: Object.fromEntries(run.sessions.map(({name, facts}) => [name, summarizeSupervision(facts)])),
+    },
     totals: verdict.totals, problems: verdict.problems, notes: verdict.notes,
     failures: verdict.failures.map(({worker, lane, file, name, error}) => ({worker, lane, file: file && relativeTestPath(file), name, error})),
     ok: verdict.ok,
@@ -758,6 +913,10 @@ async function main(argv) {
   const receiptPath = options.receipt ?? join(cacheDir, 'lab-receipts', `${receipt.startedAt.replace(/[:.]/g, '-')}.json`);
   await mkdir(dirname(receiptPath), {recursive: true});
   await writeFile(receiptPath, `${JSON.stringify(receipt, null, 1)}\n`);
+  const supervisionFacts = run.sessions.flatMap(({name, facts}) => facts
+    .filter((fact) => ['supervision', 'thermal', 'stopped', 'refused', 'emptied'].includes(fact.t))
+    .map((fact) => JSON.stringify({worker: name, ...fact})));
+  await writeFile(receiptPath.replace(/\.json$/, '') + '.thermal.jsonl', supervisionFacts.length ? `${supervisionFacts.join('\n')}\n` : '');
 
   for (const failure of receipt.failures) {
     process.stdout.write(`FAIL  [${failure.lane}] ${failure.file ?? '?'} :: ${failure.name}\n      ${(failure.error?.message ?? '').split('\n').slice(0, 4).join('\n      ')}\n`);

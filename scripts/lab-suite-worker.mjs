@@ -1,7 +1,9 @@
 // The worker half of the lab fan-out (scripts/lab-suite.mjs). The controller ships this file's
-// source to each worker with the snapshot and runs it there as `node .lab/driver.mjs`, inside the
-// worker's checkout directory and under that directory's lock (the bash wrapper in lab-suite.mjs
-// guards the directory, takes the flock and cleans it before this starts).
+// source to each worker with the snapshot as `.lab/driver.mjs`. The bash wrapper in lab-suite.mjs
+// guards the worker's checkout directory, takes the machine's lock and the directory's lock, and
+// cleans the directory before this starts. Its supervisor (scripts/lab-supervisor.mjs) then runs
+// this file inside the run's own systemd scope, in that directory. It passes the session through
+// unchanged and stops the whole scope when the run must stop.
 //
 // PROTOCOL on stdin, one session per worker:
 //
@@ -22,6 +24,7 @@ import {createHash} from 'node:crypto';
 import {readFile, writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
+import {createFrameReader} from './lab-session.mjs';
 
 export const LANE_FLAGS = Object.freeze({
   fast: '--test-skip-pattern=exhaustive-recovery:',
@@ -29,59 +32,6 @@ export const LANE_FLAGS = Object.freeze({
 });
 export const SAFE_TEST_FILE = /^test\/[A-Za-z0-9_./-]+\.(?:c|m)?js$/;
 const REPORTER = './scripts/lab-suite-reporter.mjs';
-
-// Splits the session stream into the tar payload and the command lines that follow it, whatever
-// the chunk boundaries.
-export function createFrameReader({onTarChunk, onTarEnd, onLine}) {
-  let state = 'header';
-  let pending = Buffer.alloc(0);
-  let remaining = 0;
-  let text = '';
-  const takeLines = () => {
-    let at;
-    while ((at = text.indexOf('\n')) !== -1) {
-      const line = text.slice(0, at);
-      text = text.slice(at + 1);
-      if (line.trim()) onLine(line);
-    }
-  };
-  return {
-    push(chunk) {
-      let data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (state === 'header') {
-        pending = Buffer.concat([pending, data]);
-        const at = pending.indexOf(0x0a);
-        if (at === -1) {
-          if (pending.length > 64) throw new Error('lab session must start with a TAR header');
-          return;
-        }
-        const match = /^TAR (\d+)$/.exec(pending.subarray(0, at).toString('utf8'));
-        if (!match) throw new Error('lab session must start with a TAR header');
-        remaining = Number(match[1]);
-        data = pending.subarray(at + 1);
-        pending = Buffer.alloc(0);
-        state = 'tar';
-        if (remaining === 0) { state = 'lines'; onTarEnd(); }
-      }
-      if (state === 'tar' && data.length) {
-        const part = data.subarray(0, remaining);
-        remaining -= part.length;
-        onTarChunk(part);
-        data = data.subarray(part.length);
-        if (remaining === 0) { state = 'lines'; onTarEnd(); }
-      }
-      if (state === 'lines' && data.length) {
-        text += data.toString('utf8');
-        takeLines();
-      }
-    },
-    end() {
-      if (state !== 'lines') throw new Error('lab session ended before the snapshot was complete');
-      if (text.trim()) onLine(text);
-      text = '';
-    },
-  };
-}
 
 // A command line, validated. Answers {run: {id, lane, file}}, {end: true} or throws.
 export function parseCommand(line) {

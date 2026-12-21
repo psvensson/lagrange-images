@@ -209,6 +209,54 @@ same time at 4 slots as at 11 while its longest file ran 25% faster. The run end
 receipt under `~/.cache/lagrange-images/lab-receipts/` naming the exact tree it tested and every
 file's measured time.
 
+**Every run on a worker is supervised** (bead `lagrange-images-idhw`). The session first takes the
+machine's lock, `${LAB_LOCK_DIR:-$HOME/.lab}/machine.lock`, with a wait of 600 s, and writes its
+holder record, as the Lagrange repository's `docs/development/home-lab.md` sets out. A machine held
+for the whole wait refuses the run (exit 98), and its files go to the other workers. Inside that
+lock it takes the checkout's own lock. Then `scripts/lab-supervisor.mjs`:
+
+- asks Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`) for headroom. It
+  refuses the run unless the owner answers `headroom-ok`. An unmeasurable host is refused too, and
+  so is a skip. The sources that answered are the run's expected sensors;
+- runs the driver in its own transient systemd user scope, `lab-images-<run id>.scope`, with limits
+  for the whole tree, and checks that the kernel applies them. By default the limits are CPU at one
+  core per slot, memory at half the machine's, and 4096 tasks. They can be set per node with
+  `cpuQuota` (percent), `memoryMax` and `tasksMax`;
+- reads the owner once a second and records every reading. It stops the run at the first of:
+  - the owner's hold (CPU package at 75 °C, NVMe at 78 °C: the owner's policy, not this
+    repository's);
+  - a reading in which an expected sensor is missing, invalid, or answered by another source;
+  - the wall limit, which is the controller's timeout plus 120 s;
+  - the controller's loss: its input closed before the end command, or its output gone;
+  - a signal;
+- stops by writing the scope's `cgroup.kill`. This kills every process in the scope, whatever its
+  session, working directory or parent. A run that ends on its own is emptied the same way.
+
+The script that runs the supervisor releases the locks only once the scope is empty, also when the
+supervisor itself was killed. A stopped worker's files go back on the queue once, as a dropped
+worker's do.
+
+The receipt's `supervision` names, for each worker:
+- the run id;
+- the owner's path, digest and Lagrange revision;
+- the admission reading;
+- the scope, and the limits the kernel applied;
+- the first stop;
+- how the scope emptied.
+
+Every reading is in the `.thermal.jsonl` file beside the receipt, and on the worker in
+`.lab/runs/<run id>.jsonl`. The owner comes from a Lagrange checkout named in `lab.json`. It is never
+copied into this repository, and a run refuses to start without it:
+
+```json
+{"thermalOwner": "/path/to/lagrange/scripts/checks/wait-for-thermal-headroom.js"}
+```
+
+The supervisor's decisions are proved in CI by `test/lab-supervisor.test.js`. The real scope, the
+kill, the locks and the owner's reader are proved on a lab host by `scripts/lab-supervisor-proof.mjs`.
+That proof uses a harmless tree of sleeping processes and readings from a simulated sysfs tree, and
+its mutants must fail it (see the file).
+
 Workers are the inventory's Linux nodes with the `runner` role that answer SSH at the start of the
 run. The controller's own machine is never used (a node whose probed boot id equals the
 controller's is the same box under another name). Settings that belong to this repository live in

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readdir} from 'node:fs/promises';
+import {gunzipSync} from 'node:zlib';
 import {
   LANES,
   LabScheduler,
@@ -14,11 +15,13 @@ import {
   recordTimings,
   renderRemoteScript,
   selectWorkers,
+  summarizeSupervision,
   simulateSchedule,
   updateLearning,
 } from '../scripts/lab-suite.mjs';
 import labSuiteReporter from '../scripts/lab-suite-reporter.mjs';
-import {LANE_FLAGS, createFrameReader, parseCommand} from '../scripts/lab-suite-worker.mjs';
+import {LANE_FLAGS, parseCommand} from '../scripts/lab-suite-worker.mjs';
+import {createFrameReader} from '../scripts/lab-session.mjs';
 
 // The lab fan-out (scripts/lab-suite.mjs). These proofs cover its pure parts: which files node
 // would run, which workers qualify, how files are shared out, the program a worker runs, how the
@@ -67,6 +70,9 @@ test('workers are reachable linux runners other than the controller, with this r
   assert.equal(fast.dir, '~/lab/lagrange-images');
   assert.equal(fast.singleThread, 1.5, 'single-core speed comes from the probe sample');
   assert.equal(slow.slots, 2, 'a configured slot count wins');
+  assert.deepEqual(fast.limits, {cpuQuotaPercent: 400, memoryMax: '50%', tasksMax: 4096}, 'by default one core per slot bounds the run\'s whole tree');
+  const limited = selectWorkers(INVENTORY, {nodes: {fast: {cpuQuota: 150, memoryMax: '4G', tasksMax: 512}}}, probes).workers[0];
+  assert.deepEqual(limited.limits, {cpuQuotaPercent: 150, memoryMax: '4G', tasksMax: 512}, 'configured limits win');
   assert.equal(slow.dir, '/mnt/old/lab/lagrange-images');
   const reasons = Object.fromEntries(skipped.map(({name, reason}) => [name, reason]));
   assert.equal(reasons.self, 'same machine as the controller');
@@ -172,25 +178,86 @@ test('the simulation replays the dispatch rules: every job runs once, and finish
   assert.throws(() => simulateSchedule(jobs, []), /no usable lab workers/);
 });
 
-test('the worker program is valid bash, locks the worker, guards the directory and installs the driver', () => {
-  const script = renderRemoteScript({
-    dir: '~/lab/lagrange-images', nodeBinDir: '/home/peter/.nvm/versions/node/v22/bin', driverSource: "console.log('driver');\n",
-  });
-  execFileSync('bash', ['-n'], {input: script});
-  assert.match(script, /DIR="\$HOME"\/'lab\/lagrange-images'/, 'a home-relative directory expands on the worker');
-  assert.match(script, /flock -w 900 9/);
-  assert.match(script, /\.lab\/owner/, 'a non-empty directory without the owner marker is refused, never cleaned');
-  assert.match(script, /base64 -d > \.lab\/driver\.mjs/);
-  assert.match(script, /exec node \.lab\/driver\.mjs/, 'the driver takes over the session\'s stdin');
-  assert.ok(script.includes(Buffer.from("console.log('driver');\n").toString('base64')));
+const REMOTE = Object.freeze({
+  dir: '~/lab/lagrange-images', nodeBinDir: '/home/peter/.nvm/versions/node/v22/bin',
+  driverSource: "console.log('driver');\n", sessionSource: "console.log('session');\n", supervisorSource: "console.log('supervisor');\n", thermalOwnerSource: "console.log('owner');\n",
+  runId: '0123456789ab', limits: {cpuQuotaPercent: 300, memoryMax: '50%', tasksMax: 4096}, wallSeconds: 1920,
+  holder: {agent: 'claude:idhw', controller: 'workstation', purpose: 'test:fast', sha: 'f'.repeat(40), expectedMinutes: 3},
 });
 
-test('the worker program refuses a directory it could misuse', () => {
+// The packed sources in a rendered program, unpacked as the worker unpacks them.
+function unpackedSources(script) {
+  return Object.fromEntries([...script.matchAll(/unpack (\.lab\/[a-z-]+\.mjs) '([A-Za-z0-9+/=]+)'/g)]
+    .map(([, path, packed]) => [path, gunzipSync(Buffer.from(packed, 'base64')).toString('utf8')]));
+}
+
+test('the worker program is valid bash, holds the machine and then the checkout, and runs the supervisor over the installed driver', () => {
+  const script = renderRemoteScript(REMOTE);
+  execFileSync('bash', ['-n'], {input: script});
+  assert.match(script, /DIR="\$HOME"\/'lab\/lagrange-images'/, 'a home-relative directory expands on the worker');
+  const machine = script.indexOf('flock -w 600 8');
+  const checkout = script.indexOf('flock -w 900 9');
+  const supervisor = script.indexOf('node .lab/supervisor.mjs');
+  const gate = script.indexOf('cgroup.kill');
+  assert.ok(machine > 0 && machine < checkout && checkout < supervisor && supervisor < gate,
+    'the machine lock comes first, the checkout lock inside it, and the release gate after the supervisor');
+  assert.match(script, /exec 8>"\$LAB_LOCK_DIR\/machine\.lock"/);
+  assert.match(script, /\$\{LAB_LOCK_DIR:=\$HOME\/\.lab\}/, 'the shared lock directory of the Lagrange convention');
+  assert.match(script, /exit 98/, 'a busy machine exits 98, as the convention says');
+  assert.match(script, /"project":"lagrange-images"/);
+  assert.match(script, /'claude:idhw' 'workstation' 'test:fast' 'f{40}' "\$\(date -u \+%Y-%m-%dT%H:%M:%SZ\)" 3 \$\$ > "\$LAB_LOCK_DIR\/machine\.holder\.json"/);
+  assert.match(script, /trap 'rm -f "\$LAB_LOCK_DIR\/machine\.holder\.json"' EXIT/);
+  assert.match(script, /\.lab\/owner/, 'a non-empty directory without the owner marker is refused, never cleaned');
+  assert.deepEqual(unpackedSources(script), {
+    '.lab/driver.mjs': REMOTE.driverSource, '.lab/lab-session.mjs': REMOTE.sessionSource, '.lab/supervisor.mjs': REMOTE.supervisorSource, '.lab/thermal-owner.mjs': REMOTE.thermalOwnerSource,
+  });
+  assert.match(script, /node \.lab\/supervisor\.mjs --run-id "\$RUN" --cpu-quota 300 --memory-max 50% --tasks-max 4096 --wall-seconds 1920 --evidence "\.lab\/runs\/\$RUN\.jsonl"\n/);
+  assert.doesNotMatch(script, /--sys-root/, 'a real run reads the machine\'s own sensors');
+  assert.doesNotMatch(script, /exec node/, 'the script outlives the supervisor, to empty the scope before the locks go');
+  assert.match(script, /trap ':' HUP INT TERM/);
+  assert.match(script, /while \[ -n "\$SCOPE" \] && \[ -d "\$SCOPE" \] && ! grep -qx 'populated 0' "\$SCOPE\/cgroup\.events"/);
+  assert.match(script, /done\nexit \$CODE\n$/);
+  assert.match(renderRemoteScript({...REMOTE, thermalSimulation: {sysRoot: '/tmp/proof/sys'}}), /--sys-root '\/tmp\/proof\/sys'\n/);
+});
+
+test('the worker program refuses a directory, limit, identity or holder value it could misuse', () => {
   for (const dir of ['~', '/home/peter', '~/lab/other', 'lagrange-images', '~/lab/lagrange images', '~/$(id)/lagrange-images', "~/a'b/lagrange-images"]) {
-    assert.throws(() => renderRemoteScript({dir, nodeBinDir: null, driverSource: 'x'}), /lab checkout directory/, dir);
+    assert.throws(() => renderRemoteScript({...REMOTE, dir}), /lab checkout directory/, dir);
   }
-  assert.throws(() => renderRemoteScript({dir: '~/lab/lagrange-images', nodeBinDir: '/bin; rm', driverSource: 'x'}), /unusable node directory/);
-  assert.throws(() => renderRemoteScript({dir: '~/lab/lagrange-images', nodeBinDir: null, driverSource: ''}), /driverSource/);
+  assert.throws(() => renderRemoteScript({...REMOTE, nodeBinDir: '/bin; rm'}), /unusable node directory/);
+  for (const key of ['driverSource', 'sessionSource', 'supervisorSource', 'thermalOwnerSource']) {
+    assert.throws(() => renderRemoteScript({...REMOTE, [key]: ''}), new RegExp(key));
+  }
+  assert.throws(() => renderRemoteScript({...REMOTE, runId: '0123456789AB'}), /runId/);
+  assert.throws(() => renderRemoteScript({...REMOTE, limits: {...REMOTE.limits, memoryMax: '50%; rm -rf ~'}}), /unusable run limits/);
+  assert.throws(() => renderRemoteScript({...REMOTE, limits: {...REMOTE.limits, cpuQuotaPercent: 0}}), /unusable run limits/);
+  assert.throws(() => renderRemoteScript({...REMOTE, holder: {...REMOTE.holder, agent: 'a"b'}}), /unusable holder agent/);
+  assert.throws(() => renderRemoteScript({...REMOTE, holder: {...REMOTE.holder, expectedMinutes: 0}}), /expectedMinutes/);
+  assert.throws(() => renderRemoteScript({...REMOTE, thermalSimulation: {sysRoot: '/tmp/$(id)'}}), /simulated sysfs root/);
+});
+
+test('a refused or stopped worker is noted, its files run elsewhere, and the receipt keeps its supervision', () => {
+  const job = {id: 1, lane: 'fast', file: 'test/a.test.js'};
+  const supervision = [
+    {t: 'supervision', phase: 'admission', runId: '0123456789ab', outcome: 'headroom-ok', reading: {cpu: 50}, simulated: false},
+    {t: 'supervision', phase: 'scope', unit: 'lab-images-0123456789ab.scope', cgroup: '/x', limits: {}, observed: {}, expected: {cpu: 'c'}},
+    {t: 'ready'},
+    {t: 'thermal', cpu: 70}, {t: 'thermal', cpu: 76},
+    {t: 'stopped', reason: 'thermal-hold', detail: 'cpu 76C >= 75C', at: 'T', reading: {cpu: 76}},
+    {t: 'supervision', phase: 'finished', driverCode: null, samples: 2, peak: {cpu: 76}, empty: true, kills: 1, waitedMs: 12},
+  ];
+  const verdict = aggregate([
+    {name: 'hot', facts: supervision, dispatched: [job], sshCode: 76},
+    {name: 'busy', facts: [{t: 'refused', reason: 'machine busy: another run holds its lock'}], dispatched: [], sshCode: 98},
+    {name: 'cool', facts: [{t: 'ready'}, {t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 0, ms: 5}], dispatched: [job], sshCode: 0},
+  ]);
+  assert.equal(verdict.ok, true, JSON.stringify(verdict.problems));
+  assert.ok(verdict.notes.includes('hot: stopped by its supervisor: thermal-hold (cpu 76C >= 75C)'));
+  assert.ok(verdict.notes.includes('busy: refused the run: machine busy: another run holds its lock'));
+  const summary = summarizeSupervision(supervision);
+  assert.deepEqual([summary.runId, summary.admission.outcome, summary.scope.unit, summary.stop.reason, summary.readings, summary.finished.empty],
+    ['0123456789ab', 'headroom-ok', 'lab-images-0123456789ab.scope', 'thermal-hold', 2, true]);
+  assert.equal(summarizeSupervision([{t: 'refused', reason: 'x'}]).refused, 'x');
 });
 
 test('the driver splits the session into the snapshot and the commands, whatever the chunk boundaries', () => {
