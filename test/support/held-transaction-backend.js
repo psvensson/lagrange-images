@@ -47,9 +47,6 @@ function heldTransactionBackend(inner) {
 
 const settle = (promise) => promise.then((value) => ({ok: true, value}), (error) => ({ok: false, error}));
 
-// One interleaving: `held` runs until its first transaction() and waits there; `other` then runs
-// to completion; then `held` goes on. Answers both outcomes, never throws for a writer's refusal.
-// A `held` writer that settles before reaching a transaction is reported, not waited for.
 // Everything stored for one Image, from the backend itself: every record with its version, the
 // Image record, every history event and the stream head.
 async function rawState(backend, imageId) {
@@ -61,6 +58,9 @@ async function rawState(backend, imageId) {
   };
 }
 
+// One interleaving: `held` runs until its first transaction() and waits there; `other` then runs
+// to completion; then `held` goes on. Answers both outcomes, never throws for a writer's refusal.
+// A `held` writer that settles before reaching a transaction is reported, not waited for.
 // With `imageId`, it also answers `afterOther`: that Image's raw state once `other` has finished
 // and before `held` goes on, so a test can require that a refused `held` changed nothing.
 async function interleave(backend, {held, other, imageId = null}) {

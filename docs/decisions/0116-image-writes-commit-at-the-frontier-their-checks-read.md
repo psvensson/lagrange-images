@@ -1,33 +1,57 @@
 # ADR 0116: A write to an Image commits at the frontier its checks read
 
-Status: proposed (revised after the independent review of 856da75)
+Status: proposed (revised after the independent reviews of 856da75 and e5d2e11)
 Proven by: not yet. The evidence is the red tests listed under Evidence, on branch
 `investigation/ft9p-inkr-check-then-commit-20261221` (based on main `95e5e04`), and step I4 on
 branch `fix/project-work-item-update-one-read-20261221`.
 
-This is an investigation and a proposal. It changes no code, and every step stays open for review.
+This is an investigation and a proposal. It changes no source code, and every step stays open for
+review.
 
 ## Review history
 
-The independent review of commit `856da75` (Codex, 2026-12-21, recorded on beads
-`lagrange-images-ft9p`, `lagrange-images-inkr` and `lagrange-images-cp48`):
+**The review of `856da75`** (Codex, 2026-12-21, on beads `lagrange-images-ft9p`,
+`lagrange-images-inkr` and `lagrange-images-cp48`):
 
 - accepted the stale-plan finding and the direction of the local conditional append;
 - held the ADR as written;
 - found five problems.
 
-**This revision addresses them:**
+The revision `e5d2e11` answered them:
 
-- **Decision 4 is withdrawn.** It claimed that an update at its stated version, which keeps the
-  references it checked, needs no frontier, because those references could only be swept together
-  with the record itself. R3 falsifies this.
-- **Removing a still-referenced record, replacing a record with one of another kind, and partial
-  multi-record writes** are now questions decided before S2–S5 and I1–I3. Each has red
-  counterexamples.
-- **The read-consistency claim is bounded.** The collector's read order is tested.
-- **The evidence limitations are stated**, including a reconciliation of the temperatures.
+- it withdrew Decision 4, which R3 falsifies;
+- it added counterexamples for removals (R), kind changes (K) and partial writes (M);
+- it bounded the claim about read consistency;
+- it stated the evidence limitations.
 
-Step I4 was implemented separately, as directed.
+**The review of `e5d2e11`** (Codex, 2026-12-21, same beads):
+
+- accepted the counterexamples as diagnostic evidence;
+- kept the ADR proposed;
+- asked for five changes.
+
+**This revision makes those five changes:**
+
+- **S1's conflict classification is resolved (Decision 3).** The publication owns it. Its
+  state-dependent root check moves behind the frontier comparison, and every conflict keeps the
+  identity the backend gave it.
+- **The counterexamples state exact outcomes:**
+  - every caller's outcome;
+  - the exact refusal;
+  - for a refused caller, the Image's raw state unchanged;
+  - the number of transactions run.
+
+  A control now checks that its effect happened. Every pause sits where a repair cannot remove
+  it.
+- **R and K are design work, not settled rules.**
+  - K covers live records only. D2, a blind write over a tombstone or a relocated marker, is a
+    separate question again.
+  - The commit owner is no longer said to own the single-record paths. It does not, today.
+- **The atomic unit of class evolution is the whole evolution.** The class and metaclass alone
+  are not enough.
+- **The evidence limitations now cover the previous runs and the gate.**
+
+Step I4 was implemented separately and is reviewed on its own.
 
 ## Finding
 
@@ -46,95 +70,113 @@ There are two Beads, both older than ADR 0105.
 - **No overlap.** The two backends (the mock, and the Lagrange adapter over SQLite) never run two
   transactions at once. The tests show the order of commits, never Core's handling of overlap.
   The real lane was not run.
-- **How the cases pause.** Each case pauses one operation at one point and commits another writer
-  in between. The pause is either at its first transaction (`test/support/held-transaction-backend.js`)
-  or at one of its reads, through a view of the service (a Proxy that is otherwise the service).
-  A pause at a transaction cannot test read order. That is why the read-order cases (O) pause at
-  the read.
-- **What "the loser changed nothing" means.** Agreement between records and history does not show
-  that a refused writer wrote nothing. Where a case requires a refusal, it compares the Image's raw
-  state: every record with its version, the Image record, every event and the head. The snapshot
-  is taken after the winner commits and compared after the refusal.
-- **Retries.** "No retry" counts both the `transaction()` calls and the runs of the work given to
-  them.
-- **The checker.** It checks liveness, and also the kind that each checked position requires: a
-  Shape at an Object's `shape`, and so on. A self-test shows it detects a seeded violation.
-- **Temperature.** All runs since 08:30 UTC went through a gate that refuses to start at 70 °C or
-  above and stops a run at 78 °C. The runs before that are reconciled in
-  `~/.cache/lagrange-images/research/ft9p-inkr-review-20261221/THERMAL-RECONCILIATION.md`. In
-  particular:
-  - the counts in the message of commit `1aeab9b` come from a run started at 84 °C, whose output
-    was overwritten;
-  - the retained class-redefinition output of `856da75` was started at 74 °C;
-  - two retained outputs have no reading at their start.
+- **Where the cases pause.** Each case pauses one operation and commits another writer in
+  between. A pause is at one of three points:
+  - its first transaction (`test/support/held-transaction-backend.js`);
+  - right after one of its own decision reads, through a view of the service (a Proxy that is
+    otherwise the service);
+  - the entry of each transaction it runs, where a reader looks.
 
-  This revision's evidence comes from the gated runs. The original receipts are unchanged.
+  None of these pauses is at one of the operation's writes. A repair that removes the write
+  would remove that pause too, and the case would prove nothing. A pause at a transaction cannot
+  test read order, so the read-order cases (O) pause at the read.
+- **What a case requires.**
+  - **Every caller's outcome.**
+  - **The exact refusal:** the error's name and message, or the conflict's identity
+    (collection, key and versions, or stream and revisions).
+  - **The raw state is unchanged after a refusal.** The raw state is every record with its
+    version, the Image record, every event and the head. Agreement between records and history
+    does not show that a refused writer wrote nothing.
+  - **The number of transactions.** "No retry" counts both the `transaction()` calls and the
+    runs of the work given to them.
+- **The checker.**
+  - It checks liveness.
+  - It also checks the kind that each checked position requires: a Shape at an Object's
+    `shape`, and so on.
+  - A self-test seeds a swept target and a wrong kind directly in the backend. It therefore
+    stays valid once removals are checked.
+- **The previous runs.**
+  - The counts in `e5d2e11` come from runs of `856da75` with six uncommitted files. That commit
+    itself was never run.
+  - The workstation gate that admitted those runs is not the project's thermal owner. Its
+    in-loop maximum left out the reading at the end: run `083102` ended at 71 °C while it
+    recorded 65 °C. It also skipped missing readings.
+  - The earlier 84 °C start and the other temperature questions are reconciled in
+    `~/.cache/lagrange-images/research/ft9p-inkr-review-20261221/THERMAL-RECONCILIATION.md`.
+    The original receipts are unchanged.
+- **Where this revision's tests run.** On approved lab workers, through `scripts/lab-suite.mjs`.
+  The run holds the worker's machine lock, and Lagrange's thermal owner
+  (`scripts/checks/wait-for-thermal-headroom.js`) admits it. Nothing runs on the workstation.
 
-**Results on main `95e5e04`** (gated runs, receipts `20261221T0830*`/`0831*` in the directory above):
-
-| File | Tests | Red | What is red |
-|---|---|---|---|
-| `test/image-check-then-commit-interleavings.test.js` | 75 | 44 | 38: a reference names a swept record and both callers were told ok (8 writers vs a collection after its plan; 5 checked writers vs `sweepRecords` and vs a collection; `sweepRecords` vs `setRoot`). 6: D1, a slot reference to a swept record is written in sequence |
-| `test/image-lost-update-interleavings.test.js` | 12 | 8 | migration over a stated-version write; collection over a write that made the record a root; `addProjectMember` of one key, both orders |
-| `test/smalltalk-class-redefinition-lost-update.test.js` | 4 | 2 | `evolveSmalltalkClassShape` over a class-variable declaration, on both backends. The reverse order is refused, with history consistent |
-| `test/image-removal-and-kind-counterexamples.test.js` | 32 | 26 | R1–R3, K, P and O (below); the R4 and K controls are green |
-| `test/image-partial-publication-counterexamples.test.js` | 8 | 8 | M1–M4 (below) |
-
-Records and history agreed in every case where the check was reached.
+**Results on main `95e5e04`:** see the table under "Results of this revision" at the end. It names
+the commit and the receipts.
 
 **I4.** On its own branch, `test/project-work-item-update-interleavings.test.js` pauses the update
-right after its first read:
-
-- before the repair: 4 of 6 red, both orders, both backends;
-- after the repair: 6 of 6 green;
-- with the split read deliberately restored (`mutation/restore-split-read.patch`): 4 of 6 red.
-
-It requires:
+right after its first read. It requires:
 
 - the exact `VersionConflictError`: collection, key, the version read and the winner's version;
 - that the winner's change survives;
 - that the loser leaves no record, version, event or head change;
 - one transaction call and one run of its work.
 
+Results:
+
+| Run | Result |
+|---|---|
+| Before the repair | 4 of 6 red, both orders, both backends |
+| After the repair | 6 of 6 green |
+| With the split read deliberately restored | 4 of 6 red |
+
 ## What the code does today
 
-**Transactions and checks.** This section is unchanged from `856da75`, with one correction, at
-the end of this section.
+**Transactions and checks.** Unchanged from `856da75`, with one correction at the end of this
+section.
 
-- Single-record puts validate outside the transaction, then run one transaction holding the put
-  and an unconditional append.
+- Single-record puts validate outside the transaction. They commit through `putWithHistory` in
+  one transaction holding the put and an unconditional append. Under peer topology they commit
+  through `writeRecordWithResidency`. They do not use the commit owner, `commitRecordChanges`.
 - `setRoot` checks its object, then writes the Image record at its version.
-- Batches validate through an overlay, then commit in one transaction.
-- `sweepRecords` refuses the root before its transaction. Inside it, it tombstones each record at
-  the version it just read.
-- The collector plans, then calls `sweepRecords`. The plan reads the root, then the frontier, then
-  the records. The plan's frontier is never compared.
+- Batches validate through an overlay, then commit in one transaction through
+  `commitRecordChanges`.
+- `sweepRecords` refuses the root before its transaction. Inside the transaction, it reads each
+  record and tombstones it at the version it just read.
+- The collector plans, then calls `sweepRecords`. The plan reads the root, then the frontier,
+  then the records. The plan's frontier is never compared.
 
 `validateCandidateRecord` resolves an Object's Shape, a code artifact's dependencies, an
 environment's parent, and a Block's code and environment. It resolves nothing else (D1).
 
-The correction: `856da75` said a check can be invalidated only by a removal. **A write can also
+The correction: `856da75` said that only a removal can invalidate a check. **A write can also
 replace a live record with one of another kind** (K).
 
 **Removals do not check what survives them (R).**
 
-- `sweepRecords([s2])` succeeds while a live, reachable `u` has Shape `s2` (R1). So does
-  `publishRecordChangesAtFrontier` removing `s2` at its version and the current frontier (R2):
-  its staging checks only the records the publication names (`graph-image-service.js:600-665`).
+- `sweepRecords([s2])` succeeds while a live, reachable `u` has Shape `s2` (R1).
+- So does `publishRecordChangesAtFrontier` removing `s2` at its version and the current frontier
+  (R2). Its staging checks only the records the publication names
+  (`graph-image-service.js:600-665`).
 - R3 is an update of `u` at its stated version that keeps Shape `s2`, with `sweepRecords([s2])`
   committed between its checks and its commit. Both are told ok. `u`'s version does not change,
   so the update's own version does not cover its Shape.
-- Only the collector removes what nothing references, because its plan computed that. The other
-  removal paths are `sweepRecords`, `deleteBranch`, and a publication's `remove` (also used by a
-  merge's removals).
-- Controls, green: a single publication that removes `s2` and moves `u` to `s3`; and one that
-  removes `u` and `s2` and drops the root's edge (R4).
+- Only the collector removes only what nothing references, because its plan computed that. The
+  other removal paths are `sweepRecords`, `deleteBranch`, and a publication's `remove` (also used
+  by a merge's removals).
+- R4 controls are green: one publication removes `s2` and moves `u` to `s3`; another removes `u`
+  and `s2` and drops the root's edge. Each checks that the removals and the retarget happened.
 
-**A write can replace a live record with another kind (K).** `putObject` without a stated version,
-`putObject` at the Shape's version, and `putObjects` at the Shape's version each write an Object
-at the id of the live Shape `s2`. All are told ok. `u`'s Shape position then names an Object.
-Only the mixed publication refuses a kind change (`:632`; control green). `putObject` and
-`putObjects` validate with `existing: null`.
+**A write can replace a live record with another kind (K).**
+
+- Three writes put an Object at the id of the live Shape `s2`:
+  - `putObject` without a stated version;
+  - `putObject` at the Shape's version;
+  - `putObjects` at the Shape's version.
+- All three are told ok. `u`'s Shape position then names an Object.
+- Only the mixed publication refuses a kind change (`:632`; control green). `putObject` and
+  `putObjects` validate with `existing: null`.
+
+K is about live records only. **D2 is a different case:** a write without a stated version over a
+tombstone or a relocated marker. That write brings a swept id back to life. Under peer topology it
+can leave an object live on two nodes. It is a public HTTP contract.
 
 **Several operations write their records in several transactions (M).** This breaks
 `docs/domain-agent-rules.md:474`: "a change that spans several records commits as one conditional
@@ -144,33 +186,63 @@ publication or not at all".
   full. The k1 call is refused at the Project link, after its member record was already written.
   Different keys never collide on the member id, so inserting the member at version 0 would not
   prevent this.
-- **M2.** Adding `k1` again then answers ok and never links it: the existing-member path returns
-  without linking.
-- **M3.** `migrateImageObjectsToShape`. Between its writes, a reader sees `o1` on the new Shape and
-  `o2` on the old one, and a stated-version change to `o2` is replaced.
-- **M4.** `evolveSmalltalkClassShape`. Between its class and metaclass writes, a reader sees the
-  class naming its new instance Shape while the instance is still on the old one, and a
-  stated-version change to the metaclass is replaced. The operation then writes the subclass
-  registries, migrates the instances, and recurses into subclasses.
+- **M2.** A member record that is stored but not linked, seeded directly. Adding its key answers
+  ok and never links it: the existing-member path returns without linking.
+- **M3.** `migrateImageObjectsToShape` writes one object per transaction. A reader at its second
+  transaction sees `o1` on the new Shape and `o2` on the old one. A change to `o2`, committed after
+  the migration listed the objects, is replaced.
+- **M4.** `evolveSmalltalkClassShape` writes, each in its own transaction:
+  - the class, then the metaclass;
+  - the subclass registries;
+  - the instances;
+  - each subclass, by recursion.
+
+  A reader at its later transactions sees part of the evolution. A change to the metaclass,
+  committed after the evolution read the class, is replaced.
 
 In M1, M3 and M4, giving each record its version would turn the lost update into a refusal, but
 the earlier writes would still be committed. So I1–I3 are not one-line fixes.
 
-**The publication's refusal of a stale plan (P).** A collection plan is made, then `setRoot`
-moves the root to `a`, which the plan found unreachable. Publishing the plan at its frontier,
-with the versions read alongside it, gives `TypeError: cannot sweep image rootObjectId`, not
-`StreamRevisionConflictError`. The root check (`:574`) runs before the frontier comparison
-(`:672`).
+**How a publication classifies a refusal today (P).** `publishRecordChangesAtFrontier` (ADR 0109)
+works in four phases:
+
+1. **Phase 1** (`:550-596`) validates the form of each change. It also refuses a removal of the
+   root, from the Image record it read first (`:574`).
+2. **Phases 2 and 3** (`:597-671`) read each touched record and validate over the overlay. A
+   refusal found there is held.
+3. **The frontier is compared** (`:672`). Then any held refusal is thrown (`:678`).
+4. **One transaction** (`commitRecordChanges`, `:159-181`). For each change it issues the put,
+   then the conditional append at `expectedFrontier + i` (`:171-173`). Two consequences:
+   - a change committed after the comparison to the **first** record meets the first put, as a
+     `VersionConflictError`;
+   - **any other** change meets the first conditional append, as a `StreamRevisionConflictError`.
+
+   Both are contract conflicts, and the publication rethrows them unchanged (`:694`). Any other
+   failure after the first put was issued becomes `RecordPublicationNotCommittedError` or
+   `RecordPublicationOutcomeUnknownError`.
+
+So a stale collection plan, whose root has since moved to one of its victims, is refused as
+`TypeError: cannot sweep image rootObjectId`. It is not refused as stale (P1). The controls are
+green today:
+
+- P2: a fresh removal of the root gives a `TypeError`;
+- P3: a malformed change at a stale frontier is refused for its form;
+- P4 and P5: the two conflicts after the comparison.
 
 **The collector's read order (O).** Each case pauses after one of the plan's reads (`getImage`,
-`frontier`, `listRecords`) while either the root moves or an edge from the root is added.
+`frontier`, `listRecords`), while either the root moves or an edge from the root is added.
 
 - **Unsafe today:** only an edge added after `listRecords()`, because no later read sees it (2
   red, one per backend, on the dangling check).
 - **A moved root** is caught only by `sweepRecords`' root check, as a `TypeError`.
-- **An edge seen by a later read** is collected around, which is safe.
+- **An edge that a later read sees** is collected around, which is safe.
 
-S1 must refuse all of these as stale. That is the specification it must meet, not a defect today.
+S1 must refuse all six as stale, at the frontier read before the change, with no transaction. That
+is the specification S1 must meet, not a defect today.
+
+**The collector at its transaction (C1).** Today `sweepRecords` reads each victim inside its own
+transaction. So it tombstones a changed `a` at its new version, and the root it checked earlier
+may have moved to `a`.
 
 **The commit owner writes only records.** `commitRecordChanges` writes to `records(imageId)`.
 `setRoot` writes `IMAGE_COLLECTION` and appends `image.root-set`. S3 must keep both.
@@ -188,7 +260,7 @@ But a frontier only orders operations. It serializes an unsafe removal just as w
 
 - the check exists;
 - removals keep their survivors valid;
-- writes do not change kinds.
+- writes do not change the kind of a live record.
 
 ## Decision (proposed)
 
@@ -199,42 +271,109 @@ But a frontier only orders operations. It serializes an unsafe removal just as w
    conditional on a frontier read before every one of those reads.** The service reads it before
    its own checks. A caller whose decision rests on its own reads passes the frontier it read
    first.
-3. **The collector owns its plan, and the arrow from plan to removal.** GraphImageService owns
-   the conditional mutation. For S1, the plan:
-   - reads the frontier before every decision read;
-   - carries each victim's version from that view;
-   - keeps the V1 plan and receipt meanings, and reports as committed the frontier the publication
-     returns.
+3. **S1: the collector owns its plan and the arrow from plan to removal. GraphImageService owns
+   the conditional mutation and how its refusals are classified.**
 
-   A stale plan must be refused as stale (`StreamRevisionConflictError`), before any root or
-   liveness classification (P). Either the plan's frontier is compared before the publication's
-   own refusals, or the collector compares it first. Which owner does this is part of S1's review.
+   **The collector:**
+   - reads the frontier F before every decision read: the root, the records, the branch heads
+     and the history for pinned frontiers;
+   - carries each victim's version from that view;
+   - publishes its removals, in plan order, through `publishRecordChangesAtFrontier` at F;
+   - keeps the V1 plan and receipt formats;
+   - on a commit, reports as `afterFrontier` the frontier the publication returns, not a later
+     read (C5);
+   - neither catches, converts nor retries any error.
+
+   **The publication:**
+   - keeps syntactic validation first, in phase 1. A malformed change is refused for its form,
+     whatever the frontier (P3);
+   - moves the root check, which depends on the Image record, into phases 2 and 3. There it is
+     held like every other state-dependent refusal until the frontier is compared.
+
+   A comparison made only in the collector is rejected. Its result does not cover a direct
+   publication (P1). A root can still move between the collector's comparison and the
+   publication's check.
+
+   **The classification**, for each moment at which the competing change committed:
+
+   | When the change committed | What the caller gets | Transactions |
+   |---|---|---|
+   | None; the publication removes the current root | `TypeError: cannot sweep image rootObjectId` (P2) | 0 |
+   | Before the comparison (during planning, or between plan and publication) | `StreamRevisionConflictError` {history, F, the head} (P1, O, C2) | 0 |
+   | After the comparison, to the first victim | `VersionConflictError` {records, first victim, planned version, its new version} from the first put (P4, C1) | 1 call, 1 run |
+   | After the comparison, anything else | `StreamRevisionConflictError` {history, F, F+1} from the first conditional append (P5, C1) | 1 call, 1 run |
+   | A failure that is not a conflict, after the first put was issued | `RecordPublicationNotCommittedError` or `RecordPublicationOutcomeUnknownError`, as ADR 0109 defines | 1 call, 1 run |
+
+   Every refused case leaves the raw state as the competing change left it.
+
+   **Controls** (all in sequence and green today):
+   - a branch created during planning makes the plan stale (C2);
+   - a plan with nothing to remove runs no transaction (C3);
+   - a dry run runs no transaction and reports the plan (C4).
+
+   The collector does not read the head again after an empty or dry-run plan. Its receipt then
+   reports the plan's frontier as `afterFrontier`. Whether that is the V1 meaning is for S1's
+   review. C3 and C4 run in sequence, where the two meanings agree.
+
+   **Read completeness and write overlap are separate questions.**
+   - **Read completeness:** an unchanged frontier says no commit happened after F. It does not
+     say that the plan's reads saw every commit up to F (see "Read consistency").
+   - **Write overlap:** two publications at one frontier, overlapping on Core, must not both
+     commit. The real lane covers that today, for the scenario it runs.
+
+   A green real scenario proves only the scope it tests.
 4. **The removal contract (R) comes before any further removal step.** Proposed rule: a removal
    commits only if no live record of the Image that survives it, in the publication's final
-   overlay, names what it removes. Three ways to establish that, none adopted yet:
-   - **(a)** Only the collector, whose plan proved it, removes. `sweepRecords`, `deleteBranch` and
-     publication removals would have to prove it for themselves or be refused.
+   overlay, names what it removes.
+
+   The proposed refusal is `TypeError: cannot sweep a referenced record: <image>/<id> (named by
+   <survivor>)`, made before any transaction. In a publication it is a staging refusal, held until
+   the frontier is compared. R1–R3 require it, word for word, and the message is part of R's
+   review. Under R, the update in R3 must succeed and the removal must be refused.
+
+   Three ways to establish the rule, none adopted:
+   - **(a)** Only the collector, whose plan proved it, removes. `sweepRecords`, `deleteBranch`
+     and publication removals would have to prove it for themselves or be refused.
    - **(b)** A reverse-reference index owned by reachability (`findIncomingReferences` exists for
      the plan).
    - **(c)** The caller names every referrer in the same publication. That needs the referrers,
      so it needs a scan.
 
-   In every case, no Image scan is added silently. A scan needs the capability that authorizes
-   it (rules at `docs/domain-agent-rules.md:468-474`).
-5. **The kind contract (K; D2 in `856da75`).** A write never changes the kind of a live record,
-   even at a matching version. The rule should have one owner. Its candidate is the commit owner,
-   so that single-record puts, batches and publications use the one guard that `:632` is today.
-   An explicit, guarded reintroduction of an Object over a tombstone stays as ADR 0109 and
-   `test/record-publication.test.js:295-330` define it. HTTP and residency compatibility are
-   reviewed first.
-6. **Atomic units (M).** Each multi-record operation names its unit and commits it as one
-   conditional publication, or not at all. Candidate units:
-   - `addProjectMember`: the member and the Project link;
-   - migration: every object it migrates;
-   - class evolution: at least the class and the metaclass. Whether the registries, the instance
-     migration and the subclasses belong to the same unit has to be decided.
+   No Image scan is added unless the capability that authorizes it is in place (rules at
+   `docs/domain-agent-rules.md:468-474`). Each option must say how it learns the referrers.
+5. **The kind contract (K).** A write never changes the kind of a live record, even at a matching
+   version. The refusal is the one the mixed publication gives today, `TypeError: record already
+   exists with another kind: <image>/<id>`, and the Image is left unchanged.
 
-   I1–I3 wait for this. I4 needed none of it: it is a single-record write and was delivered alone.
+   The rule needs one owner, and none is chosen. **The commit owner cannot hold it today,**
+   because single-record writes do not pass through it. Two candidates:
+   - the candidate validation (`validateCandidateRecord`), if every writer passes it the stored
+     record as `existing`;
+   - the commit owner, once S4 routes single-record writes through it.
+
+   K does not decide D2, which stays open separately. ADR 0109 and
+   `test/record-publication.test.js:295-330` define an explicit, guarded reintroduction of an
+   Object over a tombstone, and that stays as they define it. HTTP and residency compatibility
+   are reviewed first.
+6. **Atomic units (M).** Each multi-record operation names its unit and commits it as one
+   conditional publication, or not at all. Every record the operation writes belongs to the unit,
+   including a Shape it creates before its objects. A refusal must leave the raw state unchanged,
+   and that state includes such Shapes. Candidate units:
+   - **`addProjectMember`:** the member and the Project link. An existing but unlinked member is
+     linked (M2).
+   - **Migration:** every object it migrates.
+   - **Class evolution: the whole evolution, not the class and metaclass alone.** That is:
+     - the class and the metaclass;
+     - the new instance Shapes;
+     - the subclass registries;
+     - the migrated instances;
+     - each subclass's evolution, recursively.
+
+     A reader must see none of it or all of it. Its size grows with the instances and subclasses,
+     and that cost is measured before I3.
+
+   I1–I3 wait for this. I4 needed none of it: it is a single-record write and was delivered
+   alone.
 7. **ADR 0105 does not change.** Nothing is newly declared, nothing retries, and there is no
    fallback. Conditioned writes pass `expectedFrontier` without `closedAtFrontier`, so
    `preconditionsStated` stays false.
@@ -247,10 +386,12 @@ But a frontier only orders operations. It serializes an unsafe removal just as w
 
 The frontier detects writes that committed after it was read. It cannot detect a read that was
 stale or incomplete at an unchanged frontier. For example, a stale view of a surviving record can
-hide its edge to a victim whose version is still current, and the removal then commits. On the
-mock and on SQLite over one connection, a read made after the frontier sees at least that
+hide its edge to a victim whose version is still current, and the removal then commits.
+
+On the mock and on SQLite over one connection, a read made after the frontier sees at least that
 frontier. On Core this is not established, so **the claim is limited to backends where it holds.**
-The pinned real lane must prove it, as its own question, separately from simultaneous appends.
+The pinned real lane must prove it as its own question, separately from overlapping appends.
+
 Every existing frontier mechanism already relies on the same assumption: merge, file projection,
 managed installation and publication.
 
@@ -258,12 +399,12 @@ managed installation and publication.
 
 | Step | State | Depends on | Proof |
 |---|---|---|---|
-| I4 `updateProjectWorkItem` from one observation | implemented on its own branch, awaiting review | nothing | red 4/6 before, 6/6 after, red 4/6 with the defect restored, both orders and backends |
-| S1 the collector publishes at its plan's frontier | proposed, narrow | Decision 3; P's classification | ft9p collector cases; O and P; inkr collection; controls for root, edge, branch pin, no-op and dry run; exact refusal; no loser delta; no retry |
+| I4 `updateProjectWorkItem` from one observation | implemented on its own branch; verification and review under way | nothing | red 4/6 before, 6/6 after, red 4/6 with the defect restored, both orders and backends; ordinary suite on a lab worker; exact-head CI |
+| S1 the collector publishes at its plan's frontier | proposed; classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, O and C1, C2, C5 green; P2–P5, C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
 | R removal contract | to decide | Decision 4 | R1–R3 green; R4 stays green |
-| K kind contract | to decide | Decision 5 | K green; K control and ADR 0109 reintroduction stay green |
-| S2 `sweepRecords` at its own frontier | after R | R | `sweepRecords` vs `setRoot`; R3 |
-| S3 `setRoot` at a frontier | after S2 | keep `IMAGE_COLLECTION` and `image.root-set` | `setRoot` writer cases |
+| K kind contract | to decide | Decision 5 | K green; K control and ADR 0109's reintroduction stay green |
+| S2 `sweepRecords` at its own frontier | after R | R | `sweepRecords` against `setRoot`; R3 |
+| S3 `setRoot` at a frontier | after S2 | keep `IMAGE_COLLECTION` and `image.root-set` | the `setRoot` writer cases |
 | S4, S5 single and batch writes at a frontier | after R and K; cost measured first | R, K | writer cases |
 | I1–I3 migration, `addProjectMember`, class evolution | after their atomic units are decided | Decision 6 | M1–M4 and the inkr cases |
 
@@ -275,27 +416,40 @@ open until S3–S5.
 - **D1** (`lagrange-images-cp48`). Should a write refuse to name a swept record at the positions
   it does not check? The review recommends (b): refuse newly added ordinary local references to
   swept targets, keeping fresh forward references and cycles within one publication.
-- **D2/K** (Decision 5).
-- **R** (Decision 4).
-- **The atomic units** (Decision 6).
+- **D2.** A write without a stated version over a tombstone or a relocated marker. This is
+  separate from K.
+- **K** (Decision 5): its owner.
+- **R** (Decision 4): its owner, and how it learns referrers without an unauthorized scan.
+- **The atomic units** (Decision 6), and the cost of class evolution as one unit.
 - **D3.** Removals refuse peer topology (Decision 8).
+- **The receipt of an empty or dry-run collection** (Decision 3): what `afterFrontier` means.
 
 ## Costs
 
-Writes to one Image that are conditioned on the frontier serialize from their first decision
-read to their commit. With no retries, callers are refused more often. `ensure-records` adopts a
-winner only on `VersionConflictError`, so a concurrent unrelated insert would fail an ensure. This
-must be measured before S4 and S5. A collection running alongside a multi-step build makes the
-build fail, instead of leaving a dangling reference.
+- **Serialization.** Writes to one Image that are conditioned on the frontier serialize from
+  their first decision read to their commit.
+- **More refusals.** With no retries, callers are refused more often. Any commit to the Image
+  during an operation's reads makes it stale (M1, M3, M4), even one that touches none of its
+  records.
+- **`ensure-records`.** It adopts a winner only on `VersionConflictError`, so a concurrent
+  unrelated insert would fail an ensure. This must be measured before S4 and S5.
+- **Collection during a build.** A collection that runs alongside a multi-step build makes the
+  build fail, instead of leaving a dangling reference.
 
 ## Falsification
 
 - **Already falsified:** the narrowing of `856da75` (R3).
-- After S1, a stale-collector case still dangles, or is refused as anything other than stale.
-- A local write that does not move the frontier.
-- On the real lane: two overlapping commits at one frontier both commit, or a read after the
-  frontier misses a commit up to it.
-- After S4 or S5, the refusal rate on the real lane rises materially.
+- **After S1:**
+  - a stale-collector case still dangles, or is refused as anything other than stale;
+  - a change after the comparison is reported as anything other than the conflict the backend
+    raised;
+  - a refusal before the comparison runs a transaction;
+  - a refused collection leaves any raw-state change.
+- **On any local write:** it does not move the frontier.
+- **On the real lane:**
+  - two overlapping commits at one frontier both commit;
+  - a read after the frontier misses a commit up to it.
+- **After S4 or S5:** the refusal rate on the real lane rises materially.
 
 ## Alternatives considered
 
@@ -311,13 +465,25 @@ build fail, instead of leaving a dangling reference.
    because R3 falsifies it.
 7. **One-line version fixes for I1–I3.** Rejected by M1–M4: a refusal after earlier commits is
    still a partial write.
+8. **Compare the plan's frontier only in the collector.** Rejected (Decision 3). The comparison
+   would not cover a direct publication (P1), and the root can still move between it and the
+   publication's root check.
+9. **Convert every refusal of a stale plan to `StreamRevisionConflictError`.** Rejected. It would
+   hide a `VersionConflictError` raised after the comparison, and the non-commit and unknown
+   outcomes of ADR 0109.
 
 ## Completion proof (per step)
 
 - The step's red tests turn green, and the others keep their state.
-- The refused writer leaves no raw-state change.
-- One transaction call and one run of its work.
+- A refused writer leaves no raw-state change.
+- The transactions are as specified: none for a refusal before the comparison, and one call with
+  one run for an attempted commit.
 - Mutation: with the step's guard removed, its tests go red.
-- The ordinary suite on the lab workers.
+- The ordinary suite on approved lab workers, through `scripts/lab-suite.mjs`.
 - The real lane for S1 and S4.
 - Exact-head CI and an independent review before merge.
+
+## Results of this revision
+
+Pending: the counterexample files of this revision, run on an approved lab worker at the commit
+that contains them.

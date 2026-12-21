@@ -113,7 +113,7 @@ function assertSafe(outcome, {heldName, otherName}) {
 }
 
 // The two checks must be able to fail: a seeded violation of each is reported.
-test('ft9p checks: a record written without its event, an event without its record and a reference to a swept record are reported', async () => {
+test('ft9p checks: a record written without its event, an event without its record, a reference to a swept record and a checked position of the wrong kind are reported', async () => {
   await withImage(() => new MockBackend(), async ({backend, images}) => {
     assert.deepEqual(await historyDifferences(backend, IMAGE), []);
     assert.deepEqual(await danglingReferences(backend, IMAGE), []);
@@ -127,11 +127,26 @@ test('ft9p checks: a record written without its event, an event without its reco
     await backend.append(history(IMAGE), {type: 'object.put', objectId: 'ghost', object: {...stored, id: 'ghost'}});
     assert.deepEqual(await historyDifferences(backend, IMAGE), [`ghost: stored undefined vundefined, history object v${stored._version}`]);
   });
+  // The dangling edge is seeded in the backend itself, not through sweepRecords, so the self-test
+  // does not depend on the service allowing the defect: a tombstone and its event, as a sweep writes them.
   await withImage(() => new MockBackend(), async ({backend, images}) => {
     await images.putObject(IMAGE, object('r0', ref('a')), {expectedVersion: (await images.getRecord(IMAGE, 'r0'))._version});
-    await images.sweepRecords(IMAGE, ['a']);
+    const stored = await backend.get(records(IMAGE), 'a');
+    const saved = await backend.put(records(IMAGE), 'a', {kind: 'swept', id: 'a', imageId: IMAGE, previousKind: 'object',
+      previousVersion: stored._version, reason: 'seeded'}, {expectedVersion: stored._version});
+    await backend.append(history(IMAGE), {type: 'record.swept', recordId: 'a', recordKind: 'object',
+      previousVersion: stored._version, sweepVersion: saved._version, reason: 'seeded'});
     assert.deepEqual(await danglingReferences(backend, IMAGE), ['r0 -> a (swept)']);
     assert.deepEqual(await historyDifferences(backend, IMAGE), []);
+  });
+  // And a checked position naming a record of the wrong kind, seeded the same way.
+  await withImage(() => new MockBackend(), async ({backend}) => {
+    const stored = await backend.get(records(IMAGE), 's2');
+    await backend.put(records(IMAGE), 's2', {kind: 'object', id: 's2', imageId: IMAGE, shape: ref('shape'),
+      behavior: null, slots: {n: integerValue(1), next: integerValue(0)}, metadata: {}}, {expectedVersion: stored._version});
+    await backend.put(records(IMAGE), 'y', {kind: 'object', id: 'y', imageId: IMAGE, shape: ref('s2'),
+      behavior: null, slots: {n: integerValue(1)}, metadata: {}});
+    assert.deepEqual(await danglingReferences(backend, IMAGE), ['y -> s2 (object, expected shape)']);
   });
 });
 
@@ -207,10 +222,11 @@ for (const [backendName, create] of BACKENDS) {
     }
   }
 
-  // Control for the proposed narrowing, which holds on the current code in both orders: an update at
-  // its stated version that keeps the references it checked (`u` keeps its Shape `s2`) does not
-  // depend on them beyond its own version. They can be swept only with `u` itself, and sweeping `u`
-  // changes the version the update states.
+  // Control, green on the current code in both orders: an update at its stated version that keeps
+  // its Shape `s2`, against the COLLECTOR, which sweeps `u` and `s2` together (changing the version
+  // the update states). It once supported a narrowing of ADR 0116 (Decision 4 of 856da75), now
+  // withdrawn: removing `s2` ALONE dangles (R1-R3 in test/image-removal-and-kind-counterexamples.test.js),
+  // so this pair proves nothing about removals other than the collector's.
   for (const heldIsUpdate of [true, false]) {
     const updateName = 'putObject of u at its stated version, keeping its Shape s2';
     test(`ft9p control ${backendName}: ${heldIsUpdate ? `${updateName}, with collectUnreachableImageRecords committed in between`
@@ -233,7 +249,7 @@ for (const [backendName, create] of BACKENDS) {
   // sweepRecords' own check: it refuses to sweep the root, which it reads before its transaction.
   test(`ft9p ${backendName}: sweepRecords([a, b]), with setRoot to b committed between its checks and its commit`, async () => {
     await withImage(create, async (context) => {
-      const outcome = await interleave(context.backend, {imageId: IMAGE, 
+      const outcome = await interleave(context.backend, {imageId: IMAGE,
         held: () => context.images.sweepRecords(IMAGE, ['a', 'b']),
         other: () => context.images.setRoot(IMAGE, 'b'),
       });
