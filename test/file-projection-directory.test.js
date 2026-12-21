@@ -1,10 +1,10 @@
 // The directory I/O of a Project file projection (bead lagrange-images-miug):
 // src/project/file-projection-directory.js owns the host filesystem effects — where a write lands,
-// `.git` preservation, stale-file removal on request, symbolic links, the walk order and UTF-8 text
-// — beneath the file-projection owner, which keeps the format (paths, manifest, content identity,
-// receipts). These tests call the module directly; the public round trip through
-// writeProjectFileProjectionToDirectory / readProjectFileProjectionFromDirectory stays proven by
-// test/project-file-projection.test.js.
+// `.git` preservation, stale-file removal on request, symbolic links in the read walk and in
+// stale-file cleaning, the walk order and UTF-8 text — beneath the file-projection owner, which
+// keeps the format (paths, manifest, content identity, receipts). Most tests call the module
+// directly; the snapshot tests go through the public writeProjectFileProjectionToDirectory, and the
+// public round trip stays proven by test/project-file-projection.test.js.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
@@ -13,7 +13,13 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {readProjectionFilesFromDirectory, writeProjectionFilesToDirectory} from '../src/project/file-projection-directory.js';
-import {readProjectFileProjectionFromDirectory} from '../src/runtime.js';
+import {
+  DEFAULT_PROJECT_MANIFEST_PATH,
+  PROJECT_FILE_PROJECTION_MANIFEST_V1,
+  ProjectFileProjectionError,
+  readProjectFileProjectionFromDirectory,
+  writeProjectFileProjectionToDirectory,
+} from '../src/runtime.js';
 import {collectStaticModuleClosure, scanModuleSpecifiers} from '../src/portable-artifact/module-closure.js';
 import {createNodeSourceReader} from '../src/portable-artifact/node-source-reader.js';
 
@@ -34,6 +40,14 @@ async function withScratch(body) {
 }
 
 const onDisk = (root, relPath) => join(root, ...relPath.split('/'));
+
+// A valid manifest naming one entry file.
+const manifestFor = (projectId, entryPath) => JSON.stringify({
+  format: PROJECT_FILE_PROJECTION_MANIFEST_V1,
+  projectId,
+  name: projectId,
+  members: [{key: 'entry', role: 'source', projectionKind: 'graph-bundle', targetObjectId: 'entry-object', entryPath}],
+});
 
 test('writes every file under the root as UTF-8 text and reads the same map back in walk order', async () => {
   await withScratch(async (base) => {
@@ -95,7 +109,9 @@ test('a .git entry at any depth is neither read nor removed, and stale files go 
   });
 });
 
-test('symbolic links are neither followed, read nor removed', async () => {
+// Enumeration and stale cleaning only. A write still follows a symbolic link that is already
+// inside the root; that is the separate repair lagrange-images-njcz.
+test('the read walk and stale-file cleaning neither follow, read nor remove a symbolic link', async () => {
   await withScratch(async (base) => {
     const root = join(base, 'checkout');
     await mkdir(join(base, 'outside-dir'), {recursive: true});
@@ -134,6 +150,60 @@ test('a write that would land outside the root is refused through the caller bef
     );
     assert.equal(existsSync(join(base, 'escape.txt')), false);
     assert.equal(existsSync(join(base, 'absolute-escape.txt')), false);
+  });
+});
+
+// The caller owns the map it passes and may change it while the write awaits. The public write
+// validates one own-property snapshot taken before its first await, and writes and reports exactly
+// that snapshot (Codex review of #431 at 96a2f64).
+test('the public write validates, writes and reports one snapshot of the caller map taken before it awaits', async () => {
+  await withScratch(async (base) => {
+    const root = join(base, 'checkout');
+    const files = {
+      [DEFAULT_PROJECT_MANIFEST_PATH]: manifestFor('validated-project', 'src/entry.json'),
+      'src/entry.json': 'validated content\n',
+    };
+    const validated = {...files};
+
+    const pending = writeProjectFileProjectionToDirectory({directory: root, projection: files});
+    // The call has started and is awaiting; change the caller's map now.
+    files['late/./item'] = 'a key the path rule refuses\n';
+    files['late-valid.txt'] = 'a key the path rule admits\n';
+    // The changed-content control: same keys, different text.
+    files['src/entry.json'] = 'content changed after the call started\n';
+    files[DEFAULT_PROJECT_MANIFEST_PATH] = manifestFor('late-project', 'late-valid.txt');
+    const receipt = await pending;
+
+    // The receipt names exactly the validated keys.
+    assert.deepEqual(receipt.writtenFiles, Object.keys(validated).sort());
+    assert.equal(receipt.manifestPath, DEFAULT_PROJECT_MANIFEST_PATH);
+    // The disk holds exactly the validated keys with the validated text.
+    assert.deepEqual(await readProjectionFilesFromDirectory({directory: root}), validated);
+    // The manifest on disk is the validated one.
+    const readBack = await readProjectFileProjectionFromDirectory({directory: root});
+    assert.equal(readBack.manifest.projectId, 'validated-project');
+    assert.deepEqual(readBack.manifest.members.map(({entryPath}) => entryPath), ['src/entry.json']);
+  });
+});
+
+test('the public write still refuses a map that is invalid from the start before anything is created', async () => {
+  await withScratch(async (base) => {
+    const root = join(base, 'never-created');
+    await assert.rejects(
+      writeProjectFileProjectionToDirectory({
+        directory: root,
+        projection: {
+          [DEFAULT_PROJECT_MANIFEST_PATH]: manifestFor('early-project', 'src/entry.json'),
+          'early/./item': 'refused\n',
+        },
+      }),
+      (error) => error instanceof ProjectFileProjectionError && /"early\/\.\/item"/.test(error.message),
+    );
+    await assert.rejects(
+      writeProjectFileProjectionToDirectory({directory: root, projection: null}),
+      (error) => error instanceof ProjectFileProjectionError && /must be a plain object/.test(error.message),
+    );
+    assert.equal(existsSync(root), false);
   });
 });
 

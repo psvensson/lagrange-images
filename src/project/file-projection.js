@@ -1764,8 +1764,13 @@ async function writeProjectFileProjectionToDirectory({
   cleanStaleFiles = false,
 } = {}) {
   requiredText(directory, 'directory');
-  const files = isPlainObject(projection?.files) ? projection.files : projection;
-  // Validates every file path and content before the first filesystem effect.
+  const supplied = isPlainObject(projection?.files) ? projection.files : projection;
+  // The caller owns `supplied` and may change it while this call awaits. One frozen own-property
+  // snapshot, taken before the first await, is the map that is validated, written and reported;
+  // nothing the caller adds, removes or changes afterwards reaches the disk or the receipt. Input
+  // that is not a plain object is left as it is, for the parse to refuse.
+  const files = isPlainObject(supplied) ? Object.freeze(Object.fromEntries(Object.entries(supplied))) : supplied;
+  // Validates every file path and content of that snapshot before the first filesystem effect.
   const {manifestPath} = parseManifestFromFiles(files, projection?.manifestPath ?? DEFAULT_PROJECT_MANIFEST_PATH);
 
   const written = await writeProjectionFilesToDirectory({directory, files, cleanStaleFiles, refuse: fail});
