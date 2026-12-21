@@ -73,6 +73,8 @@ const WRITERS = {
   'putObject of a new object of Shape s2': ({images}) => () =>
     images.putObject(IMAGE, {id: 'y', shape: ref('s2'), slots: {n: integerValue(2)}}),
   'createRecords of an object naming b': ({images}) => () => images.createRecords(IMAGE, [object('z', ref('b'))]),
+  'createRecords of an object of Shape s2': ({images}) => () =>
+    images.createRecords(IMAGE, [{kind: 'object', id: 'w', shape: ref('s2'), slots: {n: integerValue(3)}}]),
   'putBlock of code c': ({images}) => () => images.putBlock(IMAGE, {id: 'blk', code: ref('c'), environment: ref('env')}),
   'putLexicalEnvironment with parent e1': ({images}) => () =>
     images.putLexicalEnvironment(IMAGE, {id: 'e2', parent: ref('e1'), bindings: {}}),
@@ -81,14 +83,15 @@ const WRITERS = {
 // checked at all (validateCandidateRecord resolves only an Object's Shape, a code artifact's
 // dependencies, an environment's parent and a block's code and environment; setRoot checks its
 // object). For those writers the only check a concurrent writer can invalidate is the collector's.
-const CHECKED = new Set(['setRoot to b', 'putObject of a new object of Shape s2', 'putBlock of code c',
-  'putLexicalEnvironment with parent e1']);
+const CHECKED = new Set(['setRoot to b', 'putObject of a new object of Shape s2', 'createRecords of an object of Shape s2',
+  'putBlock of code c', 'putLexicalEnvironment with parent e1']);
 const SWEPT = {
   'setRoot to b': ['a', 'b'],
   'putObject of the root naming b, at its stated version': ['a', 'b'],
   'putObject of a new object naming b': ['b'],
   'putObject of a new object of Shape s2': ['s2'],
   'createRecords of an object naming b': ['b'],
+  'createRecords of an object of Shape s2': ['s2'],
   'putBlock of code c': ['c'],
   'putLexicalEnvironment with parent e1': ['e1'],
 };
