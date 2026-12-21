@@ -50,7 +50,11 @@
 // someone's directory. Everything runs under `nice`. A run on a worker:
 // - holds the machine's lock (`${LAB_LOCK_DIR:-$HOME/.lab}/machine.lock`, with its holder record,
 //   as the Lagrange repository's docs/development/home-lab.md sets out), then the checkout's lock;
-// - is admitted only when Lagrange's thermal owner answers headroom-ok;
+// - keeps both held by a second holder, the lock guardian (scripts/lab-guardian.sh), in its own
+//   scope and session, proven ready before anything of the run starts, so the session script's
+//   death cannot release them early (bead lagrange-images-1abv);
+// - is admitted only when Lagrange's thermal owner answers headroom-ok, every source it reported
+//   during admission still answering from that source;
 // - runs in its own transient systemd scope, `lab-images-<run id>.scope`, whose CPU, memory and
 //   task limits bound the whole tree;
 // - is stopped by scripts/lab-supervisor.mjs when the owner answers hold, an expected sensor is lost
@@ -69,7 +73,7 @@ import {homedir, hostname, tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
-import {MEMORY_MAX, RUN_ID, SUPERVISOR_EXIT} from './lab-supervisor.mjs';
+import {GUARDIAN_EXIT, MEMORY_MAX, RUN_ID, SUPERVISOR_EXIT} from './lab-supervisor.mjs';
 
 export const LANES = Object.freeze({
   fast: Object.freeze({flag: '--test-skip-pattern=exhaustive-recovery:', sweepsOnly: false}),
@@ -346,20 +350,26 @@ function packSource(source) {
 
 // The program a worker runs for one session (see the header: SAFETY ON THE WORKER). It holds the
 // machine's lock and then the checkout's. It installs the driver, its session framing, the
-// supervisor and the thermal owner, and runs the supervisor in its own scope. Then it runs the
-// release gate (`supervisor.mjs --settle`) until the gate proves every scope of the run empty or
-// gone, and only then releases the locks: also when the supervisor was killed, never started a
-// scope, or left something behind. A gate that cannot prove it keeps the machine held.
+// supervisor, the lock guardian and the thermal owner. It starts the guardian (scripts/lab-guardian.sh)
+// in the guardian's own scope and session, holding the same two locks, and proves from outside that
+// it is ready (alive, both locks held on its fds 8 and 9, its own session and scope) before it lets
+// the guardian start the supervisor; a guardian not ready within 10 s is fenced and the run refused
+// (72). The guardian runs the supervisor and then the release gate (`supervisor.mjs --settle`). Once
+// the guardian has left, this script runs the gate again with the guardian's scope first, and only
+// then releases the locks: also when the supervisor was killed, never started a scope, or left
+// something behind. A guardian that left before its gate settled was lost (78): this gate then
+// stops and settles the run. A gate that cannot prove it keeps the machine held. If this script
+// dies, the guardian still holds both locks and takes the holder record over.
 // `thermalSimulation` ({sysRoot}) is for the lab proof alone: the owner then reads that sysfs tree
 // instead of the machine's sensors.
-export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource, supervisorSource, thermalOwnerSource, runId, limits,
-  wallSeconds, holder, lockWaitSeconds = 900, machineLockWaitSeconds = 600, thermalSimulation = null}) {
+export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource, supervisorSource, guardianSource, thermalOwnerSource, runId,
+  limits, wallSeconds, holder, lockWaitSeconds = 900, machineLockWaitSeconds = 600, thermalSimulation = null}) {
   if (!SAFE_PATH.test(dir) || dir.split('/').filter(Boolean).at(-1) !== 'lagrange-images' || dir.split('/').filter(Boolean).length < 2) {
     throw new TypeError(`lab checkout directory must be a plain path ending in /lagrange-images: ${dir}`);
   }
   if (nodeBinDir !== null && !SAFE_PATH.test(nodeBinDir)) throw new TypeError(`unusable node directory: ${nodeBinDir}`);
   for (const [name, source] of [['driverSource', driverSource], ['sessionSource', sessionSource], ['supervisorSource', supervisorSource],
-    ['thermalOwnerSource', thermalOwnerSource]]) {
+    ['guardianSource', guardianSource], ['thermalOwnerSource', thermalOwnerSource]]) {
     if (typeof source !== 'string' || source.length === 0) throw new TypeError(`${name} must be that program's source text`);
   }
   if (!RUN_ID.test(runId ?? '')) throw new TypeError('runId must be 12 lowercase hex digits');
@@ -388,8 +398,11 @@ if ! flock -w ${machineLockWaitSeconds} 8; then
   cat "$LAB_LOCK_DIR/machine.holder.json" >&2 2>/dev/null
   emit '{"t":"refused","reason":"machine busy: another run holds its lock"}'; exit 98
 fi
-printf '{"project":"lagrange-images","agent":"%s","controller":"%s","purpose":"%s","sha":"%s","startedAt":"%s","expectedMinutes":%s,"pid":%s}\\n' ${shellQuote(holder.agent)} ${shellQuote(holder.controller)} ${shellQuote(holder.purpose)} ${shellQuote(holder.sha)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ${holder.expectedMinutes} $$ > "$LAB_LOCK_DIR/machine.holder.json"
-trap 'rm -f "$LAB_LOCK_DIR/machine.holder.json"' EXIT
+HOLDER=$(printf '{"project":"lagrange-images","agent":"%s","controller":"%s","purpose":"%s","sha":"%s","startedAt":"%s","expectedMinutes":%s,"pid":%s}' ${shellQuote(holder.agent)} ${shellQuote(holder.controller)} ${shellQuote(holder.purpose)} ${shellQuote(holder.sha)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ${holder.expectedMinutes} $$)
+printf '%s\\n' "$HOLDER" > "$LAB_LOCK_DIR/.machine.holder.$$.tmp" && mv -f "$LAB_LOCK_DIR/.machine.holder.$$.tmp" "$LAB_LOCK_DIR/machine.holder.json"
+# The record goes with the lock, and only while it is still this script's: a guardian that took it
+# over removes its own.
+trap '[ "$(cat "$LAB_LOCK_DIR/machine.holder.json" 2>/dev/null)" = "$HOLDER" ] && rm -f "$LAB_LOCK_DIR/machine.holder.json"' EXIT
 if [ -e "$DIR" ] && [ ! -f "$DIR/.lab/owner" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
   emit '{"t":"error","reason":"checkout directory is not empty and is not a lab checkout"}'; exit 70
 fi
@@ -403,25 +416,56 @@ unpack() { printf '%s' "$2" | base64 -d | gzip -dc > "$1"; }
 unpack .lab/driver.mjs ${shellQuote(packSource(driverSource))} &&
   unpack .lab/lab-session.mjs ${shellQuote(packSource(sessionSource))} &&
   unpack .lab/supervisor.mjs ${shellQuote(packSource(supervisorSource))} &&
+  unpack .lab/guardian.sh ${shellQuote(packSource(guardianSource))} &&
   unpack .lab/thermal-owner.mjs ${shellQuote(packSource(thermalOwnerSource))} || { emit '{"t":"error","reason":"cannot install the driver"}'; exit 70; }
 ${nodeBinDir ? `export PATH=${shellQuote(nodeBinDir)}:"$PATH"` : ':'}
 # Nothing has started yet: without a working node or page size the run is refused here.
 NODE=$(command -v node) && "$NODE" --version >/dev/null 2>&1 || { emit '{"t":"error","reason":"no working node on the worker"}'; exit 70; }
 PAGE=$(getconf PAGESIZE) && [ -n "$PAGE" ] && [ -z "\${PAGE//[0-9]/}" ] || { emit '{"t":"error","reason":"cannot read the page size"}'; exit 70; }
-[ ! -e ".lab/runs/$RUN.scopes" ] || { emit '{"t":"error","reason":"this run id was used before"}'; exit 70; }
-systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-supervisor.scope" -- "$NODE" .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --page-size "$PAGE" --evidence ".lab/runs/$RUN.jsonl" --scopes ".lab/runs/$RUN.scopes"${simulation}
-CODE=$?
-# The release gate: the locks go only once the gate proves every scope of the run empty or gone.
-# Whatever it cannot prove keeps the machine held; it reports after a second and then twice a minute.
-TRIES=0
-while :; do
-  REPORT=
-  [ $((TRIES % 30)) -eq 1 ] && REPORT=--report
-  "$NODE" .lab/supervisor.mjs --settle --run-id "$RUN" --scopes ".lab/runs/$RUN.scopes" --evidence ".lab/runs/$RUN.jsonl" $REPORT </dev/null 2>/dev/null && break
-  TRIES=$((TRIES + 1))
-  sleep 1
+for used in ".lab/runs/$RUN".*; do [ ! -e "$used" ] || { emit '{"t":"error","reason":"this run id was used before"}'; exit 70; }; done
+printf '%s\\n' "$HOLDER" > ".lab/runs/$RUN.holder"
+GUARD=".lab/runs/$RUN.guardian-scope"
+# The release gate: the locks go only once it proves every scope of the run empty or gone, the
+# guardian's first. Whatever it cannot prove keeps the machine held; it reports after a second and
+# then twice a minute.
+settle() {
+  TRIES=0
+  while :; do
+    REPORT=
+    [ $((TRIES % 30)) -eq 1 ] && REPORT=--report
+    "$NODE" .lab/supervisor.mjs --settle --run-id "$RUN" --scopes ".lab/runs/$RUN.scopes" --guardian "$GUARD" --evidence ".lab/runs/$RUN.jsonl" $REPORT </dev/null 2>/dev/null && break
+    TRIES=$((TRIES + 1))
+    sleep 1
+  done
+}
+# The lock guardian: a second holder of both locks, in its own scope and session. It starts the
+# supervisor only once this script has proven it ready and said go.
+systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-guardian.scope" -- setsid bash .lab/guardian.sh "$RUN" $$ "$NODE" -- "$NODE" .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --page-size "$PAGE" --evidence ".lab/runs/$RUN.jsonl" --scopes ".lab/runs/$RUN.scopes"${simulation} <&0 &
+GPID=$!
+READY_BY=$((SECONDS + 10))
+until PROOF=$(bash .lab/guardian.sh --verify "$RUN" "$GPID" "$LAB_LOCK_DIR/machine.lock" "$DIR/.lab/lock" $$ </dev/null 2>&1); do
+  if ! kill -0 "$GPID" 2>/dev/null || [ $SECONDS -ge $READY_BY ]; then
+    # Fenced: the launcher dies here, so nothing it would have started can start later.
+    kill -KILL "$GPID" 2>/dev/null
+    emit '{"t":"refused","reason":"the lock guardian was not ready: '"$(printf %s "$PROOF" | tr -d '"\\\\\\n')"'"}'
+    settle
+    exit 72
+  fi
+  sleep 0.1
 done
-exit $CODE
+printf 'lab-images-%s-guardian.scope %s\\n' "$RUN" "\${PROOF#* }" > "$GUARD.tmp" && mv -f "$GUARD.tmp" "$GUARD"
+emit '{"t":"guardian","runId":"'"$RUN"'","pid":'"$GPID"',"phase":"ready"}'
+printf 'go=%s:%s\\n' "$GPID" "\${PROOF%% *}" > ".lab/runs/$RUN.go.tmp" && mv -f ".lab/runs/$RUN.go.tmp" ".lab/runs/$RUN.go"
+# A signal ends this wait, not the script.
+while kill -0 "$GPID" 2>/dev/null; do wait "$GPID"; done
+if [ ! -s ".lab/runs/$RUN.guardian-done" ]; then
+  emit '{"t":"guardian-lost","runId":"'"$RUN"'","pid":'"$GPID"'}'
+  settle
+  exit 78
+fi
+settle
+CODE=$(sed -n 's/^code=//p' ".lab/runs/$RUN.guardian-done")
+exit "\${CODE:-78}"
 `;
 }
 
@@ -440,7 +484,8 @@ const REFUSED_BEFORE_START = new Set([70, 75, 98]);
 // - `clean`: nothing was started, or the gate settled, and the supervisor, if it admitted the run,
 //   finished and emptied its scopes itself;
 // - `failed`: the supervisor could not empty its scopes, its finished record is missing although the
-//   gate settled, or the gate reported scopes it could not settle;
+//   gate settled, the gate reported scopes it could not settle, or the lock guardian was lost before
+//   its gate settled (the script's gate then stopped and settled the run);
 // - `unconfirmed`: the session ended without the gate's answer (its transport was lost or cut), so
 //   the worker may still hold the run. Its evidence file (`.lab/runs/<run id>.jsonl`) on the worker
 //   says how it ended.
@@ -465,6 +510,9 @@ export function judgeSupervision({facts, sshCode}) {
   const failures = [];
   if (finished && finished.empty !== true) failures.push(`the supervisor could not empty its scopes: ${JSON.stringify(finished.scopes ?? null)}`);
   if (sshCode === SUPERVISOR_EXIT.NOT_EMPTY && !failures.length) failures.push('the supervisor exited 77: a scope was not empty');
+  if (facts.some((fact) => fact.t === 'guardian-lost') || sshCode === GUARDIAN_EXIT.LOST) {
+    failures.push('the lock guardian was lost before its gate settled: the script\'s gate stopped and settled the run');
+  }
   if (unsettled && !settled) {
     failures.push(`the release gate could not settle: ${unsettled.units?.filter((unit) => unit.state !== 'settled').map((unit) => `${unit.unit} ${unit.state}`).join(', ')}`);
   }
@@ -930,6 +978,7 @@ async function main(argv) {
     driverSource: git(['show', `${snapshot.tree}:scripts/lab-suite-worker.mjs`]),
     sessionSource: git(['show', `${snapshot.tree}:scripts/lab-session.mjs`]),
     supervisorSource: git(['show', `${snapshot.tree}:scripts/lab-supervisor.mjs`]),
+    guardianSource: git(['show', `${snapshot.tree}:scripts/lab-guardian.sh`]),
     thermalOwnerSource: thermalOwner.source,
     // The worker's own wall limit outlasts the controller's timeout, which ends the sessions first.
     wallSeconds: Math.ceil(options.timeoutMs / 1000) + 120,

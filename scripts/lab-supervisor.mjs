@@ -6,8 +6,9 @@
 // - Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`), as
 //   `.lab/thermal-owner.mjs`.
 // The remote script (renderRemoteScript in lab-suite.mjs) takes the machine's lock and the
-// checkout's lock and starts this program in its own scope, `lab-images-<run id>-supervisor.scope`.
-// This program:
+// checkout's lock and starts the lock guardian (scripts/lab-guardian.sh), a second holder of both,
+// in its own scope and session. Once the script has proven the guardian ready, the guardian starts
+// this program in its own scope, `lab-images-<run id>-supervisor.scope`. This program:
 //
 //  1. Starts a thermal reader, this same file run with `--thermal-reader`, in its own scope,
 //     `lab-images-<run id>-thermal.scope`. Every read of the owner happens there, never on this
@@ -16,7 +17,9 @@
 //  2. Asks the owner, through the reader, for headroom. It refuses the run unless the owner answers
 //     headroom-ok. The deadline runs from the reader's last report: a read must answer within
 //     READ_TIMEOUT_MS, and an announced wait of the owner's must end within its length plus that.
-//     The sources that answered are the run's expected telemetry.
+//     Every source the owner reports on any of its reads must keep answering from that source on
+//     each later read; a change refuses the run at once. The sources seen are the run's expected
+//     telemetry.
 //  3. Starts the driver in its own scope, `lab-images-<run id>.scope`. The scope's CPU, memory and
 //     task limits bound the whole tree. The kernel's values are compared with the ones asked for,
 //     memory to the byte, before the driver gets any input.
@@ -34,10 +37,11 @@
 //
 // It records each scope's verified cgroup in the run's scope record (`.lab/runs/<run id>.scopes`)
 // before the scope gets any input. The release gate is this same file run with `--settle`. Once
-// this program has exited, however it ended, the remote script runs the gate until it proves every
-// scope of the run empty or gone, and holds both locks until then. The gate asks systemd where each
-// unit's cgroup is, and also reads the cgroups the record names. Anything it cannot read or that
-// systemd does not answer is unknown, and an unknown scope keeps the machine held.
+// this program has exited, however it ended, each holder of the locks (the guardian, then the remote
+// script) runs the gate until it proves every scope of the run empty or gone, and holds both locks
+// until then; the script's gate (`--guardian`) proves the guardian's scope first. The gate asks
+// systemd where each unit's cgroup is, and also reads the cgroups the records name. Anything it
+// cannot read or that systemd does not answer is unknown, and an unknown scope keeps the machine held.
 //
 // This program decides when to stop. When a machine is too hot is the owner's policy, never this
 // file's. The first reason a run stopped is kept and never replaced. Every reading and event goes
@@ -66,16 +70,31 @@ export const SUPERVISOR_EXIT = Object.freeze({
   NOT_EMPTY: 77,
 });
 
+// The remote script's own exits around the lock guardian (scripts/lab-guardian.sh): the guardian did
+// not prove itself ready, so nothing of the run started; the guardian was lost before the run was
+// settled, and the script's gate stopped and settled it.
+export const GUARDIAN_EXIT = Object.freeze({
+  NOT_READY: 72,
+  LOST: 78,
+});
+
 export const RUN_ID = /^[a-f0-9]{12}$/;
 // Bytes, K, M, G or T (powers of 1024, as systemd reads them), or a whole percentage of 1 to 100.
 export const MEMORY_MAX = /^(?:(?:100|[1-9]\d?)%|[1-9]\d*[KMGT]?)$/;
 export const unitName = (runId) => `lab-images-${runId}.scope`;
 export const telemetryUnitName = (runId) => `lab-images-${runId}-thermal.scope`;
 export const supervisorUnitName = (runId) => `lab-images-${runId}-supervisor.scope`;
-// A run's scopes, in the order the release gate proves them settled. The remote script starts this
+// The lock guardian's scope (scripts/lab-guardian.sh): a second holder of both locks, which starts
+// this program.
+export const guardianUnitName = (runId) => `lab-images-${runId}-guardian.scope`;
+// A run's scopes, in the order the release gate proves them settled. The guardian starts this
 // program in the first. Every process of the other two starts there and moves into its own scope
 // before anything else runs in it, so once the first is settled nothing can join the others.
 export const runUnits = (runId) => [supervisorUnitName(runId), telemetryUnitName(runId), unitName(runId)];
+// The same, with the guardian's scope first, for a gate run outside it (the remote script's): every
+// process of the run starts in the guardian's scope, so once it is settled nothing can start the
+// supervisor's. The guardian's own gate cannot include the scope it runs in.
+export const runUnitsWithGuardian = (runId) => [guardianUnitName(runId), ...runUnits(runId)];
 export const SETTLE_EXIT = Object.freeze({SETTLED: 0, UNSETTLED: 1});
 // The reader's scope: one node process and the owner's `sensors`.
 export const TELEMETRY_LIMITS = Object.freeze({cpuQuotaPercent: 50, memoryMax: '256M', tasksMax: 32});
@@ -95,13 +114,23 @@ export const TIMERS = Object.freeze({
   sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
 });
 
-// The sources that answered at admission are the run's expected telemetry.
-export function expectedTelemetry(reading) {
-  const expected = {};
+// The sources a run must keep seeing: every source the owner reported on any read of its admission,
+// the final one included. A part that answered from one source and then from another, or answered
+// and then did not, is a change; a part answering for the first time is added. Answers {seen,
+// changed}, `changed` naming the first change or null. Only the source strings the owner reports are
+// compared: thresholds and the hold stay the owner's.
+export function noteSources(seen, reading) {
+  const next = {...seen};
   for (const part of PARTS) {
-    if (Number.isFinite(reading?.[`${part}Celsius`])) expected[part] = reading[`${part}Source`];
+    const source = reading?.[`${part}Source`];
+    if (Number.isFinite(reading?.[`${part}Celsius`])) {
+      if (next[part] !== undefined && next[part] !== source) return {seen: next, changed: `${part}: ${source} answered instead of ${next[part]}`};
+      next[part] = source;
+    } else if (next[part] !== undefined) {
+      return {seen: next, changed: `${part}: no reading from ${next[part]}`};
+    }
   }
-  return expected;
+  return {seen: next, changed: null};
 }
 
 // Whether one reading stops the run. The owner's hold stops it. So does a reading in which an
@@ -237,7 +266,8 @@ function askSystemd(unit) {
 }
 
 // A cgroup the gate may read and kill: a plain absolute path that ends in the unit's own name.
-const cgroupPathOf = (unit, path) => typeof path === 'string' && /^\/[A-Za-z0-9_.@\/-]+$/.test(path) && !path.split('/').includes('..')
+// Whether `path` can be `unit`'s own cgroup: the one rule for which cgroup the gate may judge and kill.
+export const cgroupPathOf = (unit, path) => typeof path === 'string' && /^\/[A-Za-z0-9_.@\/-]+$/.test(path) && !path.split('/').includes('..')
   && path.split('/').at(-1) === unit;
 
 // The release gate's judgement of one unit. Systemd says where the unit's cgroup is, or that the unit
@@ -272,11 +302,12 @@ export function judgeUnit({unit, recorded = null, answer, stateOf}) {
     cgroups, notes, kill: paths.filter((path) => cgroupPathOf(unit, path) && !SETTLED.has(cgroups[path]))};
 }
 
-// One pass of the release gate over a run's scopes, in runUnits order. Kills what is not settled.
-// Answers {settled, units}: settled only when every unit is.
-export function settleRun({runId, recorded = {}, ask = askSystemd, stateOf, kill}) {
+// One pass of the release gate over a run's scopes, in runUnits order (runUnitsWithGuardian order
+// with `guardian`). Kills what is not settled. Answers {settled, units}: settled only when every unit is.
+export function settleRun({runId, guardian = false, recorded = {}, ask = askSystemd, stateOf, kill}) {
   const units = [];
-  for (const unit of runUnits(runId)) units.push(judgeUnit({unit, recorded: recorded[unit] ?? null, answer: ask(unit), stateOf}));
+  const order = guardian ? runUnitsWithGuardian(runId) : runUnits(runId);
+  for (const unit of order) units.push(judgeUnit({unit, recorded: recorded[unit] ?? null, answer: ask(unit), stateOf}));
   for (const each of units) for (const path of each.kill) kill(path);
   return {settled: units.every((each) => each.state === 'settled'), units};
 }
@@ -287,7 +318,7 @@ export function parseScopeRecord(text) {
   const recorded = {};
   for (const line of String(text).split('\n')) {
     if (!line) continue;
-    const match = /^(lab-images-[a-f0-9]{12}(?:-thermal|-supervisor)?\.scope) (\S+)$/.exec(line);
+    const match = /^(lab-images-[a-f0-9]{12}(?:-thermal|-supervisor|-guardian)?\.scope) (\S+)$/.exec(line);
     if (!match) return {ok: false, detail: `unreadable scope record line: ${line.slice(0, 120)}`};
     if (match[2] !== '-') recorded[match[1]] = match[2];
   }
@@ -411,31 +442,43 @@ export function readThroughReader(channel) {
 
 // Admission through the reader. The owner may wait between its reads (a hold); the reader reports
 // each read and each wait, and the deadline runs from the last report. A read must answer within
-// `readTimeoutMs`, and an announced wait of `ms` must end within `ms + readTimeoutMs`. Answers
-// {ok, outcome, reading?, reason?}; it never throws.
+// `readTimeoutMs`, and an announced wait of `ms` must end within `ms + readTimeoutMs`. Every reading
+// the reader reports, and the owner's final one, goes through noteSources: the first change of a
+// source refuses at once (`telemetry-changed`), without waiting for the owner's answer. Answers
+// {ok, outcome, reading?, reason?, expected}, `expected` being every source seen; it never throws.
 export function admitThroughReader(channel, {readTimeoutMs = READ_TIMEOUT_MS, onEvent = () => {}, timers = TIMERS} = {}) {
   return new Promise((resolveIt) => {
     let timer = null;
     let settled = false;
+    let seen = {};
     const finish = (result) => {
       if (settled) return;
       settled = true;
       timers.clearTimeout(timer);
       channel.listen(null);
-      resolveIt(result);
+      resolveIt({...result, expected: seen});
     };
     const arm = (ms, what) => {
       timers.clearTimeout(timer);
       timer = timers.setTimeout(() => finish({ok: false, outcome: 'telemetry-timeout', reason: `no ${what} within ${ms} ms`}), ms);
     };
+    // Whether the reading keeps every source seen so far; a change ends admission.
+    const kept = (reading) => {
+      const noted = noteSources(seen, reading);
+      seen = noted.seen;
+      if (noted.changed) finish({ok: false, outcome: 'telemetry-changed', reason: noted.changed, reading});
+      return !noted.changed;
+    };
     channel.listen((message) => {
       onEvent(message);
-      if (message.t === 'read') arm(readTimeoutMs, 'decision after a reading');
-      else if (message.t === 'sleep') {
+      if (message.t === 'read') {
+        if (kept(message.reading)) arm(readTimeoutMs, 'decision after a reading');
+      } else if (message.t === 'sleep') {
         if (Number.isFinite(message.ms) && message.ms >= 0) arm(message.ms + readTimeoutMs, `reading after the owner's wait of ${message.ms} ms`);
         else finish({ok: false, outcome: 'telemetry-error', reason: `unusable wait: ${JSON.stringify(message.ms)}`});
-      } else if (message.t === 'admission') finish({ok: message.ok === true, outcome: message.outcome, reading: message.reading});
-      else if (message.t === 'error') finish({ok: false, outcome: 'telemetry-error', reason: message.message});
+      } else if (message.t === 'admission') {
+        if (kept(message.reading)) finish({ok: message.ok === true, outcome: message.outcome, reading: message.reading});
+      } else if (message.t === 'error') finish({ok: false, outcome: 'telemetry-error', reason: message.message});
     });
     arm(readTimeoutMs, 'reading');
     channel.send('admit');
@@ -589,23 +632,31 @@ async function runThermalReader(argv) {
 
 // The release gate (`--settle`): one pass of settleRun over the run's scopes. Exits 0 only when every
 // scope is proven empty or gone, and records that as a `settled` fact. Otherwise it kills what it can
-// and exits 1; with `--report` it records what it found as an `unsettled` fact. The remote script
-// runs it until it exits 0, and holds both locks until then.
+// and exits 1; with `--report` it records what it found as an `unsettled` fact. Each holder of the
+// locks (the guardian, then the remote script with `--guardian <record>`, which proves the guardian's
+// scope first) runs it until it exits 0, and holds both locks until then.
 function runSettle(argv) {
-  const options = {runId: null, scopes: null, evidence: null, report: false};
+  const options = {runId: null, scopes: null, evidence: null, guardian: null, report: false};
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--report') options.report = true;
-    else if (['--run-id', '--scopes', '--evidence'].includes(arg) && index + 1 < argv.length) {
-      options[{'--run-id': 'runId', '--scopes': 'scopes', '--evidence': 'evidence'}[arg]] = argv[index += 1];
+    else if (['--run-id', '--scopes', '--evidence', '--guardian'].includes(arg) && index + 1 < argv.length) {
+      options[{'--run-id': 'runId', '--scopes': 'scopes', '--evidence': 'evidence', '--guardian': 'guardian'}[arg]] = argv[index += 1];
     } else return SUPERVISOR_EXIT.USAGE;
   }
   if (!RUN_ID.test(options.runId ?? '') || !options.scopes || !options.evidence) return SUPERVISOR_EXIT.USAGE;
-  let record;
-  try { record = parseScopeRecord(readText(options.scopes)); } catch (error) {
-    record = error?.code === 'ENOENT' ? {ok: true, recorded: {}} : {ok: false, detail: `cannot read the scope record: ${error?.code ?? error}`};
-  }
-  const result = settleRun({runId: options.runId, recorded: record.ok ? record.recorded : {},
+  // The supervisor's record of its scopes and, with --guardian, the remote script's record of the
+  // guardian's verified scope. A record that is absent names nothing; one that cannot be read is
+  // unknown.
+  const readRecord = (path) => {
+    try { return parseScopeRecord(readText(path)); } catch (error) {
+      return error?.code === 'ENOENT' ? {ok: true, recorded: {}} : {ok: false, detail: `cannot read the scope record ${path}: ${error?.code ?? error}`};
+    }
+  };
+  const records = [readRecord(options.scopes), ...(options.guardian ? [readRecord(options.guardian)] : [])];
+  const unreadable = records.find((each) => !each.ok);
+  const record = unreadable ?? {ok: true, recorded: Object.assign({}, ...records.map((each) => each.recorded))};
+  const result = settleRun({runId: options.runId, guardian: Boolean(options.guardian), recorded: record.ok ? record.recorded : {},
     stateOf: (path) => readScopeState(join('/sys/fs/cgroup', path)), kill: (path) => killCgroup(join('/sys/fs/cgroup', path))});
   const settled = result.settled && record.ok;
   if (settled || options.report) {
@@ -685,10 +736,11 @@ async function main(argv) {
     }}),
     aborted.then(({reason, detail}) => ({ok: false, outcome: reason, reason: detail})),
   ]);
+  // The run's expected telemetry: every source the owner reported on any read of the admission.
+  const expected = admission.expected ?? {};
   record({t: 'supervision', phase: 'admission', unit, outcome: admission.outcome, reading: compactReading(admission.reading),
-    ...(admission.reason ? {reason: admission.reason} : {}), simulated: Boolean(options.sysRoot), pid: process.pid,
+    ...(admission.reason ? {reason: admission.reason} : {}), expected, simulated: Boolean(options.sysRoot), pid: process.pid,
     readerPid: telemetry.child.pid});
-  const expected = expectedTelemetry(admission.reading);
   if (!admission.ok || Object.keys(expected).length === 0) {
     return refuse(SUPERVISOR_EXIT.ADMISSION_REFUSED,
       {reason: `thermal admission refused: ${admission.outcome} (${admission.reason ?? admission.reading?.reason ?? 'no reading'})`}, [telemetry]);

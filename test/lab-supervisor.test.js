@@ -15,16 +15,17 @@ import {
   createTelemetryChannel,
   emptyScope,
   expectedMemoryMaxBytes,
-  expectedTelemetry,
   exitCodeOf,
   judgeReading,
   judgeUnit,
+  noteSources,
   parseScopeRecord,
   parseSupervisorArgs,
   parseUnitShow,
   readScopeState,
   readThroughReader,
   runUnits,
+  runUnitsWithGuardian,
   scopeStateText,
   settleRun,
   superviseRun,
@@ -74,12 +75,6 @@ function supervise({read, scope = fakeScope(), helpers = [], wallMs = 60_000, in
   const run = superviseRun({read, expected: EXPECTED, scope, helpers, record: (fact) => records.push(fact), wallMs, intervalMs, emptyTimeoutMs, readTimeoutMs});
   return {run, scope, records};
 }
-
-test('the sources that answered at admission are the run\'s expected telemetry', () => {
-  assert.deepEqual(expectedTelemetry(reading()), {cpu: CPU, nvme: NVME});
-  assert.deepEqual(expectedTelemetry(reading({nvmeCelsius: null, nvmeSource: 'unmeasured'})), {cpu: CPU});
-  assert.deepEqual(expectedTelemetry({state: 'unmeasurable', cpuCelsius: null, nvmeCelsius: null}), {});
-});
 
 test('a reading stops the run on the owner\'s hold, and on a lost, invalid or replaced expected source', () => {
   assert.equal(judgeReading(reading(), EXPECTED), null);
@@ -277,7 +272,7 @@ test('admission goes through the reader, and a read or a wait of the owner\'s th
   const admitted = {t: 'admission', ok: true, outcome: 'headroom-ok', reading: reading()};
   const admit = (answers) => admitThroughReader(scriptedReader(answers).channel, {readTimeoutMs: 40});
   assert.deepEqual(await admit({admit: [[0, {t: 'read', reading: reading()}], [1, admitted]]}),
-    {ok: true, outcome: 'headroom-ok', reading: reading()});
+    {ok: true, outcome: 'headroom-ok', reading: reading(), expected: EXPECTED});
   // The owner waits out a hold: the wait is announced, and the deadline runs from it.
   assert.equal((await admit({admit: [[0, {t: 'read', reading: hot}], [1, {t: 'sleep', ms: 60}], [70, {t: 'read', reading: reading()}], [71, admitted]]})).ok, true);
   const hung = await admit({admit: []});
@@ -287,10 +282,68 @@ test('admission goes through the reader, and a read or a wait of the owner\'s th
   const stalled = await admit({admit: [[0, {t: 'read', reading: reading()}]]});
   assert.deepEqual([stalled.ok, stalled.reason], [false, 'no decision after a reading within 40 ms']);
   assert.deepEqual(await admit({admit: [[0, {t: 'error', message: 'cannot load the thermal owner'}]]}),
-    {ok: false, outcome: 'telemetry-error', reason: 'cannot load the thermal owner'});
+    {ok: false, outcome: 'telemetry-error', reason: 'cannot load the thermal owner', expected: {}});
   assert.equal((await admit({admit: [[0, {t: 'sleep', ms: -1}]]})).outcome, 'telemetry-error');
   assert.deepEqual(await admit({admit: [[0, {t: 'admission', ok: false, outcome: 'headroom-skipped', reading: {state: 'skipped'}}]]}),
-    {ok: false, outcome: 'headroom-skipped', reading: {state: 'skipped'}});
+    {ok: false, outcome: 'headroom-skipped', reading: {state: 'skipped'}, expected: {}});
+});
+
+const ZONE = 'thermal_zone:x86_pkg_temp';
+const NO_NVME = {nvmeCelsius: null, nvmeSource: 'unmeasured'};
+const NO_CPU = {cpuCelsius: null, cpuSource: 'unmeasured'};
+
+test('every source the owner reported must keep answering from that source; a source answering for the first time is added', () => {
+  assert.deepEqual(noteSources({}, reading()), {seen: EXPECTED, changed: null});
+  assert.deepEqual(noteSources({}, reading(NO_NVME)), {seen: {cpu: CPU}, changed: null}, 'never seen stays absent');
+  assert.deepEqual(noteSources({}, {state: 'unmeasurable', cpuCelsius: null, nvmeCelsius: null}), {seen: {}, changed: null});
+  assert.deepEqual(noteSources({cpu: CPU}, reading()), {seen: EXPECTED, changed: null}, 'a source that appears is added');
+  assert.deepEqual(noteSources(EXPECTED, reading({cpuCelsius: 81})), {seen: EXPECTED, changed: null}, 'a temperature may change');
+  assert.equal(noteSources(EXPECTED, reading(NO_CPU)).changed, `cpu: no reading from ${CPU}`);
+  assert.equal(noteSources(EXPECTED, reading(NO_NVME)).changed, `nvme: no reading from ${NVME}`);
+  assert.equal(noteSources(EXPECTED, reading({cpuCelsius: 40, cpuSource: ZONE})).changed, `cpu: ${ZONE} answered instead of ${CPU}`);
+  assert.equal(noteSources(EXPECTED, reading({cpuCelsius: Number.NaN})).changed, `cpu: no reading from ${CPU}`, 'an invalid value is no reading');
+  assert.equal(noteSources(EXPECTED, null).changed, `cpu: no reading from ${CPU}`);
+  const before = {cpu: CPU};
+  noteSources(before, reading());
+  assert.deepEqual(before, {cpu: CPU}, 'the seen sources passed in are not changed');
+});
+
+// The lab proof's admission cases A1-A6, as the reader reports them: each read of the owner, its
+// waits, and its final answer. The owner's own answer is the same as the real owner's would be.
+test('admission refuses at the first change of a reported source, on any read or the final one, and expects every source seen', async () => {
+  const admit = (events) => admitThroughReader(scriptedReader({admit: events.map((message, index) => [index, message])}).channel, {readTimeoutMs: 1000});
+  const hold = (overrides) => reading({state: 'hold', reason: 'hold', ...overrides});
+  const read = (value) => ({t: 'read', reading: value});
+  const wait = {t: 'sleep', ms: 5};
+  const answer = (value) => ({t: 'admission', ok: true, outcome: 'headroom-ok', reading: value});
+  // A1: CPU hot with NVMe, then the CPU is gone and the owner would admit on the NVMe alone.
+  const a1 = await admit([read(hold({cpuCelsius: 80})), wait, read(reading(NO_CPU)), answer(reading(NO_CPU))]);
+  assert.deepEqual([a1.ok, a1.outcome, a1.reason, a1.expected], [false, 'telemetry-changed', `cpu: no reading from ${CPU}`, EXPECTED]);
+  // A2: NVMe hot with the CPU, then the NVMe is gone.
+  const a2 = await admit([read(hold({nvmeCelsius: 79})), wait, read(reading(NO_NVME)), answer(reading(NO_NVME))]);
+  assert.deepEqual([a2.ok, a2.outcome, a2.reason], [false, 'telemetry-changed', `nvme: no reading from ${NVME}`]);
+  // A3: the hot package sensor is still there, but a cooler source the owner prefers answers instead.
+  const zone = reading({cpuCelsius: 40, cpuSource: ZONE});
+  const a3 = await admit([read(hold({cpuCelsius: 80})), wait, read(zone), answer(zone)]);
+  assert.deepEqual([a3.ok, a3.outcome, a3.reason], [false, 'telemetry-changed', `cpu: ${ZONE} answered instead of ${CPU}`]);
+  // A4: a cooldown on the same sources is admitted, expecting both.
+  const a4 = await admit([read(hold({cpuCelsius: 80})), wait, read(reading()), answer(reading())]);
+  assert.deepEqual([a4.ok, a4.outcome, a4.expected], [true, 'headroom-ok', EXPECTED]);
+  // A5: a host with the CPU alone is admitted, expecting the CPU alone.
+  const a5 = await admit([read(reading(NO_NVME)), answer(reading(NO_NVME))]);
+  assert.deepEqual([a5.ok, a5.expected], [true, {cpu: CPU}]);
+  // A6: an NVMe that appears during the hold and is gone by the final reading.
+  const a6 = await admit([read(hold({cpuCelsius: 80, ...NO_NVME})), wait, read(hold({cpuCelsius: 80})), wait, read(reading(NO_NVME)), answer(reading(NO_NVME))]);
+  assert.deepEqual([a6.ok, a6.outcome, a6.reason], [false, 'telemetry-changed', `nvme: no reading from ${NVME}`]);
+  // An NVMe that appears and stays is expected.
+  const stays = await admit([read(hold({cpuCelsius: 80, ...NO_NVME})), wait, read(reading()), answer(reading())]);
+  assert.deepEqual([stays.ok, stays.expected], [true, EXPECTED]);
+  // The final reading is checked too, even when no read reported it.
+  const last = await admit([read(reading()), answer(reading(NO_NVME))]);
+  assert.deepEqual([last.ok, last.outcome], [false, 'telemetry-changed']);
+  // The change refuses at once: the owner's answer is not awaited.
+  const early = await admit([read(hold({cpuCelsius: 80})), wait, read(reading(NO_CPU))]);
+  assert.deepEqual([early.ok, early.outcome], [false, 'telemetry-changed']);
 });
 
 test('a reading through the reader, and the reader\'s lines split anywhere', async () => {
@@ -384,10 +437,33 @@ test('one pass of the release gate asks for the supervisor\'s scope first, kills
   assert.equal(pass().settled, false, 'a supervisor scope systemd cannot answer for proves nothing about the others');
 });
 
+test('the script\'s gate proves the guardian\'s scope first, then the supervisor\'s, and kills a guardian scope that is not settled', () => {
+  const GUARDIAN_UNIT = `lab-images-${RUN}-guardian.scope`;
+  assert.deepEqual(runUnitsWithGuardian(RUN), [GUARDIAN_UNIT, SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT]);
+  assert.deepEqual(runUnits(RUN), [SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT], 'the guardian\'s own gate does not include the scope it runs in');
+  const asked = [];
+  const killed = [];
+  const answers = {[GUARDIAN_UNIT]: notFound, [SUPERVISOR_UNIT]: notFound, [THERMAL_UNIT]: notFound, [RUN_UNIT]: notFound};
+  const states = {[cgroupFor(GUARDIAN_UNIT)]: 'populated'};
+  const pass = (guardian) => settleRun({runId: RUN, guardian, recorded: {[GUARDIAN_UNIT]: cgroupFor(GUARDIAN_UNIT)},
+    ask: (unit) => { asked.push(unit); return answers[unit]; }, stateOf: (path) => states[path] ?? 'unknown', kill: (path) => killed.push(path)});
+  const first = pass(true);
+  assert.deepEqual(asked, runUnitsWithGuardian(RUN));
+  assert.deepEqual([first.settled, first.units[0].state, killed], [false, 'populated', [cgroupFor(GUARDIAN_UNIT)]],
+    'a launch left in the guardian\'s scope is killed before the locks can go');
+  states[cgroupFor(GUARDIAN_UNIT)] = 'gone';
+  assert.equal(pass(true).settled, true);
+  asked.length = 0;
+  assert.equal(pass(false).settled, true);
+  assert.deepEqual(asked, runUnits(RUN));
+});
+
 test('the scope record names each scope once it is verified', () => {
   const text = scopeStateText([{unit: SUPERVISOR_UNIT, cgroup: cgroupFor(SUPERVISOR_UNIT)}, {unit: RUN_UNIT, cgroup: null}]);
   assert.equal(text, `${SUPERVISOR_UNIT} ${cgroupFor(SUPERVISOR_UNIT)}\n${RUN_UNIT} -\n`);
   assert.deepEqual(parseScopeRecord(text), {ok: true, recorded: {[SUPERVISOR_UNIT]: cgroupFor(SUPERVISOR_UNIT)}});
   assert.equal(parseScopeRecord('lab-images-0123456789ab.scope /x y\n').ok, false);
   assert.equal(parseScopeRecord('other.scope /x\n').ok, false);
+  assert.deepEqual(parseScopeRecord(`lab-images-${RUN}-guardian.scope /g/lab-images-${RUN}-guardian.scope\n`),
+    {ok: true, recorded: {[`lab-images-${RUN}-guardian.scope`]: `/g/lab-images-${RUN}-guardian.scope`}});
 });

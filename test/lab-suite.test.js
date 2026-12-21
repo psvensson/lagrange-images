@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
 import {readdir} from 'node:fs/promises';
 import {gunzipSync} from 'node:zlib';
 import {
@@ -23,7 +24,7 @@ import {
 import labSuiteReporter from '../scripts/lab-suite-reporter.mjs';
 import {LANE_FLAGS, parseCommand} from '../scripts/lab-suite-worker.mjs';
 import {createFrameReader} from '../scripts/lab-session.mjs';
-import {SUPERVISOR_EXIT} from '../scripts/lab-supervisor.mjs';
+import {GUARDIAN_EXIT, SUPERVISOR_EXIT} from '../scripts/lab-supervisor.mjs';
 
 // The lab fan-out (scripts/lab-suite.mjs). These proofs cover its pure parts: which files node
 // would run, which workers qualify, how files are shared out, the program a worker runs, how the
@@ -182,14 +183,15 @@ test('the simulation replays the dispatch rules: every job runs once, and finish
 
 const REMOTE = Object.freeze({
   dir: '~/lab/lagrange-images', nodeBinDir: '/home/peter/.nvm/versions/node/v22/bin',
-  driverSource: "console.log('driver');\n", sessionSource: "console.log('session');\n", supervisorSource: "console.log('supervisor');\n", thermalOwnerSource: "console.log('owner');\n",
+  driverSource: "console.log('driver');\n", sessionSource: "console.log('session');\n", supervisorSource: "console.log('supervisor');\n",
+  guardianSource: "echo guardian\n", thermalOwnerSource: "console.log('owner');\n",
   runId: '0123456789ab', limits: {cpuQuotaPercent: 300, memoryMax: '50%', tasksMax: 4096}, wallSeconds: 1920,
   holder: {agent: 'claude:idhw', controller: 'workstation', purpose: 'test:fast', sha: 'f'.repeat(40), expectedMinutes: 3},
 });
 
 // The packed sources in a rendered program, unpacked as the worker unpacks them.
 function unpackedSources(script) {
-  return Object.fromEntries([...script.matchAll(/unpack (\.lab\/[a-z-]+\.mjs) '([A-Za-z0-9+/=]+)'/g)]
+  return Object.fromEntries([...script.matchAll(/unpack (\.lab\/[a-z-]+\.(?:mjs|sh)) '([A-Za-z0-9+/=]+)'/g)]
     .map(([, path, packed]) => [path, gunzipSync(Buffer.from(packed, 'base64')).toString('utf8')]));
 }
 
@@ -199,32 +201,74 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   assert.match(script, /DIR="\$HOME"\/'lab\/lagrange-images'/, 'a home-relative directory expands on the worker');
   const machine = script.indexOf('flock -w 600 8');
   const checkout = script.indexOf('flock -w 900 9');
-  const supervisor = script.indexOf('.lab/supervisor.mjs --run-id');
-  const gate = script.indexOf('.lab/supervisor.mjs --settle');
-  assert.ok(machine > 0 && machine < checkout && checkout < supervisor && supervisor < gate,
-    'the machine lock comes first, the checkout lock inside it, and the release gate after the supervisor');
+  const guardian = script.indexOf('--unit="lab-images-$RUN-guardian.scope"');
+  const verify = script.indexOf('bash .lab/guardian.sh --verify');
+  const go = script.indexOf('go=%s:%s');
+  const wait = script.indexOf('do wait "$GPID"; done');
+  const gate = script.lastIndexOf('\nsettle\n');
+  assert.ok(machine > 0 && machine < checkout && checkout < guardian && guardian < verify && verify < go && go < wait && wait < gate,
+    'the machine lock comes first, the checkout lock inside it, then the guardian, proven ready before it may go, and the release gate after it');
   assert.match(script, /exec 8>"\$LAB_LOCK_DIR\/machine\.lock"/);
   assert.match(script, /\$\{LAB_LOCK_DIR:=\$HOME\/\.lab\}/, 'the shared lock directory of the Lagrange convention');
   assert.match(script, /exit 98/, 'a busy machine exits 98, as the convention says');
   assert.match(script, /"project":"lagrange-images"/);
-  assert.match(script, /'claude:idhw' 'workstation' 'test:fast' 'f{40}' "\$\(date -u \+%Y-%m-%dT%H:%M:%SZ\)" 3 \$\$ > "\$LAB_LOCK_DIR\/machine\.holder\.json"/);
-  assert.match(script, /trap 'rm -f "\$LAB_LOCK_DIR\/machine\.holder\.json"' EXIT/);
+  assert.match(script, /'claude:idhw' 'workstation' 'test:fast' 'f{40}' "\$\(date -u \+%Y-%m-%dT%H:%M:%SZ\)" 3 \$\$\)\n/);
+  assert.match(script, /\nprintf '%s\\n' "\$HOLDER" > "\$LAB_LOCK_DIR\/\.machine\.holder\.\$\$\.tmp" && mv -f "\$LAB_LOCK_DIR\/\.machine\.holder\.\$\$\.tmp" "\$LAB_LOCK_DIR\/machine\.holder\.json"\n/,
+    'the holder record is replaced whole');
+  assert.match(script, /trap '\[ "\$\(cat "\$LAB_LOCK_DIR\/machine\.holder\.json" 2>\/dev\/null\)" = "\$HOLDER" \] && rm -f "\$LAB_LOCK_DIR\/machine\.holder\.json"' EXIT/,
+    'the record goes only while it is still this script\'s');
+  assert.match(script, /\nprintf '%s\\n' "\$HOLDER" > "\.lab\/runs\/\$RUN\.holder"\n/, 'the guardian is told which record is this run\'s');
   assert.match(script, /\.lab\/owner/, 'a non-empty directory without the owner marker is refused, never cleaned');
   assert.deepEqual(unpackedSources(script), {
-    '.lab/driver.mjs': REMOTE.driverSource, '.lab/lab-session.mjs': REMOTE.sessionSource, '.lab/supervisor.mjs': REMOTE.supervisorSource, '.lab/thermal-owner.mjs': REMOTE.thermalOwnerSource,
+    '.lab/driver.mjs': REMOTE.driverSource, '.lab/lab-session.mjs': REMOTE.sessionSource, '.lab/supervisor.mjs': REMOTE.supervisorSource,
+    '.lab/guardian.sh': REMOTE.guardianSource, '.lab/thermal-owner.mjs': REMOTE.thermalOwnerSource,
   });
-  assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-supervisor\.scope" -- "\$NODE" \.lab\/supervisor\.mjs --run-id "\$RUN" --cpu-quota 300 --memory-max 50% --tasks-max 4096 --wall-seconds 1920 --page-size "\$PAGE" --evidence "\.lab\/runs\/\$RUN\.jsonl" --scopes "\.lab\/runs\/\$RUN\.scopes"\n/,
-    'the supervisor runs in its own scope, so everything it starts is in a scope the gate knows by name');
+  // The guardian: its own scope and session, the supervisor's command after it, the session's input.
+  assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-guardian\.scope" -- setsid bash \.lab\/guardian\.sh "\$RUN" \$\$ "\$NODE" -- "\$NODE" \.lab\/supervisor\.mjs --run-id "\$RUN" --cpu-quota 300 --memory-max 50% --tasks-max 4096 --wall-seconds 1920 --page-size "\$PAGE" --evidence "\.lab\/runs\/\$RUN\.jsonl" --scopes "\.lab\/runs\/\$RUN\.scopes" <&0 &\nGPID=\$!\n/,
+    'the guardian runs in its own scope and session and gets the session\'s input');
+  assert.doesNotMatch(script, /--unit="lab-images-\$RUN-supervisor\.scope"/, 'only the guardian starts the supervisor');
+  // Not ready in 10 s, or gone: the launcher is fenced, the gate runs, and the run is refused.
+  assert.match(script, /\nREADY_BY=\$\(\(SECONDS \+ 10\)\)\nuntil PROOF=\$\(bash \.lab\/guardian\.sh --verify "\$RUN" "\$GPID" "\$LAB_LOCK_DIR\/machine\.lock" "\$DIR\/\.lab\/lock" \$\$ <\/dev\/null 2>&1\); do\n  if ! kill -0 "\$GPID" 2>\/dev\/null \|\| \[ \$SECONDS -ge \$READY_BY \]; then\n.*\n    kill -KILL "\$GPID" 2>\/dev\/null\n.*\n    settle\n    exit 72\n  fi\n  sleep 0\.1\ndone\n/);
+  assert.equal(GUARDIAN_EXIT.NOT_READY, 72);
+  assert.match(script, /\nprintf 'lab-images-%s-guardian\.scope %s\\n' "\$RUN" "\$\{PROOF#\* \}" > "\$GUARD\.tmp" && mv -f "\$GUARD\.tmp" "\$GUARD"\n/,
+    'the gate is told the guardian\'s verified cgroup');
+  // A guardian that left without its done record was lost: the gate stops and settles the run.
+  assert.match(script, /\nwhile kill -0 "\$GPID" 2>\/dev\/null; do wait "\$GPID"; done\nif \[ ! -s "\.lab\/runs\/\$RUN\.guardian-done" \]; then\n.*guardian-lost.*\n  settle\n  exit 78\nfi\nsettle\nCODE=\$\(sed -n 's\/\^code=\/\/p' "\.lab\/runs\/\$RUN\.guardian-done"\)\nexit "\$\{CODE:-78\}"\n$/);
+  assert.equal(GUARDIAN_EXIT.LOST, 78);
   assert.doesNotMatch(script, /--sys-root/, 'a real run reads the machine\'s own sensors');
   assert.doesNotMatch(script, /exec node/, 'the script outlives the supervisor, to empty the scope before the locks go');
   assert.match(script, /trap ':' HUP INT TERM/);
-  // The release gate: the locks go only when the gate exits 0, and nothing else ends the loop.
-  assert.match(script, /\nwhile :; do\n  REPORT=\n  \[ \$\(\(TRIES % 30\)\) -eq 1 \] && REPORT=--report\n  "\$NODE" \.lab\/supervisor\.mjs --settle --run-id "\$RUN" --scopes "\.lab\/runs\/\$RUN\.scopes" --evidence "\.lab\/runs\/\$RUN\.jsonl" \$REPORT <\/dev\/null 2>\/dev\/null && break\n  TRIES=\$\(\(TRIES \+ 1\)\)\n  sleep 1\ndone\nexit \$CODE\n$/);
+  // The release gate: the locks go only when the gate exits 0, and nothing else ends the loop. It
+  // proves the guardian's scope first.
+  assert.match(script, /\nsettle\(\) \{\n  TRIES=0\n  while :; do\n    REPORT=\n    \[ \$\(\(TRIES % 30\)\) -eq 1 \] && REPORT=--report\n    "\$NODE" \.lab\/supervisor\.mjs --settle --run-id "\$RUN" --scopes "\.lab\/runs\/\$RUN\.scopes" --guardian "\$GUARD" --evidence "\.lab\/runs\/\$RUN\.jsonl" \$REPORT <\/dev\/null 2>\/dev\/null && break\n    TRIES=\$\(\(TRIES \+ 1\)\)\n    sleep 1\n  done\n\}\n/);
   assert.equal((script.match(/\bbreak\b/g) ?? []).length, 1, 'one way out of the gate');
+  assert.equal((script.match(/\n *settle\n/g) ?? []).length, 3, 'the gate runs on every way out once anything may have started');
   assert.doesNotMatch(script, /\bfind \/sys|cgroup\.events|cgroup\.kill/, 'the script itself never looks a scope up or judges it');
   const preflight = script.indexOf('getconf PAGESIZE');
-  assert.ok(preflight > 0 && preflight < supervisor, 'node and the page size are checked before anything starts');
-  assert.match(renderRemoteScript({...REMOTE, thermalSimulation: {sysRoot: '/tmp/proof/sys'}}), /--sys-root '\/tmp\/proof\/sys'\n/);
+  assert.ok(preflight > 0 && preflight < guardian, 'node and the page size are checked before anything starts');
+  assert.match(script, /\nfor used in "\.lab\/runs\/\$RUN"\.\*; do \[ ! -e "\$used" \] \|\| \{ emit .*; exit 70; \}; done\n/, 'a run id used before is refused');
+  assert.match(renderRemoteScript({...REMOTE, thermalSimulation: {sysRoot: '/tmp/proof/sys'}}), /--sys-root '\/tmp\/proof\/sys' <&0 &\n/);
+});
+
+// The guardian itself is proved on a lab host (scripts/lab-supervisor-proof.mjs). Here: it parses,
+// and its order of work holds.
+test('the lock guardian is valid bash: proven ready from outside, it starts the supervisor only on the go naming it, and runs the gate before it leaves', () => {
+  const guardian = readFileSync(new URL('../scripts/lab-guardian.sh', import.meta.url), 'utf8');
+  execFileSync('bash', ['-n'], {input: guardian});
+  assert.match(guardian, /\ntrap ':' HUP INT TERM PIPE\n/, 'a signal or a closed session does not end it');
+  // The proof the script asks for: alive as recorded, both locks held on fds 8 and 9, its own session and scope.
+  for (const check of [/alive_as "\$PID" "\$START" \|\| no/, /holds_lock "\$PID" 8 "\$MLOCK" \|\| no/, /holds_lock "\$PID" 9 "\$CLOCK" \|\| no/,
+    /\[ "\$SID" = "\$PID" \] \|\| no/, /\[ "\$SID" != "\$\(proc_field "\$SHELL_PID" 6\)" \] \|\| no/, /case "\$CG" in \*\/"\$UNIT"\) ;; \*\) no/]) {
+    assert.match(guardian, check);
+  }
+  const ready = guardian.indexOf('"$RUNS/$RUN.guardian"');
+  const go = guardian.indexOf('= "go=$ME:$ME_START" ]');
+  const supervisor = guardian.indexOf('--unit="lab-images-$RUN-supervisor.scope" -- "$@" <&0 &');
+  const gate = guardian.indexOf('"$NODE" .lab/supervisor.mjs --settle --run-id "$RUN" --scopes "$RUNS/$RUN.scopes" --evidence "$EVIDENCE" $REPORT </dev/null 2>/dev/null && break');
+  const done = guardian.indexOf('"$RUNS/$RUN.guardian-done"');
+  assert.ok(ready > 0 && ready < go && go < supervisor && supervisor < gate && gate < done, 'ready, go, supervisor, gate, done');
+  assert.doesNotMatch(guardian, /--guardian/, 'its own gate cannot include the scope it runs in');
+  assert.doesNotMatch(guardian.replace(/#.*$/gm, ''), /\bflock\b|exec [89][<>]/, 'it never re-opens or re-acquires a lock');
 });
 
 test('the worker program refuses a directory, limit, identity or holder value it could misuse', () => {
@@ -232,7 +276,7 @@ test('the worker program refuses a directory, limit, identity or holder value it
     assert.throws(() => renderRemoteScript({...REMOTE, dir}), /lab checkout directory/, dir);
   }
   assert.throws(() => renderRemoteScript({...REMOTE, nodeBinDir: '/bin; rm'}), /unusable node directory/);
-  for (const key of ['driverSource', 'sessionSource', 'supervisorSource', 'thermalOwnerSource']) {
+  for (const key of ['driverSource', 'sessionSource', 'supervisorSource', 'guardianSource', 'thermalOwnerSource']) {
     assert.throws(() => renderRemoteScript({...REMOTE, [key]: ''}), new RegExp(key));
   }
   assert.throws(() => renderRemoteScript({...REMOTE, runId: '0123456789AB'}), /runId/);
@@ -309,6 +353,16 @@ test('every file passing is not enough: the run is ok only when each worker\'s c
   assert.equal(judged([{t: 'ready'}, DONE], 0).supervision, 'unconfirmed', 'files without supervision evidence');
   // A refusal of the supervisor's is clean once the gate settled.
   assert.equal(judged([RUN_FACTS.admission, {t: 'refused', runId: '0123456789ab', reason: 'thermal admission refused'}, RUN_FACTS.settled], 73).supervision, 'clean');
+  // A guardian that was not ready: nothing of the run started, and the gate settled.
+  const guardianStarted = {t: 'guardian', runId: '0123456789ab', pid: 7, phase: 'started'};
+  assert.equal(judged([guardianStarted, {t: 'refused', reason: 'the lock guardian was not ready: fd 8 of the guardian does not hold the machine lock'},
+    RUN_FACTS.settled], GUARDIAN_EXIT.NOT_READY).supervision, 'clean');
+  // The guardian was lost before its gate settled: the script's gate stopped and settled the run, which still fails it.
+  const lostGuardian = judged([guardianStarted, ...cleanRun(DONE).slice(0, -1), {t: 'guardian-lost', runId: '0123456789ab', pid: 7}, RUN_FACTS.settled],
+    GUARDIAN_EXIT.LOST);
+  assert.deepEqual([lostGuardian.ok, lostGuardian.supervision], [false, 'failed']);
+  assert.match(lostGuardian.worker.reasons.at(-1), /lock guardian was lost before its gate settled/);
+  assert.equal(judged([...cleanRun(DONE)], GUARDIAN_EXIT.LOST).supervision, 'failed', 'exit 78 alone');
 });
 
 test('the first stop is the one the receipt keeps', () => {

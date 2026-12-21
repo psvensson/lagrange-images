@@ -213,8 +213,23 @@ file's measured time.
 machine's lock, `${LAB_LOCK_DIR:-$HOME/.lab}/machine.lock`, with a wait of 600 s, and writes its
 holder record, as the Lagrange repository's `docs/development/home-lab.md` sets out. A machine held
 for the whole wait refuses the run (exit 98), and its files go to the other workers. Inside that
-lock it takes the checkout's own lock. Then it starts `scripts/lab-supervisor.mjs` in the run's
-first scope, `lab-images-<run id>-supervisor.scope`. The supervisor:
+lock it takes the checkout's own lock.
+
+The session script is not the only holder of the two locks (bead `lagrange-images-1abv`). It starts
+the lock guardian, `scripts/lab-guardian.sh`, in its own scope, `lab-images-<run id>-guardian.scope`,
+and its own session. The guardian inherits the same two open locks; nothing re-opens or re-acquires
+either. Before anything of the run starts, the script proves the guardian ready from outside: the
+process it launched is alive, its descriptors 8 and 9 hold the machine's and the checkout's flock,
+and it leads its own session in its own scope. A guardian not proven ready within 10 s is killed
+with its launcher, the release gate runs, and the run is refused (exit 72). Only then does the
+guardian start the supervisor. If the script dies (an OOM kill, a `kill -9` of the session, its
+process group or its scope), the guardian still holds both locks, takes the holder record over, and
+removes it as the last holder. If the guardian dies, the script's own gate stops and settles the
+run before the locks go (exit 78, and the worker's supervision fails). Both holders lost at once is
+not covered.
+
+The guardian starts `scripts/lab-supervisor.mjs` in the run's first scope,
+`lab-images-<run id>-supervisor.scope`. The supervisor:
 
 - starts a thermal reader in its own scope, `lab-images-<run id>-thermal.scope`. Every read of the
   thermal owner happens there, never on the supervisor's own thread, so a read that never returns
@@ -222,8 +237,11 @@ first scope, `lab-images-<run id>-supervisor.scope`. The supervisor:
 - asks Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`), through the reader,
   for headroom. It refuses the run unless the owner answers `headroom-ok`. An unmeasurable host is
   refused too, and so is a skip. So is a read that does not answer within 5 s, or a wait of the
-  owner's that overruns its announced length by more than that. The sources that answered are the
-  run's expected sensors;
+  owner's that overruns its announced length by more than that. Every sensor source the owner
+  reports on any of its reads during admission, the final one included, must keep answering from
+  that source: a source that is lost, or replaced by another, refuses the run at once
+  (`telemetry-changed`). The sources seen are the run's expected sensors. Only the source names the
+  owner reports are compared; the thresholds stay the owner's;
 - runs the driver in its own transient systemd user scope, `lab-images-<run id>.scope`, with limits
   for the whole tree. Before the driver gets any input, it compares the kernel's values with the
   ones asked for, memory to the byte. By default the limits are CPU at one core per slot, memory at
@@ -241,21 +259,24 @@ first scope, `lab-images-<run id>-supervisor.scope`. The supervisor:
 - stops by writing each scope's `cgroup.kill`. This kills every process in it, whatever its
   session, working directory or parent. A run that ends on its own is emptied the same way.
 
-When the supervisor has exited, however it ended, the script runs the release gate
-(`lab-supervisor.mjs --settle`) until it proves all three scopes empty or gone, and only then
-releases the locks. The gate asks systemd for each unit's cgroup and also reads the cgroups the
-supervisor recorded in `.lab/runs/<run id>.scopes`. The supervisor's scope comes first: everything
-the supervisor starts begins there, so once that scope is settled nothing can join the others. A
-lookup that fails, or a cgroup that cannot be read, is unknown, and an unknown scope keeps both
-locks held. The gate reports what holds them after a second and then twice a minute. A stopped
-worker's files go back on the queue once, as a dropped worker's do.
+When the supervisor has exited, however it ended, the guardian runs the release gate
+(`lab-supervisor.mjs --settle`) until it proves all three scopes empty or gone. Then the script runs
+it again with the guardian's scope first, and only then releases the locks. The gate asks systemd
+for each unit's cgroup and also reads the cgroups recorded in `.lab/runs/<run id>.scopes` (the
+supervisor's) and `.lab/runs/<run id>.guardian-scope` (the guardian's, as the script verified it).
+The guardian's scope comes first, then the supervisor's: everything of the run starts in the one
+before, so once a scope is settled nothing can join the next, and a start the guardian left in
+flight is killed with its scope. A lookup that fails, or a cgroup that cannot be read, is unknown,
+and an unknown scope keeps both locks held. The gate reports what holds them after a second and
+then twice a minute. A stopped worker's files go back on the queue once, as a dropped worker's do.
 
 The verdict has two parts. **Coverage**: every file ran to completion somewhere. **Supervision**:
 every worker's cleanup is confirmed, which needs the gate's `settled` fact. A worker is `clean`
 when the gate settled and the supervisor, if it admitted the run, finished and emptied its scopes
 itself. It is `failed` when the supervisor could not empty them, left no finished record, or the
 gate reported scopes it could not settle. It is `unconfirmed` when the session ended without the
-gate's answer: the worker may still hold the run. Its `.lab/runs/<run id>.jsonl` says how it ended.
+gate's answer: the worker may still hold the run. A worker whose guardian was lost is `failed` even
+when the gate settled. Its `.lab/runs/<run id>.jsonl` says how it ended.
 The run is ok only when both parts are. A clean stop does not fail it: the stopped worker's files
 run elsewhere, and the receipt keeps the stop's first cause.
 
@@ -277,11 +298,13 @@ copied into this repository, and a run refuses to start without it:
 ```
 
 The supervisor's and the gate's decisions are proved in CI by `test/lab-supervisor.test.js`, and
-the verdict by `test/lab-suite.test.js`. The real scopes, the kill, the locks, the gate and the
-owner's reader are proved on a lab host by `scripts/lab-supervisor-proof.mjs`. That proof uses a
-harmless tree of sleeping processes, readings from a simulated sysfs tree (a FIFO for a read that
-never returns), and stand-ins for a failing `systemctl` and a wrong memory limit. Its mutants must
-fail it (see the file).
+the verdict and the script's shape by `test/lab-suite.test.js`. The real scopes, the kill, the locks,
+the guardian, the gate and the owner's reader are proved on a lab host by
+`scripts/lab-supervisor-proof.mjs`. That proof uses a harmless tree of sleeping processes, readings
+from a simulated sysfs tree (a FIFO for a read that never returns), stand-ins for a failing
+`systemctl`, a wrong memory limit and a guardian that is slow, fails or lacks its scope, session or
+locks, and two independent contenders, one blocked on each lock, to show that neither lock is free
+before the gate settles. Its mutants must fail it (see the file).
 
 Workers are the inventory's Linux nodes with the `runner` role that answer SSH at the start of the
 run. The controller's own machine is never used (a node whose probed boot id equals the

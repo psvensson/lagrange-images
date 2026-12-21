@@ -5,14 +5,16 @@
 //   LAB_PROOF_OWNER=<path to the owner, as .mjs> node scripts/lab-supervisor-proof.mjs
 //   LAB_PROOF_MUTANT=<name> ...      the same cases against a broken supervisor: some must fail
 //
-// Each case runs the real remote script (renderRemoteScript), the real supervisor, its thermal
-// reader, the release gate, real transient scopes and the real owner's readThermalHeadroom. What is
-// not real:
+// Each case runs the real remote script (renderRemoteScript), the real lock guardian
+// (scripts/lab-guardian.sh), the real supervisor, its thermal reader, the release gate, real
+// transient scopes and the real owner's readThermalHeadroom. What is not real:
 // - the driver is a harmless tree of sleeping processes;
 // - the readings come from a simulated sysfs tree that the case writes. A sensor file replaced by a
 //   FIFO is a read that never returns;
-// - two cases put a stand-in first on PATH: a `systemctl` that fails while a flag file exists, and
-//   a `systemd-run` that puts a different memory limit in force than the one asked for.
+// - some cases put a stand-in first on PATH: a `systemctl` that fails while a flag file exists, a
+//   `systemd-run` that puts a different memory limit in force than the one asked for, and for the
+//   guardian's startup a `systemd-run` or `setsid` that is slow, fails, or does not give the guardian
+//   its own scope, session or lock descriptors.
 // Nothing heats the machine. The machine lock the cases take lives in a temporary LAB_LOCK_DIR, so
 // the proof itself runs under the host's real lock, taken by whoever starts it.
 //
@@ -29,6 +31,15 @@
 // The proof judges a scope by its own reading: systemd's answer for the unit and the cgroup's
 // `cgroup.events`. A cgroup it cannot read counts as populated. Every process that carries the
 // case's token in its environment must be gone, whatever the scopes say.
+//
+// The guardian cases (G) kill one holder of the locks, the remote script or the guardian, and check
+// with two independent contenders, one blocked in flock on each lock from before the fault, that
+// neither lock is free until the release gate has said the run is settled, and that both are free
+// promptly after. A contender records the time it got its lock and the state of the run's cgroups at
+// that moment.
+//
+// Run ids: random, or taken in order from LAB_PROOF_RUN_IDS (comma-separated, 12 hex digits each)
+// when a containment wrapper must register each unit before it is launched.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,7 +51,8 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 import {renderRemoteScript} from './lab-suite.mjs';
-import {READ_TIMEOUT_MS, SUPERVISOR_EXIT, expectedMemoryMaxBytes, runUnits, supervisorUnitName, telemetryUnitName, unitName} from './lab-supervisor.mjs';
+import {GUARDIAN_EXIT, READ_TIMEOUT_MS, SUPERVISOR_EXIT, cgroupPathOf, expectedMemoryMaxBytes, guardianUnitName, runUnitsWithGuardian, supervisorUnitName,
+  telemetryUnitName, unitName} from './lab-supervisor.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const OWNER_PATH = process.env.LAB_PROOF_OWNER;
@@ -54,10 +66,23 @@ function which(name) {
   if (!found.startsWith('/')) throw new Error(`no ${name} on this host`);
   return found;
 }
-const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run')});
+const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run'), setsid: which('setsid'), perl: which('perl')});
 
-// The release gate, disabled: the script leaves its loop at once.
-const NO_GATE = [['  "$NODE" .lab/supervisor.mjs --settle', '  true || "$NODE" .lab/supervisor.mjs --settle']];
+// Run ids handed out in order, or random.
+const RUN_IDS = (process.env.LAB_PROOF_RUN_IDS ?? '').split(',').filter(Boolean);
+if (!RUN_IDS.every((id) => /^[a-f0-9]{12}$/.test(id))) throw new Error('LAB_PROOF_RUN_IDS must be 12-hex-digit run ids, comma-separated');
+function nextRunId() {
+  if (!process.env.LAB_PROOF_RUN_IDS) return randomBytes(6).toString('hex');
+  const id = RUN_IDS.shift();
+  if (!id) throw new Error('LAB_PROOF_RUN_IDS is used up');
+  return id;
+}
+
+// The release gate, disabled: the script's and the guardian's leave their loops at once.
+const NO_GATE = {
+  script: [['    "$NODE" .lab/supervisor.mjs --settle', '    true || "$NODE" .lab/supervisor.mjs --settle']],
+  guardian: [['  "$NODE" .lab/supervisor.mjs --settle', '  true || "$NODE" .lab/supervisor.mjs --settle']],
+};
 
 // Broken supervisors, each of which some case must catch. A mutant names exact text, which must
 // occur once.
@@ -65,15 +90,15 @@ const MUTANTS = {
   // Stop by killing the driver alone, without the gate, which would kill the scope.
   'direct-child-kill': {
     supervisor: [['    kill() { return killCgroup(dir); },', "    kill() { try { process.kill(child.pid, 'SIGKILL'); return true; } catch { return false; } },"]],
-    script: NO_GATE,
+    ...NO_GATE,
   },
   // Report every scope empty at once, and release without the gate.
   'release-before-empty': {
     supervisor: [['  const populatedAtStart = !SETTLED.has(state);', "  const populatedAtStart = !SETTLED.has(state);\n  if (populatedAtStart !== undefined) return {empty: true, state: 'empty', populatedAtStart, kills: 0, waitedMs: 0};"]],
-    script: NO_GATE,
+    ...NO_GATE,
   },
   // Release without the gate.
-  'no-release-gate': {supervisor: [], script: NO_GATE},
+  'no-release-gate': {supervisor: [], ...NO_GATE},
   // Ignore a lost expected source.
   'no-telemetry-stop': {
     supervisor: [['  if (lost.length) return {reason: STOP_REASON.TELEMETRY', '  if (false) return {reason: STOP_REASON.TELEMETRY'],
@@ -109,7 +134,7 @@ const MUTANTS = {
   },
   // Settle the run's own scope alone, as the reviewed gate did.
   'gate-run-scope-only': {
-    supervisor: [['  for (const unit of runUnits(runId)) units.push(', '  for (const unit of runUnits(runId).slice(2)) units.push(']],
+    supervisor: [['  const order = guardian ? runUnitsWithGuardian(runId) : runUnits(runId);', '  const order = (guardian ? runUnitsWithGuardian(runId) : runUnits(runId)).slice(-1);']],
     script: [],
   },
   // Take any number in memory.max as the limit asked for, as the reviewed check did.
@@ -118,6 +143,42 @@ const MUTANTS = {
       "  if (memory !== null && !/^\\d+$/.test(String(observed.memoryMax ?? '').trim())) {"]],
     script: [],
   },
+  // Admission: judge the final reading alone, as the reviewed version did.
+  'final-reading-only': {
+    supervisor: [["        if (kept(message.reading)) arm(readTimeoutMs, 'decision after a reading');", "        arm(readTimeoutMs, 'decision after a reading');"]],
+    script: [],
+  },
+  // Admission: a part that still answers is enough, whatever its source.
+  'presence-only': {
+    supervisor: [['      if (next[part] !== undefined && next[part] !== source) return', '      if (false) return']],
+    script: [],
+  },
+  // The script is the only lasting holder: the guardian lets go of both locks once it may start.
+  'shell-holds-only': {
+    supervisor: [], script: [],
+    guardian: [[`fact '"phase":"go"'`, `fact '"phase":"go"'\nexec 8>&- 9>&-`]],
+  },
+  // The guardian leaves without its gate.
+  'guardian-skips-gate': {supervisor: [], script: [], guardian: NO_GATE.guardian},
+  // The script leaves without its gate, also when the guardian was lost.
+  'no-shell-gate': {supervisor: [], script: NO_GATE.script},
+  // The guardian stays in the script's session, and readiness does not ask for its own.
+  'guardian-in-shell-session': {
+    supervisor: [],
+    script: [['-- setsid bash .lab/guardian.sh', '-- bash .lab/guardian.sh']],
+    guardian: [['  [ "$SID" = "$PID" ] || no', '  :'], ['  [ "$SID" != "$(proc_field "$SHELL_PID" 6)" ] || no', '  :']],
+  },
+  // Readiness takes the guardian's own word.
+  'no-readiness-check': {
+    supervisor: [], script: [],
+    guardian: [['  alive_as "$PID" "$START" || no', '  echo "$START $(ready cgroup)"; exit 0\n  alive_as "$PID" "$START" || no']],
+  },
+  // The script's gate leaves the guardian's scope out.
+  'gate-excludes-guardian': {supervisor: [], script: [[' --guardian "$GUARD"', '']]},
+  // A guardian that is not ready is left to run.
+  'no-fence': {supervisor: [], script: [['    kill -KILL "$GPID" 2>/dev/null\n', '']]},
+  // The guardian never takes the holder record over.
+  'no-takeover': {supervisor: [], script: [], guardian: [['  [ -z "$TOOK" ] || return 0\n  shell_alive && return 0', '  return 0']]},
 };
 
 function mutate(text, replacements) {
@@ -184,6 +245,14 @@ function writeSysfs(root, {cpu = '50000', nvme = '40000'} = {}) {
 
 const sensorFile = (root, part) => (part === 'cpu' ? join(root, 'class/hwmon/hwmon0/temp1_input') : join(root, 'class/hwmon/hwmon1/temp2_input'));
 
+// A CPU package thermal zone, which the owner asks before the hwmon coretemp sensor.
+function setZone(root, value) {
+  const zone = join(root, 'class/thermal/thermal_zone0');
+  mkdirSync(zone, {recursive: true});
+  writeFileSync(join(zone, 'type'), 'x86_pkg_temp\n');
+  writeFileSync(join(zone, 'temp'), `${value}\n`);
+}
+
 // `null` removes the sensor; 'fifo' makes it a FIFO nobody writes, whose read never returns.
 function setSensor(root, part, value) {
   const file = sensorFile(root, part);
@@ -232,19 +301,36 @@ function cgroupEmpty(path) {
   return !existsSync(dir);
 }
 
+// The supervisor's record of its scopes and the script's record of the guardian's verified scope.
 function scopeRecord(run) {
   const recorded = {};
-  for (const line of safeRead(join(run.dir, '.lab', 'runs', `${run.runId}.scopes`)).split('\n')) {
-    const [unit, cgroup] = line.split(' ');
-    if (unit && cgroup && cgroup !== '-') recorded[unit] = cgroup;
+  for (const name of [`${run.runId}.scopes`, `${run.runId}.guardian-scope`]) {
+    for (const line of safeRead(join(run.dir, '.lab', 'runs', name)).split('\n')) {
+      const [unit, cgroup] = line.split(' ');
+      if (unit && cgroup && cgroup !== '-') recorded[unit] = cgroup;
+    }
   }
   return recorded;
 }
 
-// Every scope of the run, as systemd and the supervisor's record name it, is empty or gone.
+// The guardian's readiness record: {pid, start, sid, cgroup}, or null.
+function guardianOf(run) {
+  const text = safeRead(join(run.dir, '.lab', 'runs', `${run.runId}.guardian`));
+  if (!text) return null;
+  const fields = Object.fromEntries(text.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  return {pid: Number(fields.pid), start: fields.start, sid: Number(fields.sid), cgroup: fields.cgroup};
+}
+
+// The machine's holder record, parsed, or null when there is none.
+function holderRecord(run) {
+  const text = safeRead(join(run.lockDir, 'machine.holder.json'));
+  return text ? JSON.parse(text) : null;
+}
+
+// Every scope of the run, the guardian's included, as systemd and the records name them, is empty or gone.
 function runSettled(run) {
   const recorded = scopeRecord(run);
-  for (const unit of runUnits(run.runId)) {
+  for (const unit of [...runUnitsWithGuardian(run.runId), sessionUnitName(run.runId)]) {
     const state = unitState(unit);
     if (!state.ok) return false;
     if (!state.controlGroup && state.loadState !== 'not-found' && !['inactive', 'failed'].includes(state.activeState)) return false;
@@ -254,9 +340,44 @@ function runSettled(run) {
 }
 
 const lockFree = (file) => spawnSync('flock', ['-n', file, 'true']).status === 0;
+// The disposable scope a case may start the remote script in, to kill it as a whole.
+const sessionUnitName = (runId) => `lab-images-${runId}-session.scope`;
+
+// A stand-in for systemd-run that does `body` for one unit and is the real one for every other.
+function unitStandIn(unit, body) {
+  return `#!/bin/bash\nunit=\nfor a in "$@"; do case $a in --unit=*) unit=\${a#--unit=} ;; esac; done\n` +
+    `if [ "$unit" = '${unit}' ]; then\n${body}\nfi\nexec '${REAL.systemdRun}' "$@"\n`;
+}
+// A stand-in for setsid that does `body` for the guardian (`setsid bash .lab/guardian.sh ...`) alone.
+function guardianSetsid(body) {
+  return `#!/bin/bash\nif [ "$2" = .lab/guardian.sh ]; then\n${body}\nfi\nexec '${REAL.setsid}' "$@"\n`;
+}
+// One process that waits, then becomes the real systemd-run: a launcher that is slow to start its scope.
+const slowLaunch = (seconds) => `exec '${REAL.perl}' -e 'select(undef, undef, undef, ${seconds}); exec { $ARGV[0] } @ARGV' '${REAL.systemdRun}' "$@"`;
+
+// An independent contender for a lock: its own flock process, outside every scope of the run and
+// sharing no descriptor with it, blocked from now until it gets the lock. It records the time it
+// got it and, at that moment, each named cgroup's state. Answers {pid, got} with `got` resolving to
+// {at (ms), states}, or null if it gave up.
+function contend(lock, paths, waitSeconds = 600) {
+  const record = 'n=$(date +%s%N); out=$n; for p in "$@"; do e=/sys/fs/cgroup$p/cgroup.events; ' +
+    'if [ -d /sys/fs/cgroup$p ]; then s=$(grep "^populated" "$e" 2>/dev/null | tr " " "="); [ -n "$s" ] || s=unreadable; else s=gone; fi; ' +
+    'out="$out $s"; done; echo "$out"';
+  const child = spawn('flock', ['-w', String(waitSeconds), lock, 'sh', '-c', record, 'sh', ...paths],
+    {env: {PATH: process.env.PATH}, stdio: ['ignore', 'pipe', 'ignore']});
+  let out = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  // 'close', not 'exit': the child's output may still be unread when it has exited.
+  const got = new Promise((done) => child.on('close', (code) => {
+    const [stamp, ...states] = out.trim().split(' ');
+    done(code === 0 && stamp ? {at: Math.floor(Number(stamp) / 1e6), states: Object.fromEntries(paths.map((path, index) => [path, states[index]]))} : null);
+  }));
+  return {pid: child.pid, got, kill: () => { try { child.kill('SIGKILL'); } catch { /* gone */ } }};
+}
 
 // One run of the remote script with the fake driver. Answers handles for the case to drive it.
-async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limits = LIMITS, failingSystemctl = false, memoryInForce = null} = {}) {
+async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limits = LIMITS, failingSystemctl = false, memoryInForce = null,
+  standIns = {}, launch = 'plain'} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'lab-idhw-proof-'));
   const lockDir = join(root, 'lock');
   const sysRoot = join(root, 'sys');
@@ -266,6 +387,7 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
   mkdirSync(lockDir, {recursive: true});
   mkdirSync(stand, {recursive: true});
   writeSysfs(sysRoot, sys);
+  if (failingSystemctl === 'from-start') writeFileSync(systemctlFails, '');
   if (failingSystemctl) {
     writeFileSync(join(stand, 'systemctl'), `#!/bin/sh\n[ -e '${systemctlFails}' ] && { echo 'Failed to connect to bus (proof)' >&2; exit 1; }\nexec '${REAL.systemctl}' "$@"\n`);
     chmodSync(join(stand, 'systemctl'), 0o755);
@@ -274,13 +396,18 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
     writeFileSync(join(stand, 'systemd-run'), `#!/bin/bash\nargs=()\nfor a in "$@"; do [ "$a" = 'MemoryMax=${limits.memoryMax}' ] && a='MemoryMax=${memoryInForce}'; args+=("$a"); done\nexec '${REAL.systemdRun}' "\${args[@]}"\n`);
     chmodSync(join(stand, 'systemd-run'), 0o755);
   }
-  const runId = randomBytes(6).toString('hex');
+  const runId = nextRunId();
+  for (const [name, text] of Object.entries(standIns)) {
+    writeFileSync(join(stand, name), typeof text === 'function' ? text(runId) : text);
+    chmodSync(join(stand, name), 0o755);
+  }
   const token = randomBytes(8).toString('hex');
   const mutant = MUTANT ? MUTANTS[MUTANT] : null;
   const supervisorSource = mutate(readFileSync(join(HERE, 'lab-supervisor.mjs'), 'utf8'), mutant?.supervisor ?? []);
+  const guardianSource = mutate(readFileSync(join(HERE, 'lab-guardian.sh'), 'utf8'), mutant?.guardian ?? []);
   const script = mutate(renderRemoteScript({
     dir, nodeBinDir: dirname(process.execPath), driverSource: FAKE_DRIVER,
-    sessionSource: readFileSync(join(HERE, 'lab-session.mjs'), 'utf8'), supervisorSource,
+    sessionSource: readFileSync(join(HERE, 'lab-session.mjs'), 'utf8'), supervisorSource, guardianSource,
     thermalOwnerSource: readFileSync(OWNER_PATH, 'utf8'), runId, limits, wallSeconds,
     holder: {agent: 'claude:idhw-proof', controller: 'proof', purpose: 'proof:supervisor', sha: 'proof', expectedMinutes: 1},
     lockWaitSeconds: 5, machineLockWaitSeconds: 2, thermalSimulation: {sysRoot},
@@ -288,11 +415,16 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
   let blocker = null;
   const machineLock = join(lockDir, 'machine.lock');
   if (holdMachine) {
-    blocker = spawn('flock', [machineLock, 'sleep', '60'], {stdio: 'ignore'});
+    // In a process group of its own, killed as a whole: flock's sleep would outlive flock.
+    blocker = spawn('flock', [machineLock, 'sleep', '60'], {stdio: 'ignore', detached: true});
     for (let tries = 0; tries < 100 && lockFree(machineLock); tries += 1) await sleep(20);
   }
   const env = {...process.env, LAB_LOCK_DIR: lockDir, LAB_PROOF_TOKEN: token, PATH: `${stand}:${process.env.PATH}`};
-  const bash = spawn('bash', ['-c', script], {env, stdio: ['pipe', 'pipe', 'pipe']});
+  // The remote script as ssh starts it, in its own process group and session, or in a scope of its
+  // own. Each way its pid is the script's.
+  const bash = launch === 'session-scope'
+    ? spawn(REAL.systemdRun, ['--user', '--scope', '--quiet', '--collect', `--unit=${sessionUnitName(runId)}`, '--', 'bash', '-c', script], {env, stdio: ['pipe', 'pipe', 'pipe']})
+    : spawn('bash', ['-c', script], {env, stdio: ['pipe', 'pipe', 'pipe'], detached: launch === 'detached'});
   const facts = [];
   let buffer = '';
   let stderr = '';
@@ -333,15 +465,20 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
     })]).finally(() => clearTimeout(timer));
   };
   let stopWatching = null;
-  const run = {root, lockDir, sysRoot, dir, runId, unit: unitName(runId), token, bash, facts, fact, exited, within, systemctlFails,
+  const contenders = [];
+  const run = {root, lockDir, sysRoot, dir, runId, unit: unitName(runId), token, bash, facts, fact, exited, within, systemctlFails, contenders,
     machineLock, checkoutLock: join(dir, '.lab', 'lock'),
     get stderr() { return stderr; }, get exitedYet() { return exitedYet; },
     set stopWatching(stop) { stopWatching = stop; }};
   run.cleanup = async () => {
     await stopWatching?.();
+    for (const contender of contenders) contender.kill();
     rmSync(systemctlFails, {force: true});
-    for (const unit of runUnits(runId)) {
-      for (const path of [unitState(unit).controlGroup, scopeRecord(run)[unit]].filter(Boolean)) {
+    // Only the unit's own cgroup, by the gate's rule: a record written by broken code may name any
+    // cgroup, the proof's own included (a readiness check that lets a guardian outside its scope pass
+    // records the cgroup it runs in).
+    for (const unit of [...runUnitsWithGuardian(runId), sessionUnitName(runId)]) {
+      for (const path of [unitState(unit).controlGroup, scopeRecord(run)[unit]].filter((path) => cgroupPathOf(unit, path))) {
         try { chmodSync(join(CGROUP_ROOT, path, 'cgroup.events'), 0o444); } catch { /* gone */ }
         try { writeFileSync(join(CGROUP_ROOT, path, 'cgroup.kill'), '1'); } catch { /* gone */ }
       }
@@ -349,8 +486,8 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
     for (const pid of tokenProcesses(token)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
     if (!exitedYet) await within(exited, 10_000, 'the remote script\'s exit after cleanup').catch(() => bash.kill('SIGKILL'));
     // A scope that missed its empty event stays loaded: these are the case's own units.
-    spawnSync(REAL.systemctl, ['--user', 'stop', '--', ...runUnits(runId)], {timeout: 10_000});
-    blocker?.kill('SIGKILL');
+    spawnSync(REAL.systemctl, ['--user', 'stop', '--', ...runUnitsWithGuardian(runId), sessionUnitName(runId)], {timeout: 10_000});
+    if (blocker) { try { process.kill(-blocker.pid, 'SIGKILL'); } catch { /* gone */ } }
     await sleep(100);
     rmSync(root, {recursive: true, force: true});
   };
@@ -365,7 +502,11 @@ async function startedTree(options = {}) {
     const scope = await run.fact((fact) => fact.t === 'supervision' && fact.phase === 'scope');
     const tree = await run.fact((fact) => fact.t === 'tree');
     const recorded = scopeRecord(run);
-    for (const unit of runUnits(run.runId)) {
+    const guardian = guardianOf(run);
+    assert.ok(guardian && alive(guardian.pid), `the guardian runs: ${JSON.stringify(guardian)}`);
+    assert.equal(recorded[guardianUnitName(run.runId)], guardian.cgroup, 'the script recorded the guardian\'s verified scope');
+    assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record names the remote script');
+    for (const unit of runUnitsWithGuardian(run.runId)) {
       const state = unitState(unit);
       assert.deepEqual([state.ok, state.loadState, state.activeState], [true, 'loaded', 'active'], `${unit} runs`);
       assert.equal(recorded[unit], state.controlGroup, `the record names ${unit}'s cgroup as systemd does`);
@@ -387,7 +528,7 @@ async function startedTree(options = {}) {
     assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'both locks are held while the run runs');
     const sibling = spawn('sleep', ['3001'], {cwd: run.dir, env: {...process.env, LAB_PROOF_TOKEN: run.token}, stdio: 'ignore'});
     // The run itself, not a copy: a copy would drop its getters and its watcher setter.
-    return Object.assign(run, {tree, scope, sibling});
+    return Object.assign(run, {tree, scope, sibling, guardian});
   } catch (error) {
     await run.cleanup();
     throw error;
@@ -397,7 +538,7 @@ async function startedTree(options = {}) {
 // Watches both locks and the run's verified cgroups until the run exits: neither lock may be free
 // while a cgroup holds a process or cannot be read.
 function watchRelease(run) {
-  const paths = [run.scope.cgroup, run.scope.telemetryCgroup, run.scope.supervisorCgroup];
+  const paths = [run.guardian?.cgroup, run.scope.cgroup, run.scope.telemetryCgroup, run.scope.supervisorCgroup].filter(Boolean);
   const samples = [];
   let watching = true;
   const sample = () => ({machineFree: lockFree(run.machineLock), checkoutFree: lockFree(run.checkoutLock),
@@ -421,6 +562,105 @@ function watchRelease(run) {
 
 const freeWhileHeld = (samples) => samples.filter((sample) => (sample.machineFree || sample.checkoutFree) && sample.held.length);
 
+// The run's cgroups known now: the guardian's and the supervisor's record.
+const knownCgroups = (run) => [...new Set(Object.values(scopeRecord(run)))];
+
+// Waits until the remote script holds both locks: before that, a contender could win the lock.
+async function bothHeld(run, timeoutMs = 10_000) {
+  const end = Date.now() + timeoutMs;
+  while (!existsSync(run.checkoutLock) || lockFree(run.machineLock) || lockFree(run.checkoutLock)) {
+    if (Date.now() > end) throw new Error('the remote script did not hold both locks');
+    await sleep(20);
+  }
+}
+
+// One independent contender on each lock, started now, while both are held. Neither may have its
+// lock yet.
+async function contendBoth(run, paths = knownCgroups(run)) {
+  await bothHeld(run);
+  const both = [contend(run.machineLock, paths), contend(run.checkoutLock, paths)];
+  run.contenders.push(...both);
+  const early = await Promise.race([Promise.all(both.map((each) => each.got)), sleep(300).then(() => null)]);
+  assert.equal(early, null, 'a contender got its lock at once');
+  return both;
+}
+
+// Whether a contender has its lock yet, without waiting.
+const gotYet = async (contender) => Promise.race([contender.got, sleep(0).then(() => 'waiting')]);
+
+// A fact that comes after the remote script is gone, from the session (the guardian and the
+// supervisor still write to it) or from the evidence file. `run.fact` refuses once the script has
+// exited, which is right while the script is meant to live and wrong after a case has killed it.
+async function laterFact(run, predicate, timeoutMs = 15_000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    let recorded = [];
+    try { recorded = evidenceOf(run); } catch { /* a line still being written */ }
+    const found = run.facts.find(predicate) ?? recorded.find(predicate);
+    if (found) return found;
+    if (Date.now() > end) throw new Error(`no such fact within ${timeoutMs} ms; facts: ${JSON.stringify(run.facts.map(({t, phase, reason}) => [t, phase, reason]))}`);
+    await sleep(100);
+  }
+}
+
+// The gate's first `settled` fact, from the session or the evidence file.
+function settledAt(run) {
+  const fact = run.facts.find((each) => each.t === 'settled') ?? evidenceOf(run).find((each) => each.t === 'settled');
+  return fact ? Date.parse(fact.at) : null;
+}
+
+// Both contenders got their lock only after the release gate said the run was settled, and
+// promptly after; at that moment every cgroup they looked at was empty or gone.
+async function assertContendersAfterSettle(run, contenders, {promptMs = 10_000, timeoutMs = 120_000} = {}) {
+  const got = await run.within(Promise.all(contenders.map((each) => each.got)), timeoutMs, 'both contenders\' locks');
+  const settled = settledAt(run);
+  assert.ok(settled, 'the release gate said the run was settled');
+  for (const [index, each] of got.entries()) {
+    const name = index === 0 ? 'machine' : 'checkout';
+    assert.ok(each, `the ${name} contender gave up`);
+    assert.ok(each.at >= settled, `the ${name} lock was free ${settled - each.at} ms before the gate said the run was settled`);
+    assert.ok(each.at - settled <= promptMs, `the ${name} lock was free only ${each.at - settled} ms after the gate settled`);
+    for (const [path, state] of Object.entries(each.states)) {
+      assert.ok(['populated=0', 'gone'].includes(state), `when the ${name} contender got its lock, ${path} was ${state}`);
+    }
+  }
+  return got;
+}
+
+// After one holder was lost, with the gate kept from settling: past every short-lived process that
+// inherited the lost holder's descriptors, the survivor alone holds both locks, neither contender
+// has its lock, and the holder record names the survivor.
+async function assertSurvivorHolds(run, contenders, {holder, waitMs = 5000}) {
+  await sleep(waitMs);
+  for (const [index, each] of contenders.entries()) {
+    assert.equal(await gotYet(each), 'waiting', `the ${index === 0 ? 'machine' : 'checkout'} contender got its lock before the gate settled`);
+  }
+  assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free before the gate settled');
+  assert.ok(alive(holder), `the surviving holder ${holder} is gone`);
+  assert.equal(holderRecord(run)?.pid, holder, `the holder record names ${holderRecord(run)?.pid}, not the holder that is left`);
+  assert.equal(run.facts.some((fact) => fact.t === 'settled'), false, 'the gate settled while it could not prove it');
+}
+
+// Waits until both holders of the locks, the remote script and the guardian, have gone.
+async function holdersGone(run, guardian, timeoutMs = 60_000) {
+  await run.within(run.exited, timeoutMs, 'the remote script\'s exit');
+  const end = Date.now() + timeoutMs;
+  while (guardian && alive(guardian.pid)) {
+    if (Date.now() > end) throw new Error(`the guardian ${guardian.pid} is still alive`);
+    await sleep(50);
+  }
+}
+
+// What every case ends with: nothing of the run left, every scope settled, both locks free.
+async function assertNothingLeft(run, {except = []} = {}) {
+  await sleep(1000);
+  const left = tokenProcesses(run.token).filter((pid) => !except.includes(pid));
+  assert.deepEqual(left, [], `a process of the run survived or started again:\n${described(left)}`);
+  assert.equal(runSettled(run), true, 'every scope of the run is empty or gone');
+  assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [true, true], 'both locks are free after the run');
+  assert.equal(holderRecord(run), null, 'the last holder removed the holder record');
+}
+
 // After a stop: the tree, the reader and anything they started are gone and stay gone, the sibling
 // lives, every scope is settled, the gate said so, and both locks are free.
 async function assertStoppedClean(run, {samples, exit, code}) {
@@ -434,6 +674,8 @@ async function assertStoppedClean(run, {samples, exit, code}) {
   assert.equal(runSettled(run), true, 'every scope of the run is empty or gone');
   assert.ok(run.facts.some((fact) => fact.t === 'settled'), 'the gate said it settled');
   assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [true, true], 'both locks are free after the run');
+  assert.equal(alive(run.guardian.pid), false, 'the guardian outlived the run');
+  assert.equal(holderRecord(run), null, 'the holder record outlived the run');
   run.sibling.kill('SIGKILL');
 }
 
@@ -448,11 +690,11 @@ if (!(Number.isInteger(PAGE_SIZE) && PAGE_SIZE > 0)) throw new Error('cannot rea
 const CASE = {timeout: 90_000};
 
 for (const [label, part, value, reason, detail] of [
-  ['the CPU package at 80 C (the owner holds at 75)', 'cpu', '80000', 'thermal-hold', null],
-  ['the NVMe Sensor 2 at 79 C (the owner holds at 78)', 'nvme', '79000', 'thermal-hold', null],
-  ['the CPU sensor removed mid-run', 'cpu', null, 'telemetry-lost', null],
-  ['garbage in the NVMe sensor mid-run', 'nvme', 'garbage', 'telemetry-lost', null],
-  ['a CPU reading that never returns mid-run', 'cpu', 'fifo', 'telemetry-lost', `no reading within ${READ_TIMEOUT_MS} ms`],
+  ['[S1] the CPU package at 80 C (the owner holds at 75)', 'cpu', '80000', 'thermal-hold', null],
+  ['[S2] the NVMe Sensor 2 at 79 C (the owner holds at 78)', 'nvme', '79000', 'thermal-hold', null],
+  ['[S3] the CPU sensor removed mid-run', 'cpu', null, 'telemetry-lost', null],
+  ['[S4] garbage in the NVMe sensor mid-run', 'nvme', 'garbage', 'telemetry-lost', null],
+  ['[S5] a CPU reading that never returns mid-run', 'cpu', 'fifo', 'telemetry-lost', `no reading within ${READ_TIMEOUT_MS} ms`],
 ]) {
   test(`${label}: the supervisor stops the whole tree, keeps both locks until every scope is settled, and keeps the readings`, CASE, async (t) => {
     const run = await startedTree();
@@ -482,7 +724,7 @@ for (const [label, part, value, reason, detail] of [
   });
 }
 
-test('the wall limit stops the tree', CASE, async () => {
+test('[S6] the wall limit stops the tree', CASE, async () => {
   const run = await startedTree({wallSeconds: 4});
   try {
     const done = watchRelease(run);
@@ -495,7 +737,7 @@ test('the wall limit stops the tree', CASE, async () => {
   }
 });
 
-test('the controller lost: input closed before the end command stops the tree', CASE, async () => {
+test('[S7] the controller lost: input closed before the end command stops the tree', CASE, async () => {
   const run = await startedTree();
   try {
     const done = watchRelease(run);
@@ -509,7 +751,7 @@ test('the controller lost: input closed before the end command stops the tree', 
   }
 });
 
-test('the controller lost: its output gone stops the tree', CASE, async () => {
+test('[S8] the controller lost: its output gone stops the tree', CASE, async () => {
   const run = await startedTree();
   try {
     const done = watchRelease(run);
@@ -526,7 +768,7 @@ test('the controller lost: its output gone stops the tree', CASE, async () => {
   }
 });
 
-test('a run that ends on its own leaves nothing behind, and a percentage memory limit is in force to the byte', CASE, async () => {
+test('[S9] [G6] a run that ends on its own leaves nothing behind, the guardian settles before the script does, and a percentage memory limit is in force to the byte', CASE, async () => {
   const run = await startedTree({limits: {...LIMITS, memoryMax: '25%'}});
   try {
     const done = watchRelease(run);
@@ -541,13 +783,26 @@ test('a run that ends on its own leaves nothing behind, and a percentage memory 
     const emptied = run.facts.find((fact) => fact.t === 'emptied');
     assert.equal(emptied.populatedAtStart, true, 'the tree outlived its driver');
     assert.ok(emptied.kills >= 1);
+    // The guardian: started, proven ready by the script, went, settled with the supervisor's code,
+    // and left before the script's own gate, which proved its scope first.
+    const at = (predicate) => run.facts.findIndex(predicate);
+    const order = [at((fact) => fact.t === 'guardian' && fact.phase === 'started'), at((fact) => fact.t === 'guardian' && fact.phase === 'ready'),
+      at((fact) => fact.t === 'guardian' && fact.phase === 'go'), at((fact) => fact.t === 'supervision' && fact.phase === 'admission'),
+      at((fact) => fact.t === 'guardian' && fact.phase === 'settled'), run.facts.findLastIndex((fact) => fact.t === 'settled')];
+    assert.ok(order.every((index, position) => index >= 0 && (position === 0 || index > order[position - 1])), `the guardian's order: ${JSON.stringify(order)}`);
+    assert.equal(run.facts.find((fact) => fact.t === 'guardian' && fact.phase === 'settled').code, 0);
+    const gates = run.facts.filter((fact) => fact.t === 'settled');
+    assert.equal(gates.length, 2, 'the guardian\'s gate, then the script\'s');
+    assert.deepEqual(gates[0].units.map(({unit}) => unit), [supervisorUnitName(run.runId), telemetryUnitName(run.runId), run.unit]);
+    assert.deepEqual(gates[1].units.map(({unit}) => unit), runUnitsWithGuardian(run.runId));
+    assert.equal(run.facts.some((fact) => fact.t === 'guardian-lost' || (fact.t === 'guardian' && fact.phase === 'takeover')), false);
     await assertStoppedClean(run, {samples, exit, code: 0});
   } finally {
     await run.cleanup();
   }
 });
 
-test('a killed supervisor: the gate empties every scope before either lock is free', CASE, async () => {
+test('[S10] a killed supervisor: the gate empties every scope before either lock is free', CASE, async () => {
   const run = await startedTree();
   try {
     const done = watchRelease(run);
@@ -561,7 +816,7 @@ test('a killed supervisor: the gate empties every scope before either lock is fr
   }
 });
 
-test('a supervisor killed while the owner waits out a hold: the gate kills the waiting reader before the locks go', CASE, async () => {
+test('[S11] a supervisor killed while the owner waits out a hold: the gate kills the waiting reader before the locks go', CASE, async () => {
   const run = await startRun({sys: {cpu: '80000'}});
   try {
     await run.fact((fact) => fact.t === 'supervision' && fact.phase === 'admission-wait');
@@ -586,8 +841,8 @@ test('a supervisor killed while the owner waits out a hold: the gate kills the w
 });
 
 for (const [label, sys, outcome] of [
-  ['no expected telemetry at admission', {cpu: null, nvme: null}, /headroom-unmeasurable/],
-  ['an admission read that never returns', {cpu: 'fifo'}, new RegExp(`telemetry-timeout \\(no reading within ${READ_TIMEOUT_MS} ms\\)`)],
+  ['[S12] no expected telemetry at admission', {cpu: null, nvme: null}, /headroom-unmeasurable/],
+  ['[S13] an admission read that never returns', {cpu: 'fifo'}, new RegExp(`telemetry-timeout \\(no reading within ${READ_TIMEOUT_MS} ms\\)`)],
 ]) {
   test(`${label}: the run is refused before its tree exists, and the reader is gone before the locks are`, CASE, async () => {
     const run = await startRun({sys});
@@ -610,7 +865,7 @@ for (const [label, sys, outcome] of [
   });
 }
 
-test('a busy machine: the run is refused without touching it', CASE, async () => {
+test('[S14] a busy machine: the run is refused without touching it', CASE, async () => {
   const run = await startRun({holdMachine: true});
   try {
     const refused = await run.fact((fact) => fact.t === 'refused');
@@ -618,13 +873,13 @@ test('a busy machine: the run is refused without touching it', CASE, async () =>
     const exit = await run.exited;
     assert.equal(exit.code, 98);
     assert.equal(existsSync(join(run.dir, '.lab')), false, 'the checkout was touched');
-    for (const unit of runUnits(run.runId)) assert.equal(unitState(unit).loadState, 'not-found', unit);
+    for (const unit of runUnitsWithGuardian(run.runId)) assert.equal(unitState(unit).loadState, 'not-found', unit);
   } finally {
     await run.cleanup();
   }
 });
 
-test('a release gate that cannot ask systemd keeps both locks held, and releases once it can', CASE, async () => {
+test('[S15] a release gate that cannot ask systemd keeps both locks held, and releases once it can', CASE, async () => {
   const run = await startedTree({failingSystemctl: true});
   try {
     const done = watchRelease(run);
@@ -645,7 +900,7 @@ test('a release gate that cannot ask systemd keeps both locks held, and releases
   }
 });
 
-test('a run scope whose events cannot be read keeps both locks held, and releases once they can', CASE, async () => {
+test('[S16] a run scope whose events cannot be read keeps both locks held, and releases once they can', CASE, async () => {
   const run = await startedTree();
   const events = join(CGROUP_ROOT, run.scope.cgroup, 'cgroup.events');
   try {
@@ -671,7 +926,7 @@ test('a run scope whose events cannot be read keeps both locks held, and release
   }
 });
 
-test('a memory limit in force that is not the one asked for refuses the run before it gets any input', CASE, async () => {
+test('[S17] a memory limit in force that is not the one asked for refuses the run before it gets any input', CASE, async () => {
   const run = await startRun({memoryInForce: '1G'});
   try {
     const refused = await run.fact((fact) => fact.t === 'refused' && /run scope refused/.test(fact.reason));
@@ -685,6 +940,257 @@ test('a memory limit in force that is not the one asked for refuses the run befo
     assert.deepEqual(left, [], `processes of the refused run are still alive:\n${described(left)}`);
     assert.equal(runSettled(run), true);
     assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [true, true]);
+  } finally {
+    await run.cleanup();
+  }
+});
+
+// ---- Admission: every source the owner reports must keep answering from that source (A1-A6) ----
+// The owner names a source by its driver and label; it asks a CPU package thermal zone before the
+// hwmon coretemp sensor. A hold makes the owner read again after its poll interval (30 s).
+const CORETEMP = 'coretemp/Package id 0';
+const NVME_SOURCE = 'nvme/Sensor 2';
+const ZONE_SOURCE = 'thermal_zone/x86_pkg_temp';
+const ADMISSION_CASE = {timeout: 180_000};
+const heldPoll = (run, poll) => run.fact((fact) => fact.t === 'supervision' && fact.phase === 'admission-wait' && fact.line.includes(`(poll ${poll}/`), 45_000);
+
+for (const [label, sys, steps, change] of [
+  ['[A1] the CPU sensor lost while the owner waits out a CPU hold: the owner would admit on the NVMe alone', {cpu: '80000'},
+    [(run) => setSensor(run.sysRoot, 'cpu', null)], `cpu: no reading from ${CORETEMP}`],
+  ['[A2] the NVMe sensor lost while the owner waits out an NVMe hold', {cpu: '40000', nvme: '79000'},
+    [(run) => setSensor(run.sysRoot, 'nvme', null)], `nvme: no reading from ${NVME_SOURCE}`],
+  ['[A3] a cooler CPU source the owner prefers appears while the package sensor stays hot', {cpu: '80000'},
+    [(run) => setZone(run.sysRoot, '40000')], `cpu: ${ZONE_SOURCE} answered instead of ${CORETEMP}`],
+  ['[A6] an NVMe sensor appears during the hold and is gone by the owner\'s final reading', {cpu: '80000', nvme: null},
+    [(run) => setSensor(run.sysRoot, 'nvme', '40000'), (run) => { setSensor(run.sysRoot, 'cpu', '50000'); setSensor(run.sysRoot, 'nvme', null); }],
+    `nvme: no reading from ${NVME_SOURCE}`],
+]) {
+  test(`${label}: admission is refused as a telemetry change before anything of the run starts`, ADMISSION_CASE, async () => {
+    const run = await startRun({sys});
+    try {
+      for (const [index, step] of steps.entries()) {
+        await heldPoll(run, index + 1);
+        step(run);
+      }
+      const refused = await run.fact((fact) => fact.t === 'refused' && /thermal admission refused/.test(fact.reason), 45_000);
+      assert.equal(refused.reason, `thermal admission refused: telemetry-changed (${change})`);
+      const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+      assert.equal(exit.code, SUPERVISOR_EXIT.ADMISSION_REFUSED);
+      assert.equal(unitState(run.unit).loadState, 'not-found', 'no run scope was started');
+      assert.equal(run.facts.some((fact) => fact.t === 'tree'), false);
+      assert.ok(run.facts.some((fact) => fact.t === 'settled'));
+      await assertNothingLeft(run);
+    } finally {
+      await run.cleanup();
+    }
+  });
+}
+
+for (const [label, sys, cool, expected] of [
+  ['[A4] a cooldown on the same sources is admitted, and the run expects both', {cpu: '80000'}, true, {cpu: CORETEMP, nvme: NVME_SOURCE}],
+  ['[A5] a host whose owner reports the CPU alone is admitted, and the run expects the CPU alone', {nvme: null}, false, {cpu: CORETEMP}],
+]) {
+  test(label, ADMISSION_CASE, async () => {
+    const run = await startRun({sys});
+    try {
+      if (cool) {
+        await heldPoll(run, 1);
+        setSensor(run.sysRoot, 'cpu', '50000');
+      }
+      const scope = await run.fact((fact) => fact.t === 'supervision' && fact.phase === 'scope', 45_000);
+      assert.deepEqual(scope.expected, expected);
+      await run.fact((fact) => fact.t === 'tree');
+      run.bash.stdin.write('{"end":true}\n');
+      run.bash.stdin.end();
+      const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+      assert.equal(exit.code, 0, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+      await assertNothingLeft(run);
+    } finally {
+      await run.cleanup();
+    }
+  });
+}
+
+// ---- The lock guardian (G0-G7) ----
+const GCASE = {timeout: 150_000};
+
+// A guardian that does not prove itself ready. The gate cannot ask systemd from the start, so the
+// refusal's gate is held until the case lets it settle: the contenders are blocked meanwhile.
+for (const [id, label, standIns, reason] of [
+  ['G0a', 'a guardian that dies as it starts', {setsid: guardianSetsid('kill -KILL $$')}, /no readiness record yet/],
+  ['G0b', 'a guardian launcher too slow to start its scope', {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), slowLaunch(25))}, /no readiness record yet/],
+  ['G0c', 'a guardian scope that cannot be started',
+    {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), "echo 'Failed to start transient scope unit (proof)' >&2; exit 1")}, /no readiness record yet/],
+  ['G0d', 'a guardian without the lock descriptors', {setsid: guardianSetsid(`exec 8>&- 9>&-; exec '${REAL.setsid}' "$@"`)},
+    /fd 8 of the guardian does not hold the machine lock/],
+  ['G0e', 'a guardian left in the script\'s session', {setsid: guardianSetsid('exec "$@"')}, /the guardian does not lead a session of its own/],
+  ['G0f', 'a guardian outside its own scope',
+    {'systemd-run': (runId) => unitStandIn(guardianUnitName(runId), 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')},
+    /the guardian is not in lab-images-[a-f0-9]{12}-guardian\.scope/],
+]) {
+  test(`[${id}] ${label}: the run is refused before anything of it starts, the launcher is fenced, and both locks stay held until the gate settles`, GCASE, async () => {
+    const run = await startRun({standIns, failingSystemctl: 'from-start'});
+    try {
+      const contenders = await contendBoth(run, []);
+      const refused = await run.fact((fact) => fact.t === 'refused' && /lock guardian was not ready/.test(fact.reason), 20_000);
+      assert.match(refused.reason, reason);
+      await run.fact((fact) => fact.t === 'unsettled', 15_000);
+      await sleep(2000);
+      for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock before the gate settled');
+      assert.equal(run.exitedYet, null, 'the script left before its gate settled');
+      unlinkSync(run.systemctlFails);
+      const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+      assert.equal(exit.code, GUARDIAN_EXIT.NOT_READY, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+      await assertContendersAfterSettle(run, contenders);
+      for (const unit of [supervisorUnitName(run.runId), telemetryUnitName(run.runId), run.unit]) {
+        assert.equal(unitState(unit).loadState, 'not-found', `${unit} was started`);
+      }
+      assert.equal(existsSync(join(run.dir, '.lab', 'runs', `${run.runId}.go`)), false, 'a guardian that was not proven ready was told to go');
+      await assertNothingLeft(run);
+    } finally {
+      await run.cleanup();
+    }
+  });
+}
+
+test('[G1] the remote script killed while the owner waits out a hold: the guardian keeps both locks and the holder record, and lets go only after the gate settles', GCASE, async () => {
+  const run = await startRun({sys: {cpu: '80000'}});
+  try {
+    await heldPoll(run, 1);
+    const guardian = guardianOf(run);
+    const contenders = await contendBoth(run);
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    await assertSurvivorHolds(run, contenders, {holder: guardian.pid});
+    // The owner's next read admits the run. The controller's input closed with the script, so the
+    // run then stops as the controller's loss.
+    setSensor(run.sysRoot, 'cpu', '50000');
+    const admission = await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'admission', 45_000);
+    assert.equal(admission.outcome, 'headroom-ok');
+    await holdersGone(run, guardian);
+    await assertContendersAfterSettle(run, contenders);
+    assert.ok(run.facts.some((fact) => fact.t === 'guardian' && fact.phase === 'takeover'));
+    await assertNothingLeft(run);
+  } finally {
+    await run.cleanup();
+  }
+});
+
+// The remote script lost while the tree runs: by a kill of the script, of its process group, or of
+// its whole scope. The gate cannot ask systemd meanwhile, so nothing settles until the case allows it.
+for (const [id, label, launch, kill] of [
+  ['G2', 'the remote script killed while the tree runs', 'plain', (run) => process.kill(run.bash.pid, 'SIGKILL')],
+  ['G5a', 'the remote script\'s whole process group killed while the tree runs', 'detached', (run) => process.kill(-run.bash.pid, 'SIGKILL')],
+  ['G5b', 'the remote script\'s whole scope killed while the tree runs', 'session-scope',
+    (run) => writeFileSync(join(CGROUP_ROOT, unitState(sessionUnitName(run.runId)).controlGroup, 'cgroup.kill'), '1')],
+]) {
+  test(`[${id}] ${label}: the guardian, in its own session and scope, keeps both locks and the holder record until the gate settles`, GCASE, async (t) => {
+    const run = await startedTree({failingSystemctl: true, launch});
+    try {
+      const contenders = await contendBoth(run);
+      writeFileSync(run.systemctlFails, '');
+      kill(run);
+      await run.within(run.exited, 10_000, 'the remote script\'s death');
+      await assertSurvivorHolds(run, contenders, {holder: run.guardian.pid});
+      t.diagnostic(`stop: ${JSON.stringify(run.facts.find((fact) => fact.t === 'stopped') ?? null)}`);
+      unlinkSync(run.systemctlFails);
+      await holdersGone(run, run.guardian);
+      await assertContendersAfterSettle(run, contenders);
+      for (const [name, pid] of Object.entries(run.tree.pids)) assert.equal(alive(pid), false, `${name} survived`);
+      await assertNothingLeft(run, {except: [run.sibling.pid]});
+    } finally {
+      run.sibling?.kill('SIGKILL');
+      await run.cleanup();
+    }
+  });
+}
+
+test('[G3] the remote script killed while the gate cannot settle: the guardian keeps both locks, past every short-lived inheritor, until it does', GCASE, async () => {
+  const run = await startedTree();
+  const events = join(CGROUP_ROOT, run.scope.cgroup, 'cgroup.events');
+  try {
+    const contenders = await contendBoth(run);
+    chmodSync(events, 0o000);
+    run.bash.stdin.write('{"end":true}\n');
+    await run.fact((fact) => fact.t === 'unsettled', 30_000);
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    await assertSurvivorHolds(run, contenders, {holder: run.guardian.pid});
+    chmodSync(events, 0o444);
+    await holdersGone(run, run.guardian);
+    await assertContendersAfterSettle(run, contenders);
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    try { chmodSync(events, 0o444); } catch { /* gone */ }
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
+test('[G4] the guardian killed while the tree runs: the remote script\'s gate stops and settles the run before either lock is free', GCASE, async () => {
+  const run = await startedTree();
+  try {
+    const contenders = await contendBoth(run);
+    process.kill(run.guardian.pid, 'SIGKILL');
+    const lost = await run.fact((fact) => fact.t === 'guardian-lost', 15_000);
+    assert.equal(lost.pid, run.guardian.pid);
+    assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record names the remote script');
+    const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+    assert.equal(exit.code, GUARDIAN_EXIT.LOST, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+    assert.ok(settledAt(run), 'the script left without its gate\'s answer');
+    assert.equal(runSettled(run), true, 'the script left before every scope of the run was settled');
+    await assertContendersAfterSettle(run, contenders);
+    for (const [name, pid] of Object.entries(run.tree.pids)) assert.equal(alive(pid), false, `${name} survived`);
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
+test('[G4b] the guardian killed while its gate cannot settle: the remote script\'s gate keeps both locks until it does', GCASE, async () => {
+  const run = await startedTree();
+  const events = join(CGROUP_ROOT, run.scope.cgroup, 'cgroup.events');
+  try {
+    const contenders = await contendBoth(run);
+    chmodSync(events, 0o000);
+    run.bash.stdin.write('{"end":true}\n');
+    await run.fact((fact) => fact.t === 'unsettled', 30_000);
+    process.kill(run.guardian.pid, 'SIGKILL');
+    await run.fact((fact) => fact.t === 'guardian-lost', 15_000);
+    await assertSurvivorHolds(run, contenders, {holder: run.bash.pid});
+    assert.equal(run.exitedYet, null, 'the script left while the run was unsettled');
+    chmodSync(events, 0o444);
+    const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+    assert.equal(exit.code, GUARDIAN_EXIT.LOST, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+    await assertContendersAfterSettle(run, contenders);
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    try { chmodSync(events, 0o444); } catch { /* gone */ }
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
+test('[G7] a supervisor start left in flight by a lost guardian: the script\'s gate kills it in the guardian\'s scope, and it never starts', GCASE, async () => {
+  const run = await startRun({standIns: {'systemd-run': (runId) => unitStandIn(supervisorUnitName(runId), slowLaunch(20))}});
+  try {
+    await run.fact((fact) => fact.t === 'guardian' && fact.phase === 'go');
+    const guardian = guardianOf(run);
+    const contenders = await contendBoth(run, [guardian.cgroup]);
+    await sleep(500);
+    process.kill(guardian.pid, 'SIGKILL');
+    await run.fact((fact) => fact.t === 'guardian-lost', 15_000);
+    const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+    assert.equal(exit.code, GUARDIAN_EXIT.LOST, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+    // Past the launcher's delay: the supervisor's scope never appears.
+    const until = Date.now() + 22_000;
+    while (Date.now() < until) {
+      assert.equal(unitState(supervisorUnitName(run.runId)).loadState, 'not-found', 'the supervisor started after the run was settled');
+      await sleep(500);
+    }
+    await assertContendersAfterSettle(run, contenders);
+    await assertNothingLeft(run);
   } finally {
     await run.cleanup();
   }
