@@ -22,7 +22,8 @@ import {createSqliteApplicationRuntime} from './support/sqlite-application-runti
 //     (ADR 0116 Decision 4) and is part of its review.
 //  K  A write can replace a LIVE record with one of another kind, so a checked position names the
 //     wrong kind of record. Blind writes over a tombstone or a relocated marker are D2, not K.
-//  P  How the publication classifies a refusal (S1): syntax first; a refusal that depends on state
+//  P  How the publication classifies a refusal (S1): syntax first (P3: today a root refusal can
+//     precede a duplicate in the same change loop); a refusal that depends on state
 //     is held until the frontier is compared, so a stale request is refused as stale; inside the
 //     one transaction, a change to the first victim meets the first put before any other change
 //     meets the first conditional append, and each conflict keeps its own identity.
@@ -144,8 +145,9 @@ for (const [backendName, create] of BACKENDS) {
       assert.deepEqual(outcome.afterOther, before, 'the refused removal changed stored state');
       assert.equal(outcome.held.ok, true, `the update of u: ${said(outcome.held)}`);
       const stored = await backend.get(records(IMAGE), 'u');
-      assert.deepEqual([stored.kind, stored.shape?.objectId, stored.slots?.n?.value, stored._version],
-        ['object', 's2', 2n, expectedVersion + 1]);
+      // Read raw from the backend, an integer is its decimal text.
+      assert.deepEqual([stored.kind, stored.shape?.objectId, String(stored.slots?.n?.value), stored._version],
+        ['object', 's2', '2', expectedVersion + 1]);
       assert.deepEqual(await historyDifferences(backend, IMAGE), []);
       assert.deepEqual([outcome.transactionCalls, outcome.transactionAttempts], [1, 1]);
     });
@@ -185,7 +187,7 @@ for (const [backendName, create] of BACKENDS) {
       assert.equal(result.frontier, frontier + 3);
       const [u, s2, r0] = [await backend.get(records(IMAGE), 'u'), await backend.get(records(IMAGE), 's2'), await backend.get(records(IMAGE), 'r0')];
       assert.deepEqual([u.kind, u._version, s2.kind, s2._version], ['swept', uVersion + 1, 'swept', s2Version + 1]);
-      assert.deepEqual([r0.kind, r0.slots?.next?.value, r0._version], ['object', 0n, r0Version + 1]);
+      assert.deepEqual([r0.kind, String(r0.slots?.next?.value), r0._version], ['object', '0', r0Version + 1]);
       assert.equal((await images.getImage(IMAGE)).rootObjectId, 'r0');
       assert.deepEqual(await danglingReferences(backend, IMAGE), []);
       assert.deepEqual(await historyDifferences(backend, IMAGE), []);
@@ -254,18 +256,23 @@ for (const [backendName, create] of BACKENDS) {
     });
   });
 
-  // P3, control: syntax is validated first, whatever the frontier.
-  test(`P3 control ${backendName}: a malformed publication at a stale frontier is refused for its form`, async () => {
-    await withImage(create, async ({backend, images, version}) => {
-      const frontier = await images.frontier(IMAGE);
-      const changes = [{remove: 'a', expectedVersion: await version('a')}, {remove: 'a', expectedVersion: await version('a')}];
-      await images.setRoot(IMAGE, 'a');
-      const {outcome, before, calls} = await observe(backend, () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier));
-      assertRefused(outcome, typeError(`publishRecordChangesAtFrontier duplicate candidate id: ${IMAGE}/a`), 'the malformed publication');
-      assert.deepEqual(await rawState(backend, IMAGE), before);
-      assert.equal(calls, 0);
+  // P3: syntax is validated first, whatever the frontier and whatever the state. The control
+  // holds today: a duplicate removal of s3 at a stale frontier is refused for its form. The case
+  // does not: when the duplicate id is the root the stale frontier moved to, the first change's
+  // root check (state) runs before the second change's duplicate check (form), in the same loop.
+  for (const [label, id] of [['P3 control', 's3'], ['P3', 'a']]) {
+    test(`${label} ${backendName}: a duplicate removal of ${id} at a stale frontier, after setRoot to a, is refused for its form`, async () => {
+      await withImage(create, async ({backend, images, version}) => {
+        const frontier = await images.frontier(IMAGE);
+        const changes = [{remove: id, expectedVersion: await version(id)}, {remove: id, expectedVersion: await version(id)}];
+        await images.setRoot(IMAGE, 'a');
+        const {outcome, before, calls} = await observe(backend, () => images.publishRecordChangesAtFrontier(IMAGE, changes, frontier));
+        assertRefused(outcome, typeError(`publishRecordChangesAtFrontier duplicate candidate id: ${IMAGE}/${id}`), 'the malformed publication');
+        assert.deepEqual(await rawState(backend, IMAGE), before);
+        assert.equal(calls, 0);
+      });
     });
-  });
+  }
 
   // P4 and P5, controls: a change committed after the publication compared its frontier, at the
   // entry of its one transaction. A change to the first victim meets the first put; any other

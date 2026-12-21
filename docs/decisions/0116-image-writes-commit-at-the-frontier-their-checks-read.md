@@ -222,11 +222,18 @@ works in four phases:
    `RecordPublicationOutcomeUnknownError`.
 
 So a stale collection plan, whose root has since moved to one of its victims, is refused as
-`TypeError: cannot sweep image rootObjectId`. It is not refused as stale (P1). The controls are
-green today:
+`TypeError: cannot sweep image rootObjectId`. It is not refused as stale (P1).
+
+Phase 1 also checks the root inside the same loop that checks each change's form. Take a removal
+of `a` listed twice, at a frontier that went stale when the root moved to `a`. The first change's
+root refusal comes before the second change's duplicate refusal (P3). So "syntax first" does not
+hold today either.
+
+The controls are green today:
 
 - P2: a fresh removal of the root gives a `TypeError`;
-- P3: a malformed change at a stale frontier is refused for its form;
+- the P3 control: a duplicate removal of a record that is not the root, at a stale frontier, is
+  refused for its form;
 - P4 and P5: the two conflicts after the comparison.
 
 **The collector's read order (O).** Each case pauses after one of the plan's reads (`getImage`,
@@ -285,8 +292,8 @@ But a frontier only orders operations. It serializes an unsafe removal just as w
    - neither catches, converts nor retries any error.
 
    **The publication:**
-   - keeps syntactic validation first, in phase 1. A malformed change is refused for its form,
-     whatever the frontier (P3);
+   - validates the form of every change before any check that reads state. A malformed change
+     is refused for its form, whatever the frontier and whatever the root (P3);
    - moves the root check, which depends on the Image record, into phases 2 and 3. There it is
      held like every other state-dependent refusal until the frontier is compared.
 
@@ -400,7 +407,7 @@ managed installation and publication.
 | Step | State | Depends on | Proof |
 |---|---|---|---|
 | I4 `updateProjectWorkItem` from one observation | implemented on its own branch; verification and review under way | nothing | red 4/6 before, 6/6 after, red 4/6 with the defect restored, both orders and backends; ordinary suite on a lab worker; exact-head CI |
-| S1 the collector publishes at its plan's frontier | proposed; classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, O and C1, C2, C5 green; P2–P5, C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
+| S1 the collector publishes at its plan's frontier | proposed; classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, P3, O and C1, C2, C5 green; P2, the P3 control, P4, P5, C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
 | R removal contract | to decide | Decision 4 | R1–R3 green; R4 stays green |
 | K kind contract | to decide | Decision 5 | K green; K control and ADR 0109's reintroduction stay green |
 | S2 `sweepRecords` at its own frontier | after R | R | `sweepRecords` against `setRoot`; R3 |
