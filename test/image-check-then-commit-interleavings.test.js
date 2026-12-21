@@ -6,7 +6,7 @@ import {collectUnreachableImageRecords} from '../src/graph/reachability.js';
 import {ImageService} from '../src/image/graph-image-service.js';
 import {history, records} from '../src/image/storage-layout.js';
 import {integerValue, objectRef, textValue} from '../src/value/index.js';
-import {danglingReferences, heldTransactionBackend, historyDifferences, interleave} from './support/held-transaction-backend.js';
+import {danglingReferences, heldTransactionBackend, historyDifferences, interleave, rawState} from './support/held-transaction-backend.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 
 // Bead lagrange-images-ft9p. A write checks other records of its Image (that they are live, of the
@@ -106,7 +106,9 @@ function assertSafe(outcome, {heldName, otherName}) {
     assert.equal(outcome.other.ok, true, `${otherName}, which committed first, was refused: ${outcome.other.error?.message}`);
     assert.equal(outcome.held.ok, false, `${heldName} committed second over a state it did not check, and was told ok`);
     assert.ok(CONFLICTS.has(outcome.held.error?.name), `${heldName} was refused with ${outcome.held.error?.name}: ${outcome.held.error?.message}`);
+    assert.deepEqual(await rawState(backend, IMAGE), outcome.afterOther, `the refused ${heldName} changed stored state`);
     assert.equal(outcome.transactionCalls, 2, 'each writer ran its transaction once');
+    assert.equal(outcome.transactionAttempts, 2, 'each transaction ran its work once');
   };
 }
 
@@ -144,7 +146,7 @@ for (const [backendName, create] of BACKENDS) {
     test(`ft9p ${backendName}: collectUnreachableImageRecords, with ${writerName} committed between its plan and its sweep`, async () => {
       await withImage(create, async (context) => {
         const write = await prepare(context);
-        const outcome = await interleave(context.backend, {held: collect(context.images), other: write});
+        const outcome = await interleave(context.backend, {imageId: IMAGE, held: collect(context.images), other: write});
         await assertSafe(outcome, {heldName: 'collectUnreachableImageRecords', otherName: writerName})(context.backend);
       });
     });
@@ -166,7 +168,7 @@ for (const [backendName, create] of BACKENDS) {
       test(`ft9p ${backendName}: ${writerName}, with ${sweepName} committed between its checks and its commit`, async () => {
         await withImage(create, async (context) => {
           const write = await prepare(context);
-          const outcome = await interleave(context.backend, {held: write, other: () => context.images.sweepRecords(IMAGE, swept)});
+          const outcome = await interleave(context.backend, {imageId: IMAGE, held: write, other: () => context.images.sweepRecords(IMAGE, swept)});
           await assertSafe(outcome, {heldName: writerName, otherName: sweepName})(context.backend);
         });
       });
@@ -174,7 +176,7 @@ for (const [backendName, create] of BACKENDS) {
       test(`ft9p ${backendName}: ${writerName}, with collectUnreachableImageRecords committed between its checks and its commit`, async () => {
         await withImage(create, async (context) => {
           const write = await prepare(context);
-          const outcome = await interleave(context.backend, {held: write, other: collect(context.images)});
+          const outcome = await interleave(context.backend, {imageId: IMAGE, held: write, other: collect(context.images)});
           await assertSafe(outcome, {heldName: writerName, otherName: 'collectUnreachableImageRecords'})(context.backend);
         });
       });
@@ -231,7 +233,7 @@ for (const [backendName, create] of BACKENDS) {
   // sweepRecords' own check: it refuses to sweep the root, which it reads before its transaction.
   test(`ft9p ${backendName}: sweepRecords([a, b]), with setRoot to b committed between its checks and its commit`, async () => {
     await withImage(create, async (context) => {
-      const outcome = await interleave(context.backend, {
+      const outcome = await interleave(context.backend, {imageId: IMAGE, 
         held: () => context.images.sweepRecords(IMAGE, ['a', 'b']),
         other: () => context.images.setRoot(IMAGE, 'b'),
       });
