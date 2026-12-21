@@ -8,8 +8,9 @@
 // place to look. One contract test, `test/graph-root-policy.test.js`, lists every rule.
 //
 // The graph layer recognizes these conventions by stored ids, metadata values and Shape ids only.
-// It imports nothing from the Smalltalk, Common Lisp or Project owners that define them, because
-// dependencies point from languages to the image graph, never back.
+// It imports nothing from the language or Project owners that define them, because dependencies
+// point from languages to the image graph, never back. A NEUTRALITY test forbids generic graph
+// modules from naming the foreign-runtime language personalities, even in comments.
 //
 // Retention contract: these are exactly the rules of main 95e5e04. Removing or narrowing one can
 // let garbage collection sweep a live record, so that is a retention decision of its own, never a
@@ -86,10 +87,8 @@ function isSmalltalkIntrinsicRoot(record) {
   return record.kind === 'object' && SMALLTALK_GLOBAL_NAMESPACE_SHAPE_IDS.has(record.shape?.objectId);
 }
 
-// Namespace and system descriptors. Today these are the Common Lisp personality's namespace
-// (`common-lisp/namespace/v1`), its sentinel (`{commonLisp: 'sentinel'}`) and its systems
-// (`{commonLisp: 'defsystem'}`). The rule itself names no language: any id ending in
-// `/namespace/v1`, and any metadata field whose value is `sentinel` or `defsystem`.
+// Generic namespace objects, sentinels and system descriptors of any language personality: any id
+// ending in `/namespace/v1`, and any metadata field whose value is `sentinel` or `defsystem`.
 function isNamespaceOrSystemDescriptorRoot(record) {
   const id = recordIdOf(record);
   if (id === null) return false;
