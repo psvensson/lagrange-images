@@ -59,7 +59,9 @@
 // launcher before the guardian's scope, the rename of the go record or of the release record. The
 // keeper acts on no absence until that work has ended, which it learns by taking the run's in-flight
 // lock (.lab/runs/<run id>.inflight), and a record it cannot read (L2a-L2c) is not an absent one.
-// G0g and K0h make the guardian's and the keeper's part of that lock fail their readiness.
+// G0g and K0h make the guardian's and the keeper's part of that lock fail their readiness. E3f: a
+// record that is listed is not absent when the program that would compare the listing fails (L2d),
+// and a release record that is not the script's own lets no keeper go (L4a, L4b).
 //
 // The registration cases (R) make one record of the holders' fail to be written or renamed into
 // place, or the script's own start time unreadable: the run is refused before anything of it starts,
@@ -95,7 +97,7 @@ function which(name) {
   return found;
 }
 const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run'), setsid: which('setsid'), perl: which('perl'), mv: which('mv'),
-  cat: which('cat')});
+  cat: which('cat'), grep: which('grep')});
 
 // Run ids handed out in order, or random.
 const RUN_IDS = (process.env.LAB_PROOF_RUN_IDS ?? '').split(',').filter(Boolean);
@@ -268,6 +270,16 @@ const MUTANTS = {
     supervisor: [], script: [],
     guardian: [['    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine"; then',
       '    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine" || :; then']],
+  },
+  // E3f. A failed comparison of the listing stands for the record's absence, as E3e's grep let it.
+  'grep-error-is-absence': {
+    supervisor: [], script: [],
+    guardian: [['    [[ $\'\\n\'$names$\'\\n\' == *$\'\\n\'"${1##*/}"$\'\\n\'* ]] || return 1\n', '    ! grep -qxF -- "${1##*/}" <<< "$names" && return 1\n']],
+  },
+  // E3f. The keeper leaves on any release record that is not empty while the script lives, as E3e's did.
+  'release-marker-unchecked': {
+    supervisor: [], script: [],
+    guardian: [['    record "$RELEASED"\n    case $?:$REC in\n', '    [ -s "$RELEASED" ] && leave_released\n    record "$RELEASED"\n    case $?:$REC in\n']],
   },
   // E3e. The keeper acts on what is absent at once, without waiting for the script's work in flight.
   'keeper-ignores-inflight': {supervisor: [], script: [], guardian: [['  until flock -n 6; do\n', '  until :; do\n']]},
@@ -2121,6 +2133,17 @@ if [ -e '${root}/go-read-fails' ] && [ "\${caller[1]:-}" = .lab/guardian.sh ] &&
 fi
 exec '${REAL.cat}' "$@"
 `;
+// A stand-in for grep that fails (exit 2) once, for the keeper alone, once the stand-in cat has cut its
+// reading of the go record and while '<root>/grep-fails' exists (E3f, L2d).
+const grepFailsAfterGoCut = (runId, root) => `#!/bin/bash
+mapfile -d '' -t caller < "/proc/$PPID/cmdline" 2>/dev/null
+if [ -e '${root}/grep-fails' ] && [ -e '${root}/go-read-failed' ] && [ "\${caller[1]:-}" = .lab/guardian.sh ] && [ "\${caller[2]:-}" = --keep ] &&
+  rm -- '${root}/grep-fails' 2>/dev/null; then
+  date +%s%N > '${root}/grep-failed'
+  exit 2
+fi
+exec '${REAL.grep}' "$@"
+`;
 // The order of the first facts in the run's evidence file that match each predicate: their indices.
 const evidenceOrder = (run, ...predicates) => { const evidence = evidenceOf(run); return predicates.map((predicate) => evidence.findIndex(predicate)); };
 const keeperSays = (t) => (fact) => fact.t === t && fact.gate === 'keeper';
@@ -2182,16 +2205,19 @@ test('[L1] the remote script killed while its guardian\'s launcher has not yet s
   }
 });
 
-for (const [id, mode, label] of [
+for (const [id, mode, label, grepFails = false] of [
   ['L2a', 'fail-empty', 'failed with nothing read'],
   ['L2b', 'prefix-fail', 'failed after part of the record'],
   ['L2c', 'cut-ok', 'cut inside the start time, and succeeded'],
+  // E3f: the record is listed, and the comparison of the listing fails.
+  ['L2d', 'fail-empty', 'failed with nothing read, and the keeper\'s comparison of the listing failed', true],
 ]) {
   test(`[${id}] the remote script killed while its input's writer lives on, and the keeper's first reading of the go record ${label}: the run goes on with both locks held, takes the controller's end command, and the keeper's gate settles it once the guardian is done`, GCASE, async (t) => {
-    const run = await startedTree({input: 'independent', standIns: {cat: goReadCut(mode)}});
+    const run = await startedTree({input: 'independent', standIns: {cat: goReadCut(mode), ...(grepFails ? {grep: grepFailsAfterGoCut} : {})}});
     try {
       const contenders = await contendBoth(run);
       writeFileSync(join(run.root, 'go-read-fails'), '');
+      if (grepFails) writeFileSync(join(run.root, 'grep-fails'), '');
       process.kill(run.bash.pid, 'SIGKILL');
       await run.within(run.exited, 10_000, 'the remote script\'s death');
       await goReadFailed(run);
@@ -2218,6 +2244,7 @@ for (const [id, mode, label] of [
       await assertNothingLeft(run, {except: [run.sibling.pid]});
     } finally {
       rmSync(join(run.root, 'go-read-fails'), {force: true});
+      rmSync(join(run.root, 'grep-fails'), {force: true});
       run.sibling?.kill('SIGKILL');
       await run.cleanup();
     }
@@ -2304,3 +2331,57 @@ test('[L3rel] the remote script killed while the rename of its release record is
     await run.cleanup();
   }
 });
+
+// E3f: a release record that is not the script's own (a whole one with other content, or one without its
+// line's end) appears while the script lives. It lets the keeper go neither then nor once the script is
+// gone: both locks stay held while the run's tree runs and after it has ended, until the record is
+// absent; then the keeper takes the run over and its four-scope gate settles it.
+for (const [id, marker, label] of [
+  ['L4a', 'released=early\n', 'a whole release record that is not the script\'s'],
+  ['L4b', 'released=script', 'a release record without its line\'s end'],
+]) {
+  test(`[${id}] ${label} appears while the remote script lives: the keeper keeps custody, also once the script is killed and the run has ended, and settles the run only once that record is gone`, GCASE, async (t) => {
+    const run = await startedTree({input: 'independent'});
+    try {
+      const contenders = await contendBoth(run);
+      writeFileSync(runRecord(run, 'released'), marker);
+      // Past two of the keeper's polls, then the script killed while the run's tree goes on.
+      await sleep(2500);
+      process.kill(run.bash.pid, 'SIGKILL');
+      await run.within(run.exited, 10_000, 'the remote script\'s death');
+      await sleep(5000);
+      const tree = Object.fromEntries(Object.entries(run.tree.pids).map(([name, pid]) => [name, alive(pid)]));
+      t.diagnostic(`5 s after the kill: tree alive ${JSON.stringify(tree)}; keeper ${JSON.stringify(evidenceOf(run).filter((fact) => fact.t === 'keeper'))}`);
+      for (const [index, each] of contenders.entries()) {
+        const got = await gotYet(each);
+        assert.equal(got, 'waiting', `the ${index === 0 ? 'machine' : 'checkout'} contender got its lock while the run's tree runs, on a release record that is not the script's`);
+      }
+      assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the run goes on');
+      assert.equal(factOf(run, (fact) => fact.t === 'keeper' && fact.phase === 'left'), null, 'the keeper left on a release record that is not the script\'s');
+      assert.ok(alive(run.keeper.pid), 'the keeper is gone');
+      assert.ok(Object.values(tree).every(Boolean), 'the tree did not outlive the script');
+      assert.equal(factOf(run, isHandOver), null, 'the keeper took the run over while the release record stands');
+      assert.ok(factOf(run, (fact) => fact.t === 'keeper' && fact.phase === 'unknown' && /release record/.test(fact.reason)),
+        'the keeper did not say that the release record is not the script\'s');
+      // The run ends through the input that outlived the script; the record still stands.
+      run.write('{"end":true}\n');
+      await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'finished', 30_000);
+      assert.equal((await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'done')).code, 0);
+      await gone(run.guardian.pid, 'the guardian', 30_000);
+      await sleep(3000);
+      for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the release record stands');
+      assert.equal(factOf(run, isHandOver), null, 'the keeper took the run over while the release record stands');
+      assert.ok(alive(run.keeper.pid), 'the keeper left while the release record stands');
+      // The record is taken away: absent now, the keeper takes the run over and its gate settles the run.
+      rmSync(runRecord(run, 'released'));
+      await laterFact(run, isHandOver, 15_000);
+      await assertContendersAfterSettle(run, contenders, {gate: 'keeper'});
+      await assertSettlement(run, {lifecycle: 'handoff', gate: 'keeper'});
+      assert.equal(safeRead(runRecord(run, 'released')), 'released=keeper\n', 'the release record is not the keeper\'s');
+      await assertNothingLeft(run, {except: [run.sibling.pid]});
+    } finally {
+      run.sibling?.kill('SIGKILL');
+      await run.cleanup();
+    }
+  });
+}

@@ -31,7 +31,8 @@
 #     scope, watching the script's own pid and start time) before anything of the run starts;
 #  2. watches the script and the run's release record (.lab/runs/<run id>.released). The script
 #     writes that record only once its gate has settled the run and it has proven the keeper still
-#     holds both locks; the keeper then leaves;
+#     holds both locks; the keeper then leaves. Only that record, whole as the script writes it
+#     (`released=script`), lets it go: anything else there is no release, and it says so once;
 #  3. once the script is known to be gone, waits until it can take the run's in-flight lock (`waiting`,
 #     said once): every record the script left is final then. A release record of the script's lets it
 #     leave. With none, it takes the run over: it renames the holder record onto one that names it
@@ -98,7 +99,8 @@ holds_lock() {
 }
 # What one of the run's records says, from one checked reading (`record <path>`). Whole (0, its one
 # line in REC): `cat` succeeded and gave exactly one line with its end. Absent (1): the reading failed,
-# and a listing of the record's directory that succeeded does not name it. Unknown (2): anything else,
+# and a listing of the record's directory that succeeded does not name it, compared within the shell,
+# so that no other program's failure can stand for the record's absence. Unknown (2): anything else,
 # a reading that failed or came back without its line's end among it.
 record() {
   local text names
@@ -109,8 +111,8 @@ record() {
       *$'\n'*$'\n'|'') ;;
       *$'\n') REC=${text%$'\n'}; return 0 ;;
     esac
-  elif names=$(ls -A -- "${1%/*}" 2>/dev/null) && ! grep -qxF -- "${1##*/}" <<< "$names"; then
-    return 1
+  elif names=$(ls -A -- "${1%/*}" 2>/dev/null); then
+    [[ $'\n'$names$'\n' == *$'\n'"${1##*/}"$'\n'* ]] || return 1
   fi
   return 2
 }
@@ -240,10 +242,21 @@ script=$SHELL_PID:$SHELL_START"; then
     exit 71
   fi
 
-  # 2. Until the script has released the run, or is known to be gone.
+  # 2. Until the script has released the run, or is known to be gone. The release record is read as
+  # every record the keeper decides on is: only the script's own, whole, lets it go. Anything else
+  # keeps it here; it says so once that has stood for two readings, since a release the script renames
+  # into place between a failed reading and its listing reads as unknown once.
   UNKNOWN=
+  MARKED=0
   while :; do
-    [ -s "$RELEASED" ] && leave_released
+    record "$RELEASED"
+    case $?:$REC in
+      0:released=script) leave_released ;;
+      1:*) MARKED=0 ;;
+      *)
+        MARKED=$((MARKED + 1))
+        [ "$MARKED" != 2 ] || fact '"phase":"unknown","reason":"the release record cannot be read, or is not a release by the script: the keeper stays"' ;;
+    esac
     case $(observe "$SHELL_PID" "$SHELL_START") in
       gone) break ;;
       alive) UNKNOWN= ;;

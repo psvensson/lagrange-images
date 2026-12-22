@@ -250,14 +250,17 @@ still alive as recorded and still holding both locks: then it writes `.lab/runs/
 and exits, and the keeper, seeing that record, removes the holder record if it is still this run's
 and leaves. A keeper not proven at that moment is reported lost (`keeper-lost`, exit 79, and no
 release record): the script has held both locks until its gate settled, but the run had no second
-holder. The keeper reads the release record once a second and observes the script. Once the script
-is known to be gone (no process of its pid, another process under it, or a zombie), the keeper decides
+holder. The keeper reads the release record once a second, in the checked way described below, and
+observes the script. Only the script's own release record, whole as the script writes it, lets it
+leave; anything else there (another content, a record cut short or unreadable) is no release: it says
+so once (`unknown`) and stays (bead `lagrange-images-1abv`, E3f). Once the script is known to be gone (no process of its pid, another process under it, or a zombie), the keeper decides
 nothing until it can take the in-flight lock on its descriptor 6 (it says once that it is `waiting`):
 until then a rename of the script's, a gate pass or the guardian's launch may still be in flight, and
 could still write a record or start something of the run. Once it holds the lock, every record the
 script left is final, and the keeper reads each it decides on in one checked reading: whole (the read
 succeeded with exactly one line and its end), absent (the read failed and a listing of the directory
-that succeeded lacks it), or unknown. A release record of the script's lets it leave; one it cannot
+that succeeded lacks it, compared within the shell, so that no other program's failure can stand for
+an absence), or unknown. A release record of the script's lets it leave; one it cannot
 read, or that is not the script's, keeps it waiting with both locks (`unknown`, said once); only an
 absent one lets it take the run over: it says so (`handoff`), and
 renames its own holder record onto the script's if that is still the script's exact text. A record
