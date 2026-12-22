@@ -215,36 +215,53 @@ holder record, as the Lagrange repository's `docs/development/home-lab.md` sets 
 for the whole wait refuses the run (exit 98), and its files go to the other workers. Inside that
 lock it takes the checkout's own lock.
 
-The session script is not the only holder of the two locks (bead `lagrange-images-1abv`). It starts
-the lock guardian, `scripts/lab-guardian.sh`, in its own scope, `lab-images-<run id>-guardian.scope`,
-and its own session. The guardian inherits the same two open locks; nothing re-opens or re-acquires
-either. Before anything of the run starts, the script proves the guardian ready from outside: the
-process it launched is alive, its descriptors 8 and 9 hold the machine's and the checkout's flock,
-and it leads its own session in its own scope. A guardian not proven ready within 10 s is killed
-with its launcher, the release gate runs, and the run is refused (exit 72). Every record the two
-holders keep is written whole or not at all, beside its place and then renamed onto it, and every
-write is checked. A holder record that cannot be written refuses the run before anything starts
-(exit 70). A guardian that cannot write its readiness record leaves at once, and the run is refused
-(exit 72). If the script cannot write the gate's record of the guardian's scope, or the go itself,
-the guardian is killed, the gate settles, and the run is refused (exit 72). Only once both records
-are in place does the script write the go, and only then does the guardian start the supervisor. If
-the script dies (an OOM kill, a `kill -9` of the session, its process group or its scope), the
-guardian still holds both locks, takes the holder record over, and removes it as the last holder. A
-record it cannot rewrite still names the script, and the guardian says so. The guardian takes over
-only once the script is known to be gone: no process of its pid, another process under it, or a
-zombie. A script it cannot read is not gone: the guardian takes nothing over, leaves the record
-alone and says so (`unknown`). A guardian that cannot read the script's start time as it starts
-reads it again; if it still cannot, it leaves without touching the record, and the run is refused
-(exit 72). The script's death alone
-does not stop the run while the session's input stays open: sshd, not the script, holds the input's
-writing end. The run goes on under the guardian until the controller's end command, the input's
-close, the wall limit or another stop, and the guardian's gate settles it before the locks go. If the
-guardian dies, or leaves without its done record, the script's own gate stops and settles the run
-before the locks go (exit 78, and the worker's supervision fails). Both holders lost at once is not
-covered. Nor is the script's death after the guardian has settled its three scopes and left in the
-ordinary way, while the script's own gate cannot yet settle: the script is then the only holder, and
-its death frees both locks once its gate's short-lived processes have ended, without the four-scope
-answer. The witness H1 (bead `lagrange-images-1abv`, E3c) showed this; it is open for protocol review.
+Two processes hold the two locks, and a third launches the run (bead `lagrange-images-1abv`, E3d).
+The session script holds them, and so does its release keeper, `scripts/lab-guardian.sh --keep`, in a
+scope of its own, `lab-images-<run id>-keeper.scope`, outside the four the gate proves, and in its own
+session. The keeper inherits the same two open locks; nothing re-opens or re-acquires either. It
+launches nothing, reads no input, and runs with the thermal reader's limits (50% of a CPU, 256M, 32
+tasks). The guardian, `scripts/lab-guardian.sh`, in `lab-images-<run id>-guardian.scope` and its own
+session, only launches: it is started with both locks closed, so neither it nor the supervisor nor the
+tree holds one. The script first reads its own start time (a read it cannot complete refuses the run,
+exit 70), then starts the keeper with its pid and start time, and proves the keeper ready from outside
+before anything else: the process it launched is alive as recorded, its descriptors 8 and 9 hold the
+machine's and the checkout's flock, it leads its own session in its own scope, and it watches this
+script. A keeper not proven ready within 10 s is killed, the gate settles, and the run is refused
+(exit 72) before the guardian starts. The script then proves the guardian ready the same way, except
+that it must hold neither lock. A guardian not proven ready within 10 s is killed with its launcher,
+the gate runs, and the run is refused (exit 72). Every record the holders keep is written whole or not
+at all, beside its place and then renamed onto it, and every write is checked. A holder record that
+cannot be written refuses the run before anything starts (exit 70). A keeper or guardian that cannot
+write its readiness record leaves at once, and the run is refused (exit 72). If the script cannot
+write the gate's record of the guardian's scope, or the go itself, the guardian is killed, the gate
+settles, and the run is refused (exit 72). Only once both records are in place does the script write
+the go, and only then does the guardian start the supervisor; when the supervisor has exited, the
+guardian writes its done record with the supervisor's code and leaves.
+
+The run is released once, by its gate owner: the script while it lives, the keeper once it has taken
+the run over. The script releases it after its gate has settled, and only after proving the keeper
+still alive as recorded and still holding both locks: then it writes `.lab/runs/<run id>.released`
+and exits, and the keeper, seeing that record, removes the holder record if it is still this run's
+and leaves. A keeper not proven at that moment is reported lost (`keeper-lost`, exit 79, and no
+release record): the script has held both locks until its gate settled, but the run had no second
+holder. The keeper reads the release record once a second, observes the script, and reads the
+record again. Only once the script is known to be gone (no process of its pid, another process under
+it, or a zombie) and never released the run does it take the run over: it says so (`handoff`), and
+renames its own holder record onto the script's if that is still the script's exact text. A record
+it cannot rewrite still names the script, and the keeper says so. A script it cannot read is not
+gone, at any read: the keeper takes nothing over, leaves the record alone and says so (`unknown`).
+After a handoff, if the guardian was told to go, the keeper waits until the guardian is gone: the
+script's death alone does not stop the run while the session's input stays open, since sshd, not
+the script, holds the input's writing end. The run goes on until the controller's end command, the
+input's close, the wall limit or another stop. Without a go nothing of the run started, and the gate
+fences the guardian's scope at once. Then the keeper runs the same four-scope gate until it settles,
+writes the release record, removes the holder record and leaves. So the locks are never held by one
+holder alone from the go to the release, and the script's death after the guardian's ordinary exit
+(H1, E3c) leaves them with the keeper until the four scopes are proven. If the guardian dies, or
+leaves without its done record, the gate owner reports it lost (`guardian-lost`, with who saw it),
+and its gate stops and settles the run before the locks go (exit 78 from the script, and the
+worker's supervision fails). The script and the keeper both lost is not covered; before the keeper is
+proven ready, the script's death leaves only a stale record, and nothing of the run has started.
 
 The guardian starts `scripts/lab-supervisor.mjs` in the run's first scope,
 `lab-images-<run id>-supervisor.scope`. The supervisor:
@@ -277,10 +294,10 @@ The guardian starts `scripts/lab-supervisor.mjs` in the run's first scope,
 - stops by writing each scope's `cgroup.kill`. This kills every process in it, whatever its
   session, working directory or parent. A run that ends on its own is emptied the same way.
 
-When the supervisor has exited, however it ended, the guardian runs its release gate
-(`lab-supervisor.mjs --settle --gate guardian`) until it proves all three scopes empty or gone. Then
-the script runs its own (`--gate script`), which proves all four, the guardian's scope first, and
-only then releases the locks. Each answer of a gate names that gate. The gate asks systemd
+When the guardian is done, however the run ended, the gate owner runs its release gate
+(`lab-supervisor.mjs --settle --gate script`, or `--gate keeper` after a handoff) until it proves all
+four scopes empty or gone, the guardian's first, and only then is the run released. Both gates prove
+the same four units in the same order; each answer names its gate. The gate asks systemd
 for each unit's cgroup and also reads the cgroups recorded in `.lab/runs/<run id>.scopes` (the
 supervisor's) and `.lab/runs/<run id>.guardian-scope` (the guardian's, as the script verified it).
 The guardian's scope comes first, then the supervisor's: everything of the run starts in the one
@@ -290,26 +307,26 @@ and an unknown scope keeps both locks held. The gate reports what holds them aft
 then twice a minute. A stopped worker's files go back on the queue once, as a dropped worker's do.
 
 The verdict has two parts. **Coverage**: every file ran to completion somewhere. **Supervision**:
-every worker's cleanup is confirmed, which needs the `settled` answer of the gate of the run's last
-holder (`settlementOf` in `scripts/lab-suite.mjs`). That is the script's gate, over all four scopes,
-also when the guardian was lost. It is the guardian's, over its three, only when the guardian took
-the holder record over: the script was gone, and the guardian was the last holder. Which answer came
-first or last decides nothing, and an answer that does not prove every scope of its gate, unit by
-unit (the same number of units, each the expected one at its place, each settled), does not count.
-Each session is judged against the run id the controller issued, never one read from its facts. A
-fact that names another run id fails the worker, and so does contradictory evidence: a takeover
-alongside any answer of the script's gate, or alongside the script's report that the guardian left
-without its done record. The script's gate runs only once the guardian has left, and the guardian
-takes over only once the script is gone, so neither pair can be true. A worker is `clean` when that answer came and the supervisor, if it admitted the run, finished
-and emptied its scopes itself. It is `failed` when the supervisor could not empty them, left no
-finished record, a gate reported scopes it could not settle and never settled, or a gate said
-settled without proving every scope it owns. It is `unconfirmed` when the session ended without that
-answer: the worker may still hold the run. A guardian's settlement followed by the session's end is
-`unconfirmed`, and followed by a script gate that could not settle is `failed`. A worker whose
-guardian left without its done record is `failed` whatever the transport's exit, even when the
-script's gate settled. Its reasons say whether the guardian could not write that record, whether
-its own gate had settled, and, when the script's gate never answered, that the session ended first.
-Its `.lab/runs/<run id>.jsonl` says how it ended.
+every worker's cleanup is confirmed, which needs the answer that counts (`settlementOf` in
+`scripts/lab-suite.mjs`): the last gate owner's `settled` answer over all four scopes, followed by
+that owner's `released`. The owner is the script before a `handoff` and the keeper after it. Which
+answer came first or last decides nothing, an answer of three scopes never counts, and an answer
+that does not prove every scope of its gate, unit by unit (the same number of units, each the
+expected one at its place, each settled), does not count. A script's answer after a handoff (a pass
+the script started before it died, whose output arrived late) is recorded but neither counted nor a
+conflict. Each session is judged against the run id the controller issued, never one read from its
+facts. A fact that names another run id fails the worker, and so does contradictory evidence: two
+handoffs; an answer, release or loss report of the keeper's without a handoff before it; or a
+release, `keeper-lost` or `guardian-lost` of the script's after one. A worker is `clean` when the
+answer that counts came, the guardian's done record came before it (when anything of the run
+started), and the supervisor, if it admitted the run, finished and emptied its scopes itself, with
+none of `unrecorded`, `unreleased`, `guardian-lost` or `keeper-lost`. It is `failed` when the
+supervisor could not empty them, left no finished record, a gate reported scopes it could not settle
+and never settled, a gate said settled without proving every scope it owns, the guardian was lost or
+could not write its done record (whatever the transport's exit, even when the gate settled), the
+keeper was lost, or the release record could not be written. It is `unconfirmed` when the session
+ended without that answer and its release: the worker may still hold the run. Its reasons say which,
+and `.lab/runs/<run id>.jsonl` says how it ended.
 The run is ok only when both parts are. A clean stop does not fail it: the stopped worker's files
 run elsewhere, and the receipt keeps the stop's first cause.
 
@@ -319,9 +336,11 @@ The receipt's `supervision` names, for each worker:
 - the admission reading;
 - the scope, and the limits the kernel applied;
 - the first stop;
-- how the scopes emptied, the run's lifecycle (normal, taken over by the guardian, guardian lost, or
+- how the scopes emptied, the run's lifecycle (normal, handed off to the keeper, guardian lost, or
   contradictory, with the conflict), the settlement that counts (none when contradictory), and every
-  answer of either gate, in order, with the run id each names;
+  answer of either gate, in order, with the run id each names, an orphaned script answer marked;
+- the record outcomes (the guardian's done, the release, the handoff, any guardian or keeper lost),
+  kept apart from what the stream showed (the transport's exit code, how many facts, the last);
 - its supervision verdict.
 
 Every reading is in the `.thermal.jsonl` file beside the receipt, and on the worker in
@@ -333,14 +352,14 @@ copied into this repository, and a run refuses to start without it:
 ```
 
 The supervisor's and the gate's decisions are proved in CI by `test/lab-supervisor.test.js`, and
-the verdict and the script's shape by `test/lab-suite.test.js`. The real scopes, the kill, the locks,
-the guardian, the gate and the owner's reader are proved on a lab host by
-`scripts/lab-supervisor-proof.mjs`. That proof uses a harmless tree of sleeping processes, readings
-from a simulated sysfs tree (a FIFO for a read that never returns), stand-ins for a failing
-`systemctl` or one that cannot look up the guardian's unit, a `cat` that fails one read of the
-script's start time by the guardian, a wrong memory limit, a guardian that is slow, starts only once
-the script is gone, fails or lacks its scope, session or locks, and an `mv` that cannot rename a
-record into place,
+the verdict, the script's shape and the holders' reading of a process by `test/lab-suite.test.js`.
+The real scopes, the kill, the locks, the keeper, the guardian, the gate and the owner's reader are
+proved on a lab host by `scripts/lab-supervisor-proof.mjs`. That proof uses a harmless tree of
+sleeping processes, readings from a simulated sysfs tree (a FIFO for a read that never returns),
+stand-ins for a failing `systemctl` or one that cannot look up the guardian's unit, a `cat` that
+fails or cuts short a read of the script's start time, a wrong memory limit, a keeper or guardian
+that is slow, starts only once the script is gone, fails, lacks its scope or session, or holds the
+wrong locks, and an `mv` that cannot rename a record into place,
 read-only files where a record is first written, a FIFO as the session's input whose writer outlives
 the script, and two independent contenders, one blocked on each lock, to show that neither lock is
 free before the gate whose answer counts has settled. Its mutants must fail it (see the file).

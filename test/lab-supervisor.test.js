@@ -424,26 +424,27 @@ test('the release gate settles a unit only on evidence: no answer, or a cgroup i
   }
 });
 
-test('one pass of the release gate asks for the supervisor\'s scope first, kills what is not settled, and settles only when every scope is', () => {
+test('one pass of the release gate asks for the guardian\'s scope first, then the supervisor\'s, kills what is not settled, and settles only when every scope is', () => {
+  const GUARDIAN_UNIT = `lab-images-${RUN}-guardian.scope`;
   const asked = [];
   const killed = [];
-  const answers = {[SUPERVISOR_UNIT]: notFound, [THERMAL_UNIT]: active(THERMAL_UNIT), [RUN_UNIT]: active(RUN_UNIT)};
+  const answers = {[GUARDIAN_UNIT]: notFound, [SUPERVISOR_UNIT]: notFound, [THERMAL_UNIT]: active(THERMAL_UNIT), [RUN_UNIT]: active(RUN_UNIT)};
   const states = {[cgroupFor(THERMAL_UNIT)]: 'empty', [cgroupFor(RUN_UNIT)]: 'populated'};
-  const pass = () => settleRun({runId: RUN, gate: SETTLE_GATE.GUARDIAN, recorded: {[RUN_UNIT]: cgroupFor(RUN_UNIT)}, ask: (unit) => { asked.push(unit); return answers[unit]; },
+  const pass = () => settleRun({runId: RUN, gate: SETTLE_GATE.KEEPER, recorded: {[RUN_UNIT]: cgroupFor(RUN_UNIT)}, ask: (unit) => { asked.push(unit); return answers[unit]; },
     stateOf: (path) => states[path] ?? 'unknown', kill: (path) => killed.push(path)});
   const first = pass();
-  assert.deepEqual(asked, [SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT]);
-  assert.deepEqual([first.settled, first.units.map(({state}) => state), killed], [false, ['settled', 'settled', 'populated'], [cgroupFor(RUN_UNIT)]]);
+  assert.deepEqual(asked, [GUARDIAN_UNIT, SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT]);
+  assert.deepEqual([first.settled, first.units.map(({state}) => state), killed], [false, ['settled', 'settled', 'settled', 'populated'], [cgroupFor(RUN_UNIT)]]);
   states[cgroupFor(RUN_UNIT)] = 'empty';
   assert.equal(pass().settled, true);
   answers[SUPERVISOR_UNIT] = {ok: false, detail: 'Failed to connect to bus'};
   assert.equal(pass().settled, false, 'a supervisor scope systemd cannot answer for proves nothing about the others');
 });
 
-test('the script\'s gate proves the guardian\'s scope first, then the supervisor\'s, and kills a guardian scope that is not settled', () => {
+test('the script\'s gate and the keeper\'s are one gate: each proves the guardian\'s scope first, then the supervisor\'s, and kills a guardian scope that is not settled', () => {
   const GUARDIAN_UNIT = `lab-images-${RUN}-guardian.scope`;
   assert.deepEqual(runUnitsWithGuardian(RUN), [GUARDIAN_UNIT, SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT]);
-  assert.deepEqual(runUnits(RUN), [SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT], 'the guardian\'s own gate does not include the scope it runs in');
+  assert.deepEqual(runUnits(RUN), [SUPERVISOR_UNIT, THERMAL_UNIT, RUN_UNIT]);
   const asked = [];
   const killed = [];
   const answers = {[GUARDIAN_UNIT]: notFound, [SUPERVISOR_UNIT]: notFound, [THERMAL_UNIT]: notFound, [RUN_UNIT]: notFound};
@@ -456,22 +457,28 @@ test('the script\'s gate proves the guardian\'s scope first, then the supervisor
     'a launch left in the guardian\'s scope is killed before the locks can go');
   states[cgroupFor(GUARDIAN_UNIT)] = 'gone';
   assert.equal(pass(SETTLE_GATE.SCRIPT).settled, true);
+  states[cgroupFor(GUARDIAN_UNIT)] = 'populated';
+  killed.length = 0;
   asked.length = 0;
-  assert.equal(pass(SETTLE_GATE.GUARDIAN).settled, true);
-  assert.deepEqual(asked, runUnits(RUN));
-  assert.throws(() => pass('controller'), /unknown release gate/);
+  const keeper = pass(SETTLE_GATE.KEEPER);
+  assert.deepEqual([keeper.settled, keeper.units[0].state, killed, asked], [false, 'populated', [cgroupFor(GUARDIAN_UNIT)], runUnitsWithGuardian(RUN)]);
+  states[cgroupFor(GUARDIAN_UNIT)] = 'gone';
+  assert.equal(pass(SETTLE_GATE.KEEPER).settled, true);
+  for (const gate of ['controller', 'guardian']) assert.throws(() => pass(gate), /unknown release gate/, gate);
 });
 
-test('each release gate names itself: the guardian\'s proves the run\'s three scopes, the script\'s all four with the guardian\'s record, and nothing else is a gate', () => {
-  assert.deepEqual(gateUnits(RUN, 'guardian'), runUnits(RUN));
-  assert.deepEqual(gateUnits(RUN, 'script'), runUnitsWithGuardian(RUN));
+test('the release gate names who runs it, the script or the keeper; both prove all four scopes with the guardian\'s record, and nothing else is a gate', () => {
+  assert.deepEqual(Object.values(SETTLE_GATE).sort(), ['keeper', 'script']);
+  for (const gate of ['script', 'keeper']) assert.deepEqual(gateUnits(RUN, gate), runUnitsWithGuardian(RUN), gate);
+  assert.throws(() => gateUnits(RUN, 'guardian'), /unknown release gate/, 'the guardian runs no gate');
   const base = ['--run-id', RUN, '--scopes', 's', '--evidence', 'e'];
-  assert.deepEqual(parseSettleArgs(['--settle', '--gate', 'guardian', ...base]),
-    {gate: 'guardian', runId: RUN, scopes: 's', evidence: 'e', guardian: null, report: false});
+  assert.deepEqual(parseSettleArgs(['--settle', '--gate', 'keeper', ...base, '--guardian', 'g']),
+    {gate: 'keeper', runId: RUN, scopes: 's', evidence: 'e', guardian: 'g', report: false});
   assert.deepEqual(parseSettleArgs(['--settle', '--gate', 'script', ...base, '--guardian', 'g', '--report']),
     {gate: 'script', runId: RUN, scopes: 's', evidence: 'e', guardian: 'g', report: true});
-  for (const argv of [base, ['--gate', 'controller', ...base], ['--gate', 'script', ...base], ['--gate', 'guardian', ...base, '--guardian', 'g'],
-    ['--gate', 'guardian', '--run-id', 'x', '--scopes', 's', '--evidence', 'e'], ['--gate', 'guardian', ...base, '--extra']]) {
+  for (const argv of [base, ['--gate', 'controller', ...base, '--guardian', 'g'], ['--gate', 'script', ...base], ['--gate', 'keeper', ...base],
+    ['--gate', 'guardian', ...base, '--guardian', 'g'], ['--gate', 'guardian', ...base],
+    ['--gate', 'keeper', '--run-id', 'x', '--scopes', 's', '--evidence', 'e', '--guardian', 'g'], ['--gate', 'keeper', ...base, '--guardian', 'g', '--extra']]) {
     assert.equal(parseSettleArgs(['--settle', ...argv]), null, argv.join(' '));
   }
 });

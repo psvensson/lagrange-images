@@ -50,9 +50,11 @@
 // someone's directory. Everything runs under `nice`. A run on a worker:
 // - holds the machine's lock (`${LAB_LOCK_DIR:-$HOME/.lab}/machine.lock`, with its holder record,
 //   as the Lagrange repository's docs/development/home-lab.md sets out), then the checkout's lock;
-// - keeps both held by a second holder, the lock guardian (scripts/lab-guardian.sh), in its own
-//   scope and session, proven ready before anything of the run starts, so the session script's
-//   death cannot release them early (bead lagrange-images-1abv);
+// - keeps both held by a second holder, the release keeper (scripts/lab-guardian.sh --keep), in its
+//   own scope and session outside the run's, proven ready before anything of the run starts, so the
+//   session script's death cannot release them before the run is settled: the keeper then runs the
+//   same release gate itself (beads lagrange-images-1abv, lagrange-images-idhw). The guardian that
+//   launches the run holds neither lock;
 // - is admitted only when Lagrange's thermal owner answers headroom-ok, every source it reported
 //   during admission still answering from that source;
 // - runs in its own transient systemd scope, `lab-images-<run id>.scope`, whose CPU, memory and
@@ -74,7 +76,7 @@ import {homedir, hostname, tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
-import {GUARDIAN_EXIT, MEMORY_MAX, RUN_ID, SETTLE_GATE, SUPERVISOR_EXIT, gateUnits} from './lab-supervisor.mjs';
+import {GUARDIAN_EXIT, KEEPER_LIMITS, MEMORY_MAX, RUN_ID, SETTLE_GATE, SUPERVISOR_EXIT, gateUnits} from './lab-supervisor.mjs';
 
 export const LANES = Object.freeze({
   fast: Object.freeze({flag: '--test-skip-pattern=exhaustive-recovery:', sweepsOnly: false}),
@@ -351,20 +353,27 @@ function packSource(source) {
 
 // The program a worker runs for one session (see the header: SAFETY ON THE WORKER). It holds the
 // machine's lock and then the checkout's. It installs the driver, its session framing, the
-// supervisor, the lock guardian and the thermal owner. It starts the guardian (scripts/lab-guardian.sh)
-// in the guardian's own scope and session, holding the same two locks, and proves from outside that
-// it is ready (alive, both locks held on its fds 8 and 9, its own session and scope) before it lets
-// the guardian start the supervisor; a guardian not ready within 10 s is fenced and the run refused
-// (72). Every record the holders need is written whole or not at all (`put`), and checked: a holder
-// record that cannot be written refuses the run before anything starts (70); a guardian scope record
-// or go record that cannot be written fences the guardian, the gate settles, and the run is refused
-// (72). No go is written unless every record before it is in place. The guardian runs the supervisor
-// and then its release gate (`supervisor.mjs --settle --gate guardian`). Once the guardian has left,
-// this script runs its own gate (`--gate script`), the guardian's scope first, and only then releases
-// the locks: also when the supervisor was killed, never started a scope, or left something behind. A
-// guardian that left before its gate settled was lost (78): this gate then stops and settles the run.
-// A gate that cannot prove it keeps the machine held. If this script dies, the guardian still holds
-// both locks and takes the holder record over.
+// supervisor, the holders' program (scripts/lab-guardian.sh) and the thermal owner. Two processes hold
+// both locks, on the same open file descriptions, until the run's release gate has proven all four
+// of its scopes settled: this script, and the release keeper (`guardian.sh --keep`), which it starts
+// first, in the keeper's own scope and session, with its own pid and start time (read in full, or the
+// run is refused: 70). It proves from outside that the keeper is ready (alive as recorded, both locks
+// held on its fds 8 and 9, its own session and scope, watching this script) before anything of the
+// run starts; a keeper not ready within 10 s is fenced and the run refused (72). Then it starts the
+// guardian, with fds 8 and 9 closed, in the guardian's own scope and session, and proves it ready in
+// the same way, holding no lock, before it lets the guardian start the supervisor; a guardian not
+// ready within 10 s is fenced, the gate settles, and the run is refused (72). Every record the run
+// needs is written whole or not at all (`put`), and checked: a holder record that cannot be written
+// refuses the run before anything starts (70); a guardian scope record or go record that cannot be
+// written fences the guardian, the gate settles, and the run is refused (72). No go is written unless
+// every record before it is in place. The guardian runs the supervisor and leaves with its done
+// record. Then this script runs the release gate (`supervisor.mjs --settle --gate script`), all four
+// scopes, the guardian's first: also when the supervisor was killed, never started a scope, or left
+// something behind. A guardian that left without its done record was lost (78): the gate then stops
+// and settles the run. A gate that cannot prove it keeps the machine held. Once it has settled, this
+// script proves the keeper still holds both locks (or reports it lost: 79), and only then writes the
+// release record (.lab/runs/<run id>.released), which lets the keeper leave. If this script is gone
+// before that, the keeper takes the holder record over and runs the same gate itself.
 // `thermalSimulation` ({sysRoot}) is for the lab proof alone: the owner then reads that sysfs tree
 // instead of the machine's sensors.
 export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource, supervisorSource, guardianSource, thermalOwnerSource, runId,
@@ -409,7 +418,7 @@ if ! flock -w ${machineLockWaitSeconds} 8; then
 fi
 HOLDER=$(printf '{"project":"lagrange-images","agent":"%s","controller":"%s","purpose":"%s","sha":"%s","startedAt":"%s","expectedMinutes":%s,"pid":%s}' ${shellQuote(holder.agent)} ${shellQuote(holder.controller)} ${shellQuote(holder.purpose)} ${shellQuote(holder.sha)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ${holder.expectedMinutes} $$)
 put "$LAB_LOCK_DIR/.machine.holder.$$.tmp" "$LAB_LOCK_DIR/machine.holder.json" "$HOLDER" || { emit '{"t":"error","reason":"cannot write the machine holder record"}'; exit 70; }
-# The record goes with the lock, and only while it is still this script's: a guardian that took it
+# The record goes with the lock, and only while it is still this script's: a keeper that took it
 # over removes its own.
 trap '[ "$(cat "$LAB_LOCK_DIR/machine.holder.json" 2>/dev/null)" = "$HOLDER" ] && rm -f "$LAB_LOCK_DIR/machine.holder.json"' EXIT
 if [ -e "$DIR" ] && [ ! -f "$DIR/.lab/owner" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
@@ -433,7 +442,13 @@ NODE=$(command -v node) && "$NODE" --version >/dev/null 2>&1 || { emit '{"t":"er
 PAGE=$(getconf PAGESIZE) && [ -n "$PAGE" ] && [ -z "\${PAGE//[0-9]/}" ] || { emit '{"t":"error","reason":"cannot read the page size"}'; exit 70; }
 for used in ".lab/runs/$RUN".*; do [ ! -e "$used" ] || { emit '{"t":"error","reason":"this run id was used before"}'; exit 70; }; done
 put ".lab/runs/.$RUN.holder.tmp" ".lab/runs/$RUN.holder" "$HOLDER" || { emit '{"t":"error","reason":"cannot write the run holder record"}'; exit 70; }
+# This script's own start time, from a complete reading: the keeper knows this script by it.
+SSTART=
+for _ in 1 2 3 4 5 6 7 8 9 10; do SSTART=$(bash .lab/guardian.sh --start $$ </dev/null 2>/dev/null) && [ -n "$SSTART" ] && break; SSTART=; sleep 0.1; done
+[ -n "$SSTART" ] || { emit '{"t":"error","reason":"cannot read its own start time"}'; exit 70; }
 GUARD=".lab/runs/$RUN.guardian-scope"
+KPID=
+GPID=
 # The release gate: the locks go only once it proves every scope of the run empty or gone, the
 # guardian's first. Whatever it cannot prove keeps the machine held; it reports after a second and
 # then twice a minute.
@@ -447,20 +462,56 @@ settle() {
     sleep 1
   done
 }
+# Whether the keeper, as this script launched it, is ready: alive as recorded, both locks held on its
+# fds 8 and 9, its own session and scope, watching this script.
+keeper_ready() { KPROOF=$(bash .lab/guardian.sh --verify keeper "$RUN" "$KPID" "$LAB_LOCK_DIR/machine.lock" "$DIR/.lab/lock" $$ "$SSTART" </dev/null 2>&1); }
+# The release, once the gate has settled the run: the keeper must still be proven to hold both locks
+# before the release record lets it go. A keeper not proven then was lost (79). A release record
+# that cannot be written leaves the run to the keeper, which, once this script is gone, runs the same
+# gate itself before it lets go.
+release() {
+  settle
+  if ! keeper_ready; then
+    emit '{"t":"keeper-lost","runId":"'"$RUN"'","pid":'"$KPID"',"reason":"'"$(printf %s "$KPROOF" | tr -d '"\\\\\\n')"'"}'
+    exit ${GUARDIAN_EXIT.KEEPER_LOST}
+  fi
+  if put ".lab/runs/.$RUN.released.tmp" ".lab/runs/$RUN.released" "released=script"; then
+    emit '{"t":"released","runId":"'"$RUN"'","gate":"script","pid":'"$$"'}'
+  else
+    emit '{"t":"unreleased","runId":"'"$RUN"'","gate":"script","reason":"cannot write the release record"}'
+  fi
+  exit "$1"
+}
 # The run refused once the guardian may exist: its launcher is fenced (killed here, so nothing it
 # would have started can start later), and the gate settles before the locks go.
 refuse() {
-  kill -KILL "$GPID" 2>/dev/null
+  [ -z "$GPID" ] || kill -KILL "$GPID" 2>/dev/null
   emit '{"t":"refused","reason":"'"$1"'"}'
-  settle
-  exit 72
+  release ${GUARDIAN_EXIT.NOT_READY}
 }
-# The lock guardian: a second holder of both locks, in its own scope and session. It starts the
-# supervisor only once this script has proven it ready and said go.
-systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-guardian.scope" -- setsid bash .lab/guardian.sh "$RUN" $$ "$NODE" -- "$NODE" .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --page-size "$PAGE" --evidence ".lab/runs/$RUN.jsonl" --scopes ".lab/runs/$RUN.scopes"${simulation} <&0 &
+# The release keeper: the second holder of both locks, in its own scope and session, outside every
+# scope the gate proves. It starts nothing; it leaves once this script has released the run, or runs
+# the gate itself if this script is gone before that. Nothing of the run starts until it is proven
+# ready: one that is not is fenced, the gate settles, and the run is refused.
+systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-keeper.scope" -p CPUQuota=${KEEPER_LIMITS.cpuQuotaPercent}% -p MemoryMax=${KEEPER_LIMITS.memoryMax} -p TasksMax=${KEEPER_LIMITS.tasksMax} -- setsid bash .lab/guardian.sh --keep "$RUN" $$ "$SSTART" "$NODE" </dev/null &
+KPID=$!
+READY_BY=$((SECONDS + 10))
+until keeper_ready; do
+  if ! kill -0 "$KPID" 2>/dev/null || [ $SECONDS -ge $READY_BY ]; then
+    kill -KILL "$KPID" 2>/dev/null
+    emit '{"t":"refused","reason":"the release keeper was not ready: '"$(printf %s "$KPROOF" | tr -d '"\\\\\\n')"'"}'
+    settle
+    exit ${GUARDIAN_EXIT.NOT_READY}
+  fi
+  sleep 0.1
+done
+emit '{"t":"keeper","runId":"'"$RUN"'","pid":'"$KPID"',"phase":"ready"}'
+# The guardian: in its own scope and session, holding no lock, so that nothing of the run inherits
+# one. It starts the supervisor only once this script has proven it ready and said go.
+systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-guardian.scope" -- setsid bash .lab/guardian.sh "$RUN" -- "$NODE" .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --page-size "$PAGE" --evidence ".lab/runs/$RUN.jsonl" --scopes ".lab/runs/$RUN.scopes"${simulation} <&0 8>&- 9>&- &
 GPID=$!
 READY_BY=$((SECONDS + 10))
-until PROOF=$(bash .lab/guardian.sh --verify "$RUN" "$GPID" "$LAB_LOCK_DIR/machine.lock" "$DIR/.lab/lock" $$ </dev/null 2>&1); do
+until PROOF=$(bash .lab/guardian.sh --verify guardian "$RUN" "$GPID" "$LAB_LOCK_DIR/machine.lock" "$DIR/.lab/lock" $$ "$SSTART" </dev/null 2>&1); do
   if ! kill -0 "$GPID" 2>/dev/null || [ $SECONDS -ge $READY_BY ]; then
     refuse "the lock guardian was not ready: $(printf %s "$PROOF" | tr -d '"\\\\\\n')"
   fi
@@ -473,13 +524,11 @@ put ".lab/runs/.$RUN.go.tmp" ".lab/runs/$RUN.go" "go=$GPID:\${PROOF%% *}" || ref
 # A signal ends this wait, not the script.
 while kill -0 "$GPID" 2>/dev/null; do wait "$GPID"; done
 if [ ! -s ".lab/runs/$RUN.guardian-done" ]; then
-  emit '{"t":"guardian-lost","runId":"'"$RUN"'","pid":'"$GPID"',"reason":"no done record"}'
-  settle
-  exit 78
+  emit '{"t":"guardian-lost","runId":"'"$RUN"'","pid":'"$GPID"',"by":"script","reason":"no done record"}'
+  release ${GUARDIAN_EXIT.LOST}
 fi
-settle
 CODE=$(sed -n 's/^code=//p' ".lab/runs/$RUN.guardian-done")
-exit "\${CODE:-78}"
+release "\${CODE:-${GUARDIAN_EXIT.LOST}}"
 `;
 }
 
@@ -507,76 +556,98 @@ function provesEveryScope(answer, runId, gate) {
     && expected.every((unit, index) => answer.units[index]?.unit === unit && answer.units[index]?.state === 'settled');
 }
 
-// Which release gate's answer settles one worker's run, from the facts its session delivered and the
-// run id the controller issued (beads lagrange-images-idhw, lagrange-images-1abv). Each holder of the
-// locks runs its own gate, and every answer names it (`gate`): the guardian's proves the run's three
-// scopes, the script's all four, the guardian's first. The script is the run's last holder, and only
-// its answer settles the run, also when the guardian left without its done record (the script's gate
-// then stops and settles the run). The one exception is a guardian that took the holder record over,
-// which it does only once the script is gone: the guardian is then the last holder, and its answer
-// settles the run. Which answer came first or last decides nothing. An answer settles the run only
-// when it proves every scope its gate owns for this run, each settled.
+const isHandoff = (fact) => fact.t === 'keeper' && fact.phase === 'handoff';
+const isAnswer = (fact) => fact.t === 'settled' || fact.t === 'unsettled';
+// Who reported a lost guardian: the script, unless the keeper says it did.
+const lostBy = (fact) => (fact.by === SETTLE_GATE.KEEPER ? SETTLE_GATE.KEEPER : SETTLE_GATE.SCRIPT);
+
+// Which release gate's answer settles one worker's run, from the facts its session delivered, in the
+// order it delivered them, and the run id the controller issued (beads lagrange-images-idhw,
+// lagrange-images-1abv). One gate proves all four scopes of the run, the guardian's first, and every
+// answer names who ran it (`gate`): the remote script, or the release keeper once it has taken the
+// run over (its `handoff`), which it does only once the script is gone without having released the
+// run. The answer that counts is the last holder's: the script's when there is no handoff, the
+// keeper's after it. It settles the run only when it proves every scope of this run, in order, each
+// settled, and the run is released only when that holder says so after it (`released`). An answer of
+// the script's before the handoff is the script's, and does not count; one after it comes from a pass
+// the script left in flight as it died: it is kept, and neither counts nor conflicts. An answer named
+// by any other gate never counts. Which answer came first or last decides nothing else.
 // Nothing settles a session whose evidence cannot all be this run's:
 // - a fact that names another run id: the session's facts are not this run's alone;
-// - a takeover alongside any answer of the script's gate, or the script's report that the guardian
-//   was lost: the script's gate runs only once the guardian has left, and a guardian takes over only
-//   once the script is gone, so both cannot be true.
+// - two handoffs, or anything of the keeper's gate (an answer, a release, a lost guardian) before a
+//   handoff: the keeper runs the gate only once it has taken the run over;
+// - after a handoff, the script's release or its report of a lost guardian or keeper; or the script's
+//   release before one: the keeper takes over only a run the script is gone without releasing.
 // Answers:
-// - `lifecycle`: 'normal', 'takeover', 'guardian-lost', or 'contradictory' for such evidence;
+// - `lifecycle`: 'normal', 'handoff', 'guardian-lost', or 'contradictory' for such evidence;
 // - `conflict`: what made it contradictory, or null;
 // - `gate`: the gate whose answer counts (null when contradictory);
 // - `settled`: that gate's complete `settled` answer, or null;
+// - `released`: that holder's `released` after it, or null;
 // - `incomplete`: a `settled` answer of that gate's that does not prove every scope, when none does;
-// - `unsettled`: when nothing settled, the last `unsettled` answer of a gate that never settled, the
-//   counting gate's first;
-// - `guardianSettled`: whether the guardian's own gate settled its three scopes.
+// - `unsettled`: when nothing settled, that gate's last `unsettled` answer, or else the script's
+//   last before the handoff;
+// - `orphans`: the script's answers after the handoff.
 export function settlementOf(facts, {runId} = {}) {
   issuedRunId(runId);
   const foreign = [...new Set(facts.filter((fact) => fact.runId !== undefined && fact.runId !== runId).map((fact) => String(fact.runId)))];
   const own = facts.filter((fact) => fact.runId === runId);
-  const takeover = own.some((fact) => fact.t === 'guardian' && fact.phase === 'takeover');
-  const lost = own.some((fact) => fact.t === 'guardian-lost');
-  const answersOf = (name) => own.filter((fact) => (fact.t === 'settled' || fact.t === 'unsettled') && fact.gate === name);
-  const contradiction = takeover && (lost || answersOf(SETTLE_GATE.SCRIPT).length > 0);
+  const handoffs = own.filter(isHandoff);
+  const cut = handoffs.length ? own.indexOf(handoffs[0]) : own.length;
+  const before = own.slice(0, cut);
+  const after = own.slice(cut + 1);
+  const keeperSays = (fact) => ((isAnswer(fact) || fact.t === 'released' || fact.t === 'unreleased') && fact.gate === SETTLE_GATE.KEEPER)
+    || (fact.t === 'guardian-lost' && lostBy(fact) === SETTLE_GATE.KEEPER);
+  const scriptReleased = (fact) => fact.t === 'released' && fact.gate === SETTLE_GATE.SCRIPT;
+  const scriptSays = (fact) => scriptReleased(fact) || fact.t === 'keeper-lost' || (fact.t === 'guardian-lost' && lostBy(fact) === SETTLE_GATE.SCRIPT);
   const conflict = foreign.length ? `the session delivered facts of another run (${foreign.join(', ')}) than ${runId}`
-    : contradiction ? `contradictory evidence: the guardian took the run over, and the script ${lost ? 'reported it lost' : 'ran its own release gate'}`
+    : handoffs.length > 1 ? 'contradictory evidence: the keeper took the run over twice'
+    : before.some(keeperSays) ? 'contradictory evidence: the keeper\'s gate answered before it took the run over'
+    : handoffs.length && after.some(scriptSays) ? 'contradictory evidence: the script reported on the run after the keeper took it over'
+    : handoffs.length && before.some(scriptReleased) ? 'contradictory evidence: the keeper took over a run the script had released'
     : null;
-  const guardianSettled = answersOf(SETTLE_GATE.GUARDIAN).some((fact) => fact.t === 'settled' && provesEveryScope(fact, runId, SETTLE_GATE.GUARDIAN));
-  if (conflict) return {lifecycle: 'contradictory', conflict, gate: null, settled: null, incomplete: null, unsettled: null, guardianSettled};
-  const lifecycle = lost ? 'guardian-lost' : takeover ? 'takeover' : 'normal';
-  const gate = lifecycle === 'takeover' ? SETTLE_GATE.GUARDIAN : SETTLE_GATE.SCRIPT;
-  const said = answersOf(gate).filter((fact) => fact.t === 'settled');
+  if (conflict) return {lifecycle: 'contradictory', conflict, gate: null, settled: null, released: null, incomplete: null, unsettled: null, orphans: []};
+  const handoff = handoffs.length === 1;
+  const gate = handoff ? SETTLE_GATE.KEEPER : SETTLE_GATE.SCRIPT;
+  const span = handoff ? after : own;
+  const answers = span.filter((fact) => isAnswer(fact) && fact.gate === gate);
+  const said = answers.filter((fact) => fact.t === 'settled');
   const settled = said.find((answer) => provesEveryScope(answer, runId, gate)) ?? null;
-  const held = (name) => {
-    const answers = answersOf(name);
-    return answers.some((fact) => fact.t === 'settled') ? null : answers.filter((fact) => fact.t === 'unsettled').at(-1) ?? null;
-  };
-  const other = gate === SETTLE_GATE.SCRIPT ? SETTLE_GATE.GUARDIAN : SETTLE_GATE.SCRIPT;
-  return {lifecycle, conflict: null, gate, settled, incomplete: settled ? null : said[0] ?? null, unsettled: settled ? null : held(gate) ?? held(other),
-    guardianSettled};
+  const released = settled ? span.slice(span.indexOf(settled) + 1).find((fact) => fact.t === 'released' && fact.gate === gate) ?? null : null;
+  const lastHeld = (list) => (list.some((fact) => fact.t === 'settled') ? null : list.filter((fact) => fact.t === 'unsettled').at(-1) ?? null);
+  const scriptBefore = handoff ? before.filter((fact) => isAnswer(fact) && fact.gate === SETTLE_GATE.SCRIPT) : [];
+  const lost = own.some((fact) => fact.t === 'guardian-lost');
+  return {lifecycle: lost ? 'guardian-lost' : handoff ? 'handoff' : 'normal', conflict: null, gate, settled, released,
+    incomplete: settled ? null : said[0] ?? null, unsettled: settled ? null : lastHeld(answers) ?? lastHeld(scriptBefore),
+    orphans: handoff ? after.filter((fact) => isAnswer(fact) && fact.gate === SETTLE_GATE.SCRIPT) : []};
 }
 
-const gateOwner = (gate) => (gate === SETTLE_GATE.GUARDIAN ? 'the guardian\'s' : 'the script\'s');
+const gateOwner = (gate) => (gate === SETTLE_GATE.KEEPER ? 'the keeper\'s' : 'the script\'s');
+const holderName = (gate) => (gate === SETTLE_GATE.KEEPER ? 'the keeper' : 'the script');
 
 // Whether one worker's supervision is confirmed, from the facts its session delivered. The `settled`
 // answer that settlementOf names is the only proof that nothing of the run is left: the gate sends
 // it once every scope it proves is empty or gone, and only then does its holder release the locks.
 // Answers:
-// - `clean`: nothing was started, or that answer came, and the supervisor, if it admitted the run,
-//   finished and emptied its scopes itself;
+// - `clean`: nothing was started; or the run was refused before its keeper was proven ready and that
+//   answer came; or that answer came and then its holder's release, the guardian's done record came
+//   before it if anything of the run was launched, and the supervisor, if it admitted the run, finished
+//   and emptied its scopes itself;
 // - `failed`: the supervisor could not empty its scopes, its finished record is missing although the
 //   run settled, a gate reported scopes it could not settle and never settled, a gate said settled
-//   without proving every scope it owns, the lock guardian left without its done record (the script's
-//   gate then stops and settles the run: whether it did is reported as observed), or the evidence is
-//   contradictory or names another run (settlementOf);
-// - `unconfirmed`: the session ended without that answer (its transport was lost or cut), so the
-//   worker may still hold the run. Its evidence file (`.lab/runs/<run id>.jsonl`) on the worker says
-//   how it ended.
+//   without proving every scope it owns, the guardian left without its done record or could not write
+//   it (in any lifecycle: the gate then stops and settles the run, and whether it did is reported as
+//   observed), the guardian's done record came after the settlement or not at all, the keeper could
+//   not be proven to hold both locks at the script's release, a release record could not be written,
+//   or the evidence is contradictory or names another run (settlementOf);
+// - `unconfirmed`: the session ended without that answer, or without its holder's release after it
+//   (its transport was lost or cut), so the worker may still hold the run. Its evidence file
+//   (`.lab/runs/<run id>.jsonl`) on the worker says how it ended.
 // `lifecycle` is settlementOf's, and `firstStop` the first stop the supervisor recorded. `runId` is the
 // run id the controller issued.
 export function judgeSupervision({facts, sshCode, runId}) {
   const settlement = settlementOf(facts, {runId});
-  const {settled, unsettled, incomplete, lifecycle, conflict} = settlement;
+  const {settled, released, unsettled, incomplete, lifecycle, conflict, gate} = settlement;
   const phase = (name) => facts.find((fact) => fact.t === 'supervision' && fact.phase === name) ?? null;
   const started = facts.some((fact) => fact.runId === runId);
   const admission = phase('admission');
@@ -592,19 +663,30 @@ export function judgeSupervision({facts, sshCode, runId}) {
     if (refusal && REFUSED_BEFORE_START.has(sshCode)) return {state: 'clean', started: false, reasons: [], firstStop};
     return {state: 'unconfirmed', started: false, reasons: [`no supervision evidence (ssh exit ${sshCode})`], firstStop};
   }
+  const own = facts.filter((fact) => fact.runId === runId);
+  const guardian = (name) => own.findIndex((fact) => fact.t === 'guardian' && fact.phase === name);
   const failures = [];
   const unitStates = (answer) => (Array.isArray(answer.units) ? answer.units : []).map((unit) => `${unit?.unit} ${unit?.state}`);
   if (finished && finished.empty !== true) failures.push(`the supervisor could not empty its scopes: ${JSON.stringify(finished.scopes ?? null)}`);
   if (sshCode === SUPERVISOR_EXIT.NOT_EMPTY && !failures.length) failures.push('the supervisor exited 77: a scope was not empty');
-  // A guardian that left without its done record: what it left without, and whether its own gate had
-  // settled. Whether the script's gate then settled the run is its own answer, below.
-  if (lifecycle === 'guardian-lost') {
-    const unrecorded = facts.some((fact) => fact.t === 'guardian' && fact.phase === 'unrecorded');
-    failures.push(`the lock guardian ${unrecorded ? 'could not write' : 'left without'} its done record${settlement.guardianSettled ? ', after its own gate had settled its three scopes' : ''}`);
-    if (!settled && !incomplete && !unsettled) failures.push(`the session ended before the script's release gate answered (ssh exit ${sshCode})`);
+  // The guardian's done record, in any lifecycle: one it could not write, or none at all. Whether the
+  // gate then settled the run is its own answer, below.
+  const unrecorded = guardian('unrecorded') !== -1;
+  const lost = own.some((fact) => fact.t === 'guardian-lost');
+  if (unrecorded || lost) {
+    failures.push(`the lock guardian ${unrecorded ? 'could not write' : 'left without'} its done record`);
+    if (!settled && !incomplete && !unsettled) failures.push(`the session ended before ${gateOwner(gate)} release gate answered (ssh exit ${sshCode})`);
   } else if (sshCode === GUARDIAN_EXIT.LOST) {
     failures.push('the remote script exited 78: its lock guardian left without its done record');
+  } else if (settled && (guardian('go') !== -1 || admission || scope)) {
+    const done = guardian('done');
+    if (done === -1 || done > own.indexOf(settled)) failures.push(`the lock guardian's done record did not come before ${gateOwner(gate)} release gate settled the run`);
   }
+  const keeperLost = own.find((fact) => fact.t === 'keeper-lost');
+  if (keeperLost) failures.push(`the keeper could not be proven to hold both locks when the script released the run: ${keeperLost.reason}`);
+  else if (sshCode === GUARDIAN_EXIT.KEEPER_LOST) failures.push('the remote script exited 79: its keeper could not be proven to hold both locks');
+  const unreleased = own.find((fact) => fact.t === 'unreleased');
+  if (unreleased) failures.push(`${holderName(unreleased.gate)} could not write the run's release record`);
   if (incomplete) {
     failures.push(`${gateOwner(incomplete.gate)} release gate said settled without proving every scope of run ${incomplete.runId}: ${unitStates(incomplete).join(', ')}`);
   }
@@ -615,7 +697,12 @@ export function judgeSupervision({facts, sshCode, runId}) {
   if (settled && admitted && !refused && !finished) failures.push('the supervisor admitted the run and left no finished record');
   if (failures.length) return {state: 'failed', started: true, lifecycle, reasons: failures, firstStop};
   if (!settled) {
-    return {state: 'unconfirmed', started: true, lifecycle, reasons: [`the session ended before ${gateOwner(settlement.gate)} release gate answered (ssh exit ${sshCode})`], firstStop};
+    return {state: 'unconfirmed', started: true, lifecycle, reasons: [`the session ended before ${gateOwner(gate)} release gate answered (ssh exit ${sshCode})`], firstStop};
+  }
+  // The one run released without a release record: refused before its keeper was proven ready.
+  const keeperReady = own.some((fact) => fact.t === 'keeper' && fact.phase === 'ready');
+  if (!released && (keeperReady || !refused)) {
+    return {state: 'unconfirmed', started: true, lifecycle, reasons: [`the session ended before ${holderName(gate)} released the run (ssh exit ${sshCode})`], firstStop};
   }
   return {state: 'clean', started: true, lifecycle, admitted: admitted && Boolean(scope), reasons: [], firstStop};
 }
@@ -678,8 +765,8 @@ export function aggregate(sessions, {undispatched = [], runId} = {}) {
       }
     }
     supervision[name] = judgeSupervision({facts, sshCode, runId});
-    if (supervision[name].lifecycle === 'takeover') {
-      notes.push(`${name}: the remote script was lost; its lock guardian took the run over${supervision[name].state === 'clean' ? ' and settled it' : ''}`);
+    if (supervision[name].lifecycle === 'handoff') {
+      notes.push(`${name}: the remote script was lost; its release keeper took the run over${supervision[name].state === 'clean' ? ' and settled it' : ''}`);
     }
     if (!ready && dispatched.length === 0) notes.push(`${name}: never became ready (ssh exit ${sshCode}); it took no files`);
     for (const job of dispatched) {
@@ -963,20 +1050,38 @@ function runSessions({workers, jobs, tarBuffer, remote, timeoutMs, startWaitMs =
 
 // One worker's supervision, from its facts and the run id the controller issued, for the receipt: how
 // it was admitted, the scope and the limits the kernel applied, the first stop, how the scopes emptied,
-// the settlement that counts (settlementOf; none for contradictory evidence, and `conflict` says why)
-// and every answer of either gate, in order.
-export function summarizeSupervision(facts, {runId} = {}) {
+// and, kept apart:
+// - the physical cleanup: the settlement that counts (settlementOf; none for contradictory evidence,
+//   and `conflict` says why), whose gate gave it and when;
+// - the records: the guardian's done record, the release record, and a lost guardian or keeper;
+// - what the session showed: the transport's exit (`sshCode`, when the controller knows it), how many
+//   facts it delivered, and the last of them, where the stream ended;
+// and every answer of either gate, in order, the script's after a handoff marked as orphaned.
+export function summarizeSupervision(facts, {runId, sshCode = null} = {}) {
   const phase = (name) => facts.find((fact) => fact.t === 'supervision' && fact.phase === name) ?? null;
   const admission = phase('admission');
   const scope = phase('scope');
   const finished = phase('finished');
   const stopped = facts.find((fact) => fact.t === 'stopped') ?? null;
   const refused = facts.find((fact) => fact.t === 'refused') ?? null;
-  const {lifecycle, conflict, settled} = settlementOf(facts, {runId});
+  const {lifecycle, conflict, settled, released, orphans} = settlementOf(facts, {runId});
+  const own = facts.filter((fact) => fact.runId === runId);
+  const guardian = (name) => own.find((fact) => fact.t === 'guardian' && fact.phase === name) ?? null;
+  const handoff = own.find(isHandoff) ?? null;
+  const unreleased = own.find((fact) => fact.t === 'unreleased') ?? null;
+  const last = facts.at(-1) ?? null;
   return {
     runId,
     lifecycle,
     conflict,
+    records: {
+      done: guardian('done') ? {code: guardian('done').code} : guardian('unrecorded') ? 'unrecorded' : null,
+      released: released ? {gate: released.gate} : unreleased ? {unreleased: unreleased.gate} : null,
+      handoff: handoff && {script: handoff.script ?? null, record: handoff.record ?? 'rewritten'},
+      guardianLost: own.filter((fact) => fact.t === 'guardian-lost').map(lostBy),
+      keeperLost: own.find((fact) => fact.t === 'keeper-lost')?.reason ?? null,
+    },
+    stream: {sshCode, facts: facts.length, last: last && {t: last.t ?? null, phase: last.phase ?? null, gate: last.gate ?? null}},
     admission: admission && {outcome: admission.outcome, reading: admission.reading, simulated: admission.simulated},
     scope: scope && {unit: scope.unit, cgroup: scope.cgroup, limits: scope.limits, observed: scope.observed, expected: scope.expected},
     refused: refused?.reason ?? null,
@@ -985,7 +1090,7 @@ export function summarizeSupervision(facts, {runId} = {}) {
     finished: finished && {driverCode: finished.driverCode, samples: finished.samples, peak: finished.peak, empty: finished.empty,
       kills: finished.kills, waitedMs: finished.waitedMs, scopes: finished.scopes ?? null},
     settled: settled && {gate: settled.gate, at: settled.at, units: settled.units.map(({unit, systemd, cgroups}) => ({unit, systemd, cgroups}))},
-    gates: facts.filter((fact) => fact.t === 'settled' || fact.t === 'unsettled').map(({t, gate, runId: of, at}) => ({t, gate: gate ?? null, runId: of ?? null, at})),
+    gates: facts.filter(isAnswer).map((fact) => ({t: fact.t, gate: fact.gate ?? null, runId: fact.runId ?? null, at: fact.at, ...(orphans.includes(fact) ? {orphan: true} : {})})),
   };
 }
 
@@ -1107,7 +1212,7 @@ async function main(argv) {
   await writeFile(speedsPath, `${JSON.stringify(learned.speeds, null, 1)}\n`);
   await writeFile(timingsPath, `${JSON.stringify(learned.timings, null, 1)}\n`);
   const receipt = {
-    format: 'lagrange-images-lab-receipt/v5', tree: snapshot.tree, head: snapshot.head, dirty: snapshot.dirty,
+    format: 'lagrange-images-lab-receipt/v6', tree: snapshot.tree, head: snapshot.head, dirty: snapshot.dirty,
     lanes: options.lanes, files: options.files.length ? files : 'default', startedAt: new Date(Date.now() - run.wallMs).toISOString(),
     wallMs: run.wallMs, predictedMs: prediction.makespanMs,
     workers: run.sessions.map(({name, dispatched, finishedMs}) => {
@@ -1129,7 +1234,7 @@ async function main(argv) {
       runId,
       thermalOwner: {path: thermalOwner.path, sha256: thermalOwner.sha256, revision: thermalOwner.revision, dirty: thermalOwner.dirty},
       state: verdict.supervision.state,
-      workers: Object.fromEntries(run.sessions.map(({name, facts}) => [name, {...summarizeSupervision(facts, {runId}), verdict: verdict.supervision.workers[name]}])),
+      workers: Object.fromEntries(run.sessions.map(({name, facts, sshCode}) => [name, {...summarizeSupervision(facts, {runId, sshCode}), verdict: verdict.supervision.workers[name]}])),
     },
     coverage: verdict.coverage,
     totals: verdict.totals, problems: verdict.problems, notes: verdict.notes,

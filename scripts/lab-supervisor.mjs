@@ -6,9 +6,10 @@
 // - Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`), as
 //   `.lab/thermal-owner.mjs`.
 // The remote script (renderRemoteScript in lab-suite.mjs) takes the machine's lock and the
-// checkout's lock and starts the lock guardian (scripts/lab-guardian.sh), a second holder of both,
-// in its own scope and session. Once the script has proven the guardian ready, the guardian starts
-// this program in its own scope, `lab-images-<run id>-supervisor.scope`. This program:
+// checkout's lock. It starts the release keeper (scripts/lab-guardian.sh --keep), the second holder
+// of both, in a scope and session of its own, and then the guardian, which holds neither and launches
+// the run, in another. Once the script has proven both ready, the guardian starts this program in its
+// own scope, `lab-images-<run id>-supervisor.scope`. This program:
 //
 //  1. Starts a thermal reader, this same file run with `--thermal-reader`, in its own scope,
 //     `lab-images-<run id>-thermal.scope`. Every read of the owner happens there, never on this
@@ -37,12 +38,12 @@
 //
 // It records each scope's verified cgroup in the run's scope record (`.lab/runs/<run id>.scopes`)
 // before the scope gets any input. The release gate is this same file run with `--settle`. Once
-// this program has exited, however it ended, each holder of the locks (the guardian, then the remote
-// script) runs the gate until it proves every scope of the run empty or gone, and holds both locks
-// until then. Each names itself (`--gate guardian|script`), and every answer of the gate's carries
-// that name: the guardian's gate proves the run's three scopes, the script's all four, the guardian's
-// first. Which answer settles the run is the controller's rule (settlementOf in lab-suite.mjs). The
-// gate asks systemd where each unit's cgroup is, and also reads the cgroups the records name.
+// the guardian has left, the remote script runs the gate until it proves all four scopes of the run
+// empty or gone, the guardian's first, and holds both locks until then. If the script is gone first,
+// the keeper runs the same gate instead. Each names itself (`--gate script|keeper`), and every answer
+// of the gate's carries that name. Which answer settles the run is the controller's rule (settlementOf
+// in lab-suite.mjs). The gate asks systemd where each unit's cgroup is, and also reads the cgroups the
+// records name.
 // Anything it cannot read or that systemd does not answer is unknown, and an unknown scope keeps the
 // machine held.
 //
@@ -73,12 +74,14 @@ export const SUPERVISOR_EXIT = Object.freeze({
   NOT_EMPTY: 77,
 });
 
-// The remote script's own exits around the lock guardian (scripts/lab-guardian.sh): the guardian did
-// not prove itself ready, so nothing of the run started; the guardian was lost before the run was
-// settled, and the script's gate stopped and settled it.
+// The remote script's own exits around the keeper and the guardian (scripts/lab-guardian.sh): one of
+// them did not prove itself ready, so nothing of the run started; the guardian left without its done
+// record, and the script's gate stopped and settled the run; the keeper could not be proven still to
+// hold both locks when the script released the run.
 export const GUARDIAN_EXIT = Object.freeze({
   NOT_READY: 72,
   LOST: 78,
+  KEEPER_LOST: 79,
 });
 
 export const RUN_ID = /^[a-f0-9]{12}$/;
@@ -87,28 +90,31 @@ export const MEMORY_MAX = /^(?:(?:100|[1-9]\d?)%|[1-9]\d*[KMGT]?)$/;
 export const unitName = (runId) => `lab-images-${runId}.scope`;
 export const telemetryUnitName = (runId) => `lab-images-${runId}-thermal.scope`;
 export const supervisorUnitName = (runId) => `lab-images-${runId}-supervisor.scope`;
-// The lock guardian's scope (scripts/lab-guardian.sh): a second holder of both locks, which starts
-// this program.
+// The guardian's scope (scripts/lab-guardian.sh): it holds no lock, and starts this program.
 export const guardianUnitName = (runId) => `lab-images-${runId}-guardian.scope`;
+// The release keeper's scope (scripts/lab-guardian.sh --keep): the second holder of both locks, outside
+// every scope the gate proves, so that it can run the gate itself. Its limits are the reader's.
+export const keeperUnitName = (runId) => `lab-images-${runId}-keeper.scope`;
 // A run's scopes, in the order the release gate proves them settled. The guardian starts this
 // program in the first. Every process of the other two starts there and moves into its own scope
 // before anything else runs in it, so once the first is settled nothing can join the others.
 export const runUnits = (runId) => [supervisorUnitName(runId), telemetryUnitName(runId), unitName(runId)];
-// The same, with the guardian's scope first, for a gate run outside it (the remote script's): every
-// process of the run starts in the guardian's scope, so once it is settled nothing can start the
-// supervisor's. The guardian's own gate cannot include the scope it runs in.
+// The same, with the guardian's scope first: every process of the run starts in the guardian's scope,
+// so once it is settled nothing can start the supervisor's. These are the four scopes the release
+// gate proves.
 export const runUnitsWithGuardian = (runId) => [guardianUnitName(runId), ...runUnits(runId)];
-// The two release gates, one per holder of the locks, and the scopes each proves, in order: the
-// guardian's cannot include the scope it runs in; the script's proves that one first.
-export const SETTLE_GATE = Object.freeze({GUARDIAN: 'guardian', SCRIPT: 'script'});
+// The release gate's two possible runners, each a holder of both locks outside all four scopes: the
+// remote script, and the keeper once the script is gone. Both prove the same four scopes, in order.
+export const SETTLE_GATE = Object.freeze({SCRIPT: 'script', KEEPER: 'keeper'});
 export function gateUnits(runId, gate) {
-  if (gate === SETTLE_GATE.SCRIPT) return runUnitsWithGuardian(runId);
-  if (gate === SETTLE_GATE.GUARDIAN) return runUnits(runId);
+  if (gate === SETTLE_GATE.SCRIPT || gate === SETTLE_GATE.KEEPER) return runUnitsWithGuardian(runId);
   throw new TypeError(`unknown release gate: ${gate}`);
 }
 export const SETTLE_EXIT = Object.freeze({SETTLED: 0, UNSETTLED: 1});
 // The reader's scope: one node process and the owner's `sensors`.
 export const TELEMETRY_LIMITS = Object.freeze({cpuQuotaPercent: 50, memoryMax: '256M', tasksMax: 32});
+// The keeper's scope: a bash loop, its short-lived children and, when it runs the gate, one node process.
+export const KEEPER_LIMITS = TELEMETRY_LIMITS;
 export const READ_TIMEOUT_MS = 5000;
 
 // The owner's reading states (readThermalHeadroom in the thermal owner).
@@ -641,11 +647,11 @@ async function runThermalReader(argv) {
   return new Promise((done) => lines.on('close', () => done(0)));
 }
 
-// The release gate (`--settle --gate guardian|script`): one pass of settleRun over the scopes that
-// gate proves. Exits 0 only when every one is proven empty or gone, and records that as a `settled`
+// The release gate (`--settle --gate script|keeper`): one pass of settleRun over the run's four
+// scopes. Exits 0 only when every one is proven empty or gone, and records that as a `settled`
 // fact. Otherwise it kills what it can and exits 1; with `--report` it records what it found as an
-// `unsettled` fact. Each fact names its gate. Each holder of the locks runs its own gate until it
-// exits 0, and holds both locks until then: the guardian its gate, then the remote script its own,
+// `unsettled` fact. Each fact names its gate. The holder that runs the gate runs it until it
+// exits 0, and holds both locks until then: the remote script, or the keeper once the script is gone,
 // with `--guardian <record>`, the guardian's verified scope.
 export function parseSettleArgs(argv) {
   const options = {gate: null, runId: null, scopes: null, evidence: null, guardian: null, report: false};
@@ -657,8 +663,8 @@ export function parseSettleArgs(argv) {
     else return null;
   }
   if (!Object.values(SETTLE_GATE).includes(options.gate) || !RUN_ID.test(options.runId ?? '') || !options.scopes || !options.evidence) return null;
-  // The script's gate needs the guardian's record; the guardian's gate never reads it.
-  if ((options.gate === SETTLE_GATE.SCRIPT) !== Boolean(options.guardian)) return null;
+  // Every gate proves the guardian's scope, as the script verified it.
+  if (!options.guardian) return null;
   return options;
 }
 
