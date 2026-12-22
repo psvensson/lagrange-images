@@ -22,7 +22,7 @@
 #   bash .lab/guardian.sh --verify <keeper|guardian> <run id> <launched pid> <machine lock> <checkout lock> <script pid> <script start time>
 #   bash .lab/guardian.sh --observe <pid> <start time>
 #   bash .lab/guardian.sh --start <pid>
-#   bash .lab/guardian.sh --record <path>
+#   bash .lab/guardian.sh --record <path> <node>
 #
 # The keeper runs in its own scope, lab-images-<run id>-keeper.scope, outside the four the gate proves,
 # and its own session. It inherits fds 8 and 9 and starts nothing of the run. It:
@@ -31,8 +31,9 @@
 #     scope, watching the script's own pid and start time) before anything of the run starts;
 #  2. watches the script and the run's release record (.lab/runs/<run id>.released). The script
 #     writes that record only once its gate has settled the run and it has proven the keeper still
-#     holds both locks; the keeper then leaves. Only that record, whole as the script writes it
-#     (`released=script`), lets it go: anything else there is no release, and it says so once;
+#     holds both locks; the keeper then leaves. Only that record, whole as the script writes it and
+#     the same byte for byte (`released=script`), lets it go: anything else there is no release, and
+#     it says so once;
 #  3. once the script is known to be gone, waits until it can take the run's in-flight lock (`waiting`,
 #     said once): every record the script left is final then. A release record of the script's lets it
 #     leave. With none, it takes the run over: it renames the holder record onto one that names it
@@ -62,7 +63,10 @@
 # the 22nd, the start time, is whole. Anything else is no reading. Gone means another process under
 # that pid (a different start time) or a zombie; with no reading, only a pid that is not there at all.
 # Every record goes in whole or not at all (`put`): written beside its place, then renamed onto it. A
-# record the keeper decides on is read the same way (`record`): whole, absent, or unknown.
+# record the keeper decides on is read by the run's record reader (`record`): whole, absent, or unknown.
+# What it says is compared byte for byte (`[ = ]`), never through a pattern: `case`, `==` and `=~` follow
+# the shell's options, and the keeper's shell takes them from the run's environment (nocasematch in
+# BASHOPTS).
 set -u
 
 # The fields of /proc/<pid>/stat from the third on, in STAT (STAT[0] is field 3, STAT[19] field 22),
@@ -97,23 +101,22 @@ holds_lock() {
   [ "$target" = "$(readlink -f -- "$3")" ] || return 1
   grep -qE "^lock:.*FLOCK +ADVISORY +WRITE +[0-9]+ +[0-9a-f]+:[0-9a-f]+:$ino " "/proc/$1/fdinfo/$2" 2>/dev/null
 }
-# What one of the run's records says (`record <path>`), from one bounded reading that keeps every byte,
-# made by this shell alone: no other program's failure, output or environment enters the answer.
-# Whole (0, its line in REC): the record opened, its end came before 256 bytes and before any NUL byte,
-# and what came is one line of printable ASCII without a space, with its line's end. Absent (1): it did
-# not open, and a lookup of its name finds nothing there, neither a file nor a link, in a directory that
-# is there and can be searched. Unknown (2): anything else. (`read` takes a read that fails part-way
-# for the record's end: what it gave must still be one whole line.)
+# What one of the run's records says (`record <path>`), as the run's record reader answers it: the
+# supervisor run with `--record` (readRunRecord in scripts/lab-supervisor.mjs), which decides on the
+# system's own error codes. Its answer is read whole, every byte kept, together with its exit status,
+# and counts only if it is exactly one of the reader's three answers with status 0. Whole (0, its line
+# in REC), absent (1) or unknown (2): a reader that cannot start, fails or is killed, and any other
+# answer, is unknown.
 record() {
-  local LC_ALL=C text= line opened= status=
+  local LC_ALL=C answer= code=
   REC=
-  { opened=1; IFS= read -r -d '' -n 256 text; status=$?; } 2>/dev/null < "$1"
-  if [ -n "$opened" ]; then
-    line=${text%$'\n'}
-    [ "$status" = 1 ] && [ "$line"$'\n' = "$text" ] && [[ $line =~ ^[!-~]+$ ]] && { REC=$line; return 0; }
-  elif [[ ! -e $1 && ! -L $1 && -d ${1%/*} && -x ${1%/*} ]]; then
-    return 1
-  fi
+  { IFS= read -r -d '' -n 300 answer; IFS= read -r -d '' -n 8 code; } 2>/dev/null < <("$NODE" .lab/supervisor.mjs --record "$1" </dev/null 2>/dev/null; printf '\0%s\0' "$?")
+  [ "$code" = 0 ] || return 2
+  [ "$answer" = $'absent\n' ] && return 1
+  REC=${answer#whole }
+  REC=${REC%$'\n'}
+  [ "whole $REC"$'\n' = "$answer" ] && [[ $REC =~ ^[!-~]+$ ]] && return 0
+  REC=
   return 2
 }
 
@@ -128,8 +131,10 @@ if [ "${1:-}" = --observe ]; then
   observe "${2:?}" "${3:-}"
   exit 0
 fi
-# What a record says: `whole <its line>`, `absent` or `unknown`.
+# What a record says, through the reader that <node> runs from .lab/: `whole <its line>`, `absent` or
+# `unknown`.
 if [ "${1:-}" = --record ]; then
+  NODE=${3:?}
   record "${2:?}"
   case $? in 0) printf 'whole %s\n' "$REC" ;; 1) echo absent ;; *) echo unknown ;; esac
   exit 0
@@ -243,20 +248,19 @@ script=$SHELL_PID:$SHELL_START"; then
   fi
 
   # 2. Until the script has released the run, or is known to be gone. The release record is read as
-  # every record the keeper decides on is: only the script's own, whole, lets it go. Anything else
-  # keeps it here; it says so once that has stood for two readings, since a release the script renames
-  # into place between a reading that finds no record and the lookup after it reads as unknown once.
+  # every record the keeper decides on is, and the release that lets it go is the one it asks for once
+  # the script is gone, the same line: only the script's own, whole and the same byte for byte.
+  # Anything else keeps it here; it says so once that has stood for two readings.
   UNKNOWN=
   MARKED=0
   while :; do
     record "$RELEASED"
-    case $?:$REC in
-      0:released=script) leave_released ;;
-      1:*) MARKED=0 ;;
-      *)
-        MARKED=$((MARKED + 1))
-        [ "$MARKED" != 2 ] || fact '"phase":"unknown","reason":"the release record cannot be read, or is not a release by the script: the keeper stays"' ;;
+    case $? in
+      0) [ "$REC" = released=script ] && leave_released ;;
+      1) MARKED=-1 ;;
     esac
+    MARKED=$((MARKED + 1))
+    [ "$MARKED" != 2 ] || fact '"phase":"unknown","reason":"the release record cannot be read, or is not a release by the script: the keeper stays"'
     case $(observe "$SHELL_PID" "$SHELL_START") in
       gone) break ;;
       alive) UNKNOWN= ;;
@@ -307,13 +311,13 @@ script=$SHELL_PID:$SHELL_START"; then
   # A guardian told to go runs the run on while the session's input stays open: the gate waits until
   # it has gone. Without a go nothing of the run started, and the gate fences the guardian's scope.
   # The go record is final by now; one that cannot be read is not an absent one, and the gate waits
-  # until it can read it.
+  # until it can read it. A guardian only from a whole one that begins with `go=` byte for byte.
   GPID=
   UNKNOWN=
   while :; do
     record "$RUNS/$RUN.go"
     case $? in
-      0) [[ $REC =~ ^go=([0-9]+):([0-9]+)$ ]] && { GPID=${BASH_REMATCH[1]} GSTART=${BASH_REMATCH[2]}; break; } ;;
+      0) [ "${REC:0:3}" = go= ] && [[ ${REC:3} =~ ^([0-9]+):([0-9]+)$ ]] && { GPID=${BASH_REMATCH[1]} GSTART=${BASH_REMATCH[2]}; break; } ;;
       1) break ;;
     esac
     [ -n "$UNKNOWN" ] || fact '"phase":"unknown","reason":"the go record cannot be read, or names no guardian: the gate waits"'
@@ -332,7 +336,7 @@ script=$SHELL_PID:$SHELL_START"; then
       esac
       sleep 1
     done
-    { record "$RUNS/$RUN.guardian-done" && [[ $REC == code=* ]]; } ||
+    { record "$RUNS/$RUN.guardian-done" && [ "${REC:0:5}" = code= ]; } ||
       emit "{\"t\":\"guardian-lost\",\"runId\":\"$RUN\",\"pid\":$GPID,\"by\":\"keeper\",\"reason\":\"no done record\"}"
   fi
   # The release gate: both locks stay held until it proves every scope of the run settled, the

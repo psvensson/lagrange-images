@@ -251,26 +251,32 @@ and exits, and the keeper, seeing that record, removes the holder record if it i
 and leaves. A keeper not proven at that moment is reported lost (`keeper-lost`, exit 79, and no
 release record): the script has held both locks until its gate settled, but the run had no second
 holder. The keeper reads the release record once a second, in the checked way described below, and
-observes the script. Only the script's own release record, whole as the script writes it, lets it
-leave; anything else there (another content, a record cut short or unreadable) is no release: it says
-so once (`unknown`) and stays (bead `lagrange-images-1abv`, E3f). Once the script is known to be gone (no process of its pid, another process under it, or a zombie), the keeper decides
+observes the script. Only the script's own release record, whole as the script writes it and the
+same byte for byte (`released=script`, the one line both of the keeper's loops ask for), lets it
+leave; anything else there (another content, other capitals, a record cut short or unreadable) is no
+release: it says so once (`unknown`) and stays (bead `lagrange-images-1abv`, E3f, E3h). Once the script is known to be gone (no process of its pid, another process under it, or a zombie), the keeper decides
 nothing until it can take the in-flight lock on its descriptor 6 (it says once that it is `waiting`):
 until then a rename of the script's, a gate pass or the guardian's launch may still be in flight, and
 could still write a record or start something of the run. Once it holds the lock, every record the
-script left is final, and the keeper reads each it decides on in one checked reading, which the
-shell makes alone (bead `lagrange-images-1abv`, E3g): no other program, its failure, its output or
-the environment it would read (such as `QUOTING_STYLE`) enters the answer. The record is whole when
-it opens and its end comes before 256 bytes and before any NUL byte, and what came is one line of
-printable ASCII without a space, with its end; it is absent when it does not open and a lookup of its
-name finds nothing there, neither a file nor a link, in a directory that is there and can be
-searched; it is unknown otherwise. A release record of the script's lets it leave; one it cannot
+script left is final, and the keeper reads each it decides on through the run's record reader, the
+supervisor run with `--record`, which decides on the error codes the system itself returns (bead
+`lagrange-images-1abv`, E3h). The record is whole when it opens without following a link, is read
+through to its end in fewer than 256 bytes with no read failing, and is one line of printable ASCII
+without a space, with its end. It is absent only when its open fails with `ENOENT` and its directory,
+found before the open, is the same directory after it: the lookup reached that directory and found no
+such name. Any other failure of the open, of a look at the directory or of a read, and anything else
+in the record, is unknown. The keeper counts the reader's answer only when it is exactly one of its
+three, with status 0, read whole; a reader that cannot start, fails or is killed is unknown. What a
+record says is compared byte for byte, never through a pattern: the keeper's shell takes its options
+from the run's environment, and `nocasematch` (in `BASHOPTS`) would make `case`, `==` and `=~` blind
+to case. A release record of the script's lets it leave; one it cannot
 read, or that is not the script's, keeps it waiting with both locks (`unknown`, said once); only an
 absent one lets it take the run over: it says so (`handoff`), and
 renames its own holder record onto the script's if that is still the script's exact text. A record
 it cannot rewrite still names the script, and the keeper says so. A script it cannot read is not
 gone, at any read: the keeper takes nothing over, leaves the record alone and says so (`unknown`).
-After a handoff, it reads the go record the same way: one it cannot read, or that names no guardian,
-keeps the gate waiting (`unknown`). If it names the guardian, the keeper waits until the guardian is
+After a handoff, it reads the go record the same way: one it cannot read, or that does not begin with
+`go=` byte for byte and name a guardian, keeps the gate waiting (`unknown`). If it names the guardian, the keeper waits until the guardian is
 gone: the
 script's death alone does not stop the run while the session's input stays open, since sshd, not
 the script, holds the input's writing end. The run goes on until the controller's end command, the
@@ -385,8 +391,11 @@ stand-ins for a failing `systemctl` or one that cannot look up the guardian's un
 fails or cuts short a read of the script's start time, a wrong memory limit, a keeper or guardian
 that is slow, starts only once the script is gone, fails, lacks its scope or session, or holds the
 wrong locks, a guardian's launcher that pauses before the guardian's scope, a go record the keeper
-cannot read (also with `QUOTING_STYLE=shell-always` in the run's environment) or that is cut short,
-release records that are not the script's (one with a NUL byte inside its text among them), an `mv`
+cannot read (also with `QUOTING_STYLE=shell-always` in the run's environment), that is cut short, or
+that is in other capitals (with `BASHOPTS=nocasematch`), a library preloaded into the run (built with
+the host's C compiler) that makes every lookup of a go record that is there fail with `EIO`, release
+records that are not the script's (one with a NUL byte inside its text, and one in other capitals with
+`BASHOPTS=nocasematch`, among them), an `mv`
 that pauses one rename of the script's records
 until the script is dead, and an `mv` that cannot rename a record into place,
 read-only files where a record is first written, a FIFO as the session's input whose writer outlives

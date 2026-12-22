@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {readdir} from 'node:fs/promises';
@@ -27,7 +27,7 @@ import {
 import labSuiteReporter from '../scripts/lab-suite-reporter.mjs';
 import {LANE_FLAGS, parseCommand} from '../scripts/lab-suite-worker.mjs';
 import {createFrameReader} from '../scripts/lab-session.mjs';
-import {GUARDIAN_EXIT, KEEPER_LIMITS, SUPERVISOR_EXIT, runUnits, runUnitsWithGuardian} from '../scripts/lab-supervisor.mjs';
+import {GUARDIAN_EXIT, KEEPER_LIMITS, SUPERVISOR_EXIT, readRunRecord, runUnits, runUnitsWithGuardian} from '../scripts/lab-supervisor.mjs';
 
 // The lab fan-out (scripts/lab-suite.mjs). These proofs cover its pure parts: which files node
 // would run, which workers qualify, how files are shared out, the program a worker runs, how the
@@ -315,8 +315,8 @@ test('the holders\' program is valid bash: the keeper holds both locks and start
   // The keeper: the in-flight lock opened, ready, watching, the in-flight lock taken, the release record
   // read, the handoff, the go record read, the guardian's end, the gate, the release record.
   const order = [keeper.indexOf('exec 6<"$RUNS/$RUN.inflight"'), keeper.indexOf('put "$RUNS/.$RUN.keeper.tmp" "$RUNS/$RUN.keeper"'),
-    keeper.indexOf('\n    record "$RELEASED"\n    case $?:$REC in\n'), keeper.indexOf('    case $(observe "$SHELL_PID" "$SHELL_START") in\n      gone) break ;;'),
-    keeper.indexOf('\n  until flock -n 6; do\n'), keeper.indexOf('\n    record "$RELEASED"\n    case $? in\n'),
+    keeper.indexOf('\n    record "$RELEASED"\n    case $? in\n      0) [ "$REC" = released=script ] && leave_released ;;\n      1) MARKED=-1 ;;\n'), keeper.indexOf('    case $(observe "$SHELL_PID" "$SHELL_START") in\n      gone) break ;;'),
+    keeper.indexOf('\n  until flock -n 6; do\n'), keeper.indexOf('\n    record "$RELEASED"\n    case $? in\n      0) [ "$REC" = released=script ] && leave_released ;;\n      1) break ;;\n'),
     keeper.indexOf('\\"phase\\":\\"handoff\\"'), keeper.indexOf('\n    record "$RUNS/$RUN.go"\n'), keeper.indexOf('case $(observe "$GPID" "$GSTART") in'),
     keeper.indexOf('"$NODE" .lab/supervisor.mjs --settle --gate keeper --run-id "$RUN" --scopes "$RUNS/$RUN.scopes" --guardian "$RUNS/$RUN.guardian-scope" --evidence "$EVIDENCE" $REPORT </dev/null 2>/dev/null && break'),
     keeper.indexOf('put "$RUNS/.$RUN.released.tmp" "$RELEASED" "released=keeper"')];
@@ -325,17 +325,24 @@ test('the holders\' program is valid bash: the keeper holds both locks and start
   // reads the release record again, the script's release lets it go, and only an absent one lets it
   // take the run over. A record it cannot read is not absent: it waits.
   assert.match(keeper, /\n  done\n(  #.*\n)+  WAITING=\n  until flock -n 6; do\n    \[ -n "\$WAITING" \] \|\| fact '"phase":"waiting",.*'\n    WAITING=1\n    sleep 1\n  done\n  UNKNOWN=\n  while :; do\n    record "\$RELEASED"\n    case \$\? in\n      0\) \[ "\$REC" = released=script \] && leave_released ;;\n      1\) break ;;\n    esac\n    \[ -n "\$UNKNOWN" \] \|\| fact '"phase":"unknown",.*'\n    UNKNOWN=1\n    sleep 1\n  done\n/);
-  // The go record the same way: a guardian only from a whole go record, none only from an absent one.
-  assert.match(keeper, /\n  while :; do\n    record "\$RUNS\/\$RUN\.go"\n    case \$\? in\n      0\) \[\[ \$REC =~ \^go=\(\[0-9\]\+\):\(\[0-9\]\+\)\$ \]\] && \{ GPID=\$\{BASH_REMATCH\[1\]\} GSTART=\$\{BASH_REMATCH\[2\]\}; break; \} ;;\n      1\) break ;;\n    esac\n/);
-  assert.match(keeper, /\{ record "\$RUNS\/\$RUN\.guardian-done" && \[\[ \$REC == code=\* \]\]; \} \|\|\n/);
-  // While the script may still be alive, the release record is read the same way (E3f): only the
-  // script's own, whole, lets the keeper go; anything else keeps it, said once it has stood for two
-  // readings (a release renamed in between a failed reading and its listing reads unknown once).
-  assert.match(keeper, /\n  while :; do\n    record "\$RELEASED"\n    case \$\?:\$REC in\n      0:released=script\) leave_released ;;\n      1:\*\) MARKED=0 ;;\n      \*\)\n        MARKED=\$\(\(MARKED \+ 1\)\)\n        \[ "\$MARKED" != 2 \] \|\| fact '"phase":"unknown",.*' ;;\n    esac\n    case \$\(observe "\$SHELL_PID" "\$SHELL_START"\) in\n/);
-  assert.doesNotMatch(keeper.replace(/#.*$/gm, ''), /\[ -s /, 'the keeper reads no record unchecked');
-  const leaving = keeper.replace(/#.*$/gm, '').split('\n').filter((line) => /leave_released/.test(line) && !/leave_released\(\) \{/.test(line));
-  assert.equal(leaving.length, 2, `the keeper leaves on the release record in two places: ${JSON.stringify(leaving)}`);
-  assert.ok(leaving.every((line) => /released=script/.test(line)), `every way out on the release record asks for the script's own: ${JSON.stringify(leaving)}`);
+  // The go record the same way: a guardian only from a whole go record that begins with `go=` byte for
+  // byte, none only from an absent one (E3h: a pattern would follow nocasematch).
+  assert.match(keeper, /\n  while :; do\n    record "\$RUNS\/\$RUN\.go"\n    case \$\? in\n      0\) \[ "\$\{REC:0:3\}" = go= \] && \[\[ \$\{REC:3\} =~ \^\(\[0-9\]\+\):\(\[0-9\]\+\)\$ \]\] && \{ GPID=\$\{BASH_REMATCH\[1\]\} GSTART=\$\{BASH_REMATCH\[2\]\}; break; \} ;;\n      1\) break ;;\n    esac\n/);
+  assert.match(keeper, /\{ record "\$RUNS\/\$RUN\.guardian-done" && \[ "\$\{REC:0:5\}" = code= \]; \} \|\|\n/);
+  // While the script may still be alive, the release record is read the same way (E3f), and the
+  // release that lets the keeper go is the same line as once the script is gone (E3h): only the
+  // script's own, whole and the same byte for byte; anything else keeps it, said once it has stood
+  // for two readings.
+  assert.match(keeper, /\n  while :; do\n    record "\$RELEASED"\n    case \$\? in\n      0\) \[ "\$REC" = released=script \] && leave_released ;;\n      1\) MARKED=-1 ;;\n    esac\n    MARKED=\$\(\(MARKED \+ 1\)\)\n    \[ "\$MARKED" != 2 \] \|\| fact '"phase":"unknown",.*'\n    case \$\(observe "\$SHELL_PID" "\$SHELL_START"\) in\n/);
+  const code = keeper.replace(/#.*$/gm, '');
+  assert.doesNotMatch(code, /\[ -s /, 'the keeper reads no record unchecked');
+  const leaving = code.split('\n').filter((line) => /leave_released/.test(line) && !/leave_released\(\) \{/.test(line));
+  assert.deepEqual(leaving, Array(2).fill('      0) [ "$REC" = released=script ] && leave_released ;;'),
+    'the keeper leaves on the release record in two places, both on the one literal release of the script\'s');
+  // No record's text goes through a pattern, which nocasematch, inherited from the run's environment,
+  // would make blind to case: no `case` on it, no `==` and no `=~` on it but on digits alone.
+  assert.doesNotMatch(code, /case [^\n]*\$REC|\[\[ \$REC (==|=~)|\[\[ "\$REC"/, 'a record\'s text compared through a pattern');
+  assert.doesNotMatch(code, /\$\(cat "\$(RELEASED|RUNS\/\$RUN\.(go|guardian-done))"/, 'the keeper reads a record it decides on outside the reader');
   assert.doesNotMatch(keeper, /systemd-run|--unit=/, 'the keeper starts nothing of the run');
   // The guardian: ready, go, the supervisor, done; no gate, no lock, no reading of the script.
   const steps = [guardian.indexOf('put "$RUNS/.$RUN.guardian.tmp" "$RUNS/$RUN.guardian" "$READINESS"'), guardian.indexOf('= "go=$ME:$ME_START" ]'),
@@ -408,51 +415,62 @@ exec '${realCat}' "$@"
   }
 });
 
-// A record the keeper decides on, read once: whole only from a reading that succeeded with its one line
-// and that line's end; absent only when the reading failed and a listing that succeeded lacks it;
-// unknown otherwise. The stand-ins answer for the one record alone; `--record` is the holders' own.
-// The record reader of the holders' program (scripts/lab-guardian.sh --record) and its rules (E3g, beads
-// lagrange-images-1abv, lagrange-images-idhw): one bounded reading by the shell itself that keeps every
-// byte, and absence only from a lookup that finds nothing in a directory that can be searched. Each
-// case reads plainly and `hostile`ly: with QUOTING_STYLE=shell-always, and with cat, ls, grep, stat,
-// find, head and od failing on its PATH, none of which may enter the answer.
+// The run's record reader and its rules (E3h, beads lagrange-images-1abv, lagrange-images-idhw): the
+// supervisor's readRunRecord (`--record <path>`), which decides on the error codes the system returns,
+// and the keeper's `record` (scripts/lab-guardian.sh --record <path> <node>), which counts an answer
+// of the reader's only when it is exactly one of its three, with status 0. Each record case is read
+// both ways, in a worker's layout (the supervisor as .lab/supervisor.mjs), plainly and `hostile`ly:
+// with BASHOPTS=nocasematch and QUOTING_STYLE=shell-always in the environment, and with cat, ls, grep,
+// stat, find, head and od failing on its PATH, none of which may enter the answer.
 const ROOT = process.getuid?.() === 0;
+const SUPERVISOR_FILE = new URL('../scripts/lab-supervisor.mjs', import.meta.url);
 function withRecordDir(body) {
   const dir = mkdtempSync(join(tmpdir(), 'lab-record-'));
   try {
     const runs = join(dir, 'runs');
     mkdirSync(runs);
+    mkdirSync(join(dir, '.lab'));
+    writeFileSync(join(dir, '.lab', 'supervisor.mjs'), readFileSync(SUPERVISOR_FILE));
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     for (const name of ['cat', 'ls', 'grep', 'stat', 'find', 'head', 'od']) {
       writeFileSync(join(bin, name), '#!/bin/bash\nexit 2\n');
       chmodSync(join(bin, name), 0o755);
     }
-    const read = (path, hostile) => {
-      const env = hostile ? {...process.env, QUOTING_STYLE: 'shell-always', PATH: `${bin}:${process.env.PATH}`} : process.env;
-      const result = spawnSync('bash', [HOLDERS.pathname, '--record', path], {encoding: 'utf8', env});
-      return {code: result.status, out: result.stdout.replace(/\n$/, '')};
+    const envOf = (hostile) => (hostile ? {...process.env, BASHOPTS: 'nocasematch', QUOTING_STYLE: 'shell-always', PATH: `${bin}:${process.env.PATH}`} : process.env);
+    const outOf = (result) => ({code: result.status, out: result.stdout});
+    const readers = {
+      reader: (path, env) => outOf(spawnSync(process.execPath, ['.lab/supervisor.mjs', '--record', path], {cwd: dir, encoding: 'latin1', env})),
+      keeper: (path, env, node = process.execPath) => outOf(spawnSync('bash', [HOLDERS.pathname, '--record', path, node], {cwd: dir, encoding: 'latin1', env})),
     };
     const says = (path, expected, what) => {
       for (const hostile of [false, true]) {
-        assert.deepEqual(read(path, hostile), {code: 0, out: expected}, `${what}${hostile ? ' (QUOTING_STYLE=shell-always, every other program failing)' : ''}`);
+        for (const [who, read] of Object.entries(readers)) {
+          assert.deepEqual(read(path, envOf(hostile)), {code: 0, out: `${expected}\n`},
+            `${what}, as the ${who} reads it${hostile ? ' (BASHOPTS=nocasematch, QUOTING_STYLE=shell-always, every other program failing)' : ''}`);
+        }
       }
     };
-    body({dir, runs, says});
+    body({dir, runs, says, envOf, keeper: readers.keeper});
   } finally {
     spawnSync('chmod', ['-R', 'u+rwx', dir]);
     rmSync(dir, {recursive: true, force: true});
   }
 }
 
-test('[RC1] a record is absent only when a lookup in a directory that can be searched finds nothing there: a link to nothing, a record that cannot be read, or one in a directory that cannot be searched or is not there is unknown', () => {
+test('[RC1] a record is absent only when its open found no such name in its directory, the same directory before and after: a link (to nothing, or to a whole record), a record that cannot be read, or one in a directory that cannot be searched or is not there is unknown', () => {
   withRecordDir(({dir, runs, says}) => {
     const go = join(runs, '0123456789ab.go');
     says(go, 'absent', 'a record never written');
     symlinkSync(join(dir, 'nowhere'), go);
     says(go, 'unknown', 'a link to nothing');
     rmSync(go);
+    writeFileSync(join(dir, 'elsewhere'), 'go=4242:987654\n');
+    symlinkSync(join(dir, 'elsewhere'), go);
+    says(go, 'unknown', 'a link to a whole record');
+    rmSync(go);
     says(join(dir, 'gone', '0123456789ab.go'), 'unknown', 'a record in a directory that is not there');
+    says(join(dir, 'elsewhere', '0123456789ab.go'), 'unknown', 'a record under a file where its directory should be');
     if (!ROOT) {
       writeFileSync(go, 'go=4242:987654\n');
       chmodSync(go, 0o000);
@@ -518,6 +536,98 @@ test('[RC4] the reading is bounded: a record of 255 bytes in all is whole, one o
       writeFileSync(done, record(bytes));
       says(done, 'unknown', `${bytes} bytes`);
     }
+  });
+});
+
+// E3h: faults at the reader's own lookup and reading, through its `fs`, each where an answer without
+// the fault is known: only ENOENT from the open, with the directory the same before and after, is an
+// absence, and only a reading through to the record's end with no read failing is whole.
+test('[RC5] a lookup or a reading that fails is never an absence and never a whole record: any error of the open but ENOENT, a directory that cannot be looked at or is another after the open, and a read that fails at any point make a record unknown; the reading goes on to the end of the record', () => {
+  withRecordDir(({runs}) => {
+    const released = join(runs, '0123456789ab.released');
+    const missing = join(runs, '0123456789ab.go');
+    const twice = join(runs, '0123456789ab.guardian-done');
+    writeFileSync(released, 'released=script\n');
+    writeFileSync(twice, 'released=script\nreleased=early\n');
+    const real = {openSync, readSync, closeSync, statSync};
+    const failing = (code) => () => { throw Object.assign(new Error(`${code ?? 'no code'} (unit)`), code ? {code} : {}); };
+    const reads = (path, fs) => readRunRecord(path, {...real, ...fs});
+    assert.deepEqual(reads(released, {}), {state: 'whole', line: 'released=script'}, 'the record as written');
+    assert.deepEqual(reads(missing, {}), {state: 'absent'}, 'a record never written');
+    for (const code of ['EIO', 'EACCES', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG', 'EMFILE', 'ENFILE', 'ENOMEM', 'EINTR', undefined]) {
+      for (const [path, there] of [[released, 'the record there'], [missing, 'no record there']]) {
+        assert.deepEqual(reads(path, {openSync: failing(code)}), {state: 'unknown'}, `an open that fails with ${code ?? 'no code'}, ${there}`);
+      }
+    }
+    // The directory, looked at once before the open and once after it.
+    const thenAfter = (after) => { let looks = 0; return (path, ...rest) => ((looks += 1) === 1 ? statSync(path, ...rest) : after(path, ...rest)); };
+    const another = (path) => { const seen = statSync(path); return {isDirectory: () => true, dev: seen.dev, ino: seen.ino + 1}; };
+    const noDirectory = (path) => { const seen = statSync(path); return {isDirectory: () => false, dev: seen.dev, ino: seen.ino}; };
+    for (const [what, statOf] of [
+      ['the directory cannot be looked at before the open', () => failing('EIO')],
+      ['the directory is no directory', () => noDirectory],
+      ['the directory cannot be looked at after the open', () => thenAfter(failing('EIO'))],
+      ['the directory is another after the open', () => thenAfter(another)],
+      ['the directory is no directory after the open', () => thenAfter(noDirectory)],
+    ]) {
+      assert.deepEqual(reads(missing, {statSync: statOf()}), {state: 'unknown'}, `no record there, and ${what}`);
+    }
+    // Reads of at most `size` bytes each, the `fail`th and every later one failing.
+    const inPieces = (size, fail = Infinity) => {
+      let calls = 0;
+      return (fd, buffer, offset, length, position) => {
+        calls += 1;
+        if (calls >= fail) failing('EIO')();
+        return readSync(fd, buffer, offset, Math.min(length, size), position);
+      };
+    };
+    assert.deepEqual(reads(released, {readSync: inPieces(3)}), {state: 'whole', line: 'released=script'}, 'the record read in pieces of 3 bytes');
+    // 16 bytes in pieces of 3: six reads with bytes, the seventh at the end.
+    for (const fail of [1, 2, 6, 7]) {
+      assert.deepEqual(reads(released, {readSync: inPieces(3, fail)}), {state: 'unknown'}, `a read that fails at read ${fail} of 7`);
+    }
+    // Its first 16 bytes are a whole release; the reading goes on past them to the record's end.
+    assert.deepEqual(reads(twice, {readSync: inPieces(16)}), {state: 'unknown'}, 'a record that goes on past a whole first line');
+  });
+});
+
+// E3h: stand-ins for node give the keeper's record each answer: it counts only one of the reader's
+// three, exactly, with its line's end and status 0.
+test('[RC6] the keeper takes the reader\'s answer only when it is exactly `whole <line>`, `absent` or `unknown` with its line\'s end and status 0: an answer cut short, doubled, in capitals or with a NUL byte inside, and one from a reader that failed, was killed or could not start, is unknown', () => {
+  withRecordDir(({dir, runs, envOf, keeper}) => {
+    const path = join(runs, '0123456789ab.released');
+    const answers = [
+      ['absent', 'absent\n', 0, 'absent'],
+      ['whole', 'whole released=script\n', 0, 'whole released=script'],
+      ['unknown', 'unknown\n', 0, 'unknown'],
+      ['absent from a reader that failed', 'absent\n', 1, 'unknown'],
+      ['whole from a reader that failed', 'whole released=script\n', 3, 'unknown'],
+      ['absent from a reader then killed', 'absent\n', 'kill', 'unknown'],
+      ['absent with a second line end', 'absent\n\n', 0, 'unknown'],
+      ['absent with a NUL byte inside', 'abs\0ent\n', 0, 'unknown'],
+      ['absent with a NUL byte after', 'absent\n\0', 0, 'unknown'],
+      ['absent without its line end', 'absent', 0, 'unknown'],
+      ['absent in capitals', 'ABSENT\n', 0, 'unknown'],
+      ['whole without its line end', 'whole released=script', 0, 'unknown'],
+      ['whole with a NUL byte inside', 'whole released=scr\0ipt\n', 0, 'unknown'],
+      ['whole in capitals', 'WHOLE released=script\n', 0, 'unknown'],
+      ['whole with two spaces', 'whole  released=script\n', 0, 'unknown'],
+      ['whole with no line', 'whole \n', 0, 'unknown'],
+      ['whole, then absent', 'whole released=script\nabsent\n', 0, 'unknown'],
+      ['an answer of 400 bytes', `whole ${'a'.repeat(393)}\n`, 0, 'unknown'],
+      ['no answer', '', 0, 'unknown'],
+    ];
+    for (const [index, [what, bytes, status, expected]] of answers.entries()) {
+      // The shell's own printf, every byte escaped: no other program between the bytes and the keeper.
+      const escaped = [...Buffer.from(bytes, 'latin1')].map((byte) => `\\x${byte.toString(16).padStart(2, '0')}`).join('');
+      const node = join(dir, `node-${index}`);
+      writeFileSync(node, `#!/bin/bash\nprintf '${escaped}'\n${status === 'kill' ? 'kill -KILL $$' : `exit ${status}`}\n`);
+      chmodSync(node, 0o755);
+      for (const hostile of [false, true]) {
+        assert.deepEqual(keeper(path, envOf(hostile), node), {code: 0, out: `${expected}\n`}, `${what}${hostile ? ' (BASHOPTS=nocasematch)' : ''}`);
+      }
+    }
+    assert.deepEqual(keeper(path, envOf(false), join(dir, 'no-node')), {code: 0, out: 'unknown\n'}, 'a reader that cannot start');
   });
 });
 

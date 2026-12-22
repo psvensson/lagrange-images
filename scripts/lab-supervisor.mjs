@@ -45,14 +45,15 @@
 // in lab-suite.mjs). The gate asks systemd where each unit's cgroup is, and also reads the cgroups the
 // records name.
 // Anything it cannot read or that systemd does not answer is unknown, and an unknown scope keeps the
-// machine held.
+// machine held. The run's record reader is this same file run with `--record <path>`: the keeper
+// decides on what one of the run's records says only through its answer (readRunRecord).
 //
 // This program decides when to stop. When a machine is too hot is the owner's policy, never this
 // file's. The first reason a run stopped is kept and never replaced. Every reading and event goes
 // to the run's evidence file (`.lab/runs/<run id>.jsonl`) and to the controller as a LAB fact.
 
 import {spawn, spawnSync} from 'node:child_process';
-import {appendFileSync, readFileSync, readdirSync, renameSync, writeFileSync, writeSync} from 'node:fs';
+import {appendFileSync, closeSync, constants as FS, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync, writeSync} from 'node:fs';
 import {constants, totalmem} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -647,6 +648,63 @@ async function runThermalReader(argv) {
   return new Promise((done) => lines.on('close', () => done(0)));
 }
 
+// The run's record reader (`--record <path>`; beads lagrange-images-1abv, lagrange-images-idhw, E3h):
+// what one of the run's records says, decided on the error codes the system itself returns, never on a
+// message, a listing or another program. One of three answers:
+// - whole, with its line: the record opened without following a link, was read through to its end
+//   in fewer than RECORD_LIMIT bytes with no read failing, and is one line of printable ASCII without
+//   a space, with its line's end;
+// - absent: its open failed with ENOENT, and its directory, found before the open, is the same
+//   directory after it. The lookup reached that directory and found no such name there: the open
+//   follows no link, so a link to nothing is not ENOENT, and a directory that cannot be searched
+//   fails with EACCES;
+// - unknown: anything else. Any other error of the open, of either look at the directory or of any
+//   read; anything at or past the bound; any other byte.
+// `fs` stands in for node:fs in the unit cases. (A FIFO at the path still blocks the open: bead
+// lagrange-images-gvi6.)
+export const RECORD_LIMIT = 256;
+const UNKNOWN_RECORD = Object.freeze({state: 'unknown'});
+export function readRunRecord(path, fs = {openSync, readSync, closeSync, statSync}) {
+  const directory = dirname(path);
+  let before;
+  try { before = fs.statSync(directory); } catch { return UNKNOWN_RECORD; }
+  if (!before.isDirectory()) return UNKNOWN_RECORD;
+  let fd;
+  try {
+    fd = fs.openSync(path, FS.O_RDONLY | FS.O_NOFOLLOW);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return UNKNOWN_RECORD;
+    let after;
+    try { after = fs.statSync(directory); } catch { return UNKNOWN_RECORD; }
+    return after.isDirectory() && after.dev === before.dev && after.ino === before.ino ? {state: 'absent'} : UNKNOWN_RECORD;
+  }
+  try {
+    const bytes = Buffer.alloc(RECORD_LIMIT);
+    let length = 0;
+    for (;;) {
+      const count = fs.readSync(fd, bytes, length, RECORD_LIMIT - length, null);
+      if (count === 0) break;
+      length += count;
+      if (length >= RECORD_LIMIT) return UNKNOWN_RECORD;
+    }
+    if (length < 2 || bytes[length - 1] !== 0x0a) return UNKNOWN_RECORD;
+    for (let at = 0; at < length - 1; at += 1) if (bytes[at] < 0x21 || bytes[at] > 0x7e) return UNKNOWN_RECORD;
+    return {state: 'whole', line: bytes.toString('latin1', 0, length - 1)};
+  } catch {
+    return UNKNOWN_RECORD;
+  } finally {
+    try { fs.closeSync(fd); } catch { /* what was read stands */ }
+  }
+}
+// The reader's answer, on its output: `whole <line>`, `absent` or `unknown`, each with its line's end,
+// and exit 0. Whoever asks takes anything else for unknown.
+function runRecordReader(argv) {
+  if (argv.length !== 2 || !argv[1]) return SUPERVISOR_EXIT.USAGE;
+  const answer = readRunRecord(argv[1]);
+  writeSync(1, answer.state === 'whole' ? `whole ${answer.line}\n` : `${answer.state}\n`);
+  return 0;
+}
+
 // The release gate (`--settle --gate script|keeper`): one pass of settleRun over the run's four
 // scopes. Exits 0 only when every one is proven empty or gone, and records that as a `settled`
 // fact. Otherwise it kills what it can and exits 1; with `--report` it records what it found as an
@@ -830,6 +888,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const argv = process.argv.slice(2);
   if (argv[0] === '--settle') {
     process.exit(runSettle(argv));
+  } else if (argv[0] === '--record') {
+    process.exit(runRecordReader(argv));
   } else {
     const entry = argv[0] === '--thermal-reader' ? runThermalReader(argv) : main(argv);
     entry.then((code) => process.exit(code), (error) => {
