@@ -223,12 +223,18 @@ launches nothing, reads no input, and runs with the thermal reader's limits (50%
 tasks). The guardian, `scripts/lab-guardian.sh`, in `lab-images-<run id>-guardian.scope` and its own
 session, only launches: it is started with both locks closed, so neither it nor the supervisor nor the
 tree holds one. The script first reads its own start time (a read it cannot complete refuses the run,
-exit 70), then starts the keeper with its pid and start time, and proves the keeper ready from outside
-before anything else: the process it launched is alive as recorded, its descriptors 8 and 9 hold the
-machine's and the checkout's flock, it leads its own session in its own scope, and it watches this
-script. A keeper not proven ready within 10 s is killed, the gate settles, and the run is refused
-(exit 72) before the guardian starts. The script then proves the guardian ready the same way, except
-that it must hold neither lock. A guardian not proven ready within 10 s is killed with its launcher,
+exit 70), then takes the run's in-flight lock, `.lab/runs/<run id>.inflight`, on its descriptor 7
+(one it cannot take refuses the run, exit 70; bead `lagrange-images-1abv`, E3e). Everything it starts
+from then on holds that lock with it, except the keeper: each record's rename, each gate pass, each
+check, and the guardian's launcher, until the guardian has its go and lets go of it. It is no lock on
+the machine: it only marks the script's work in flight. Then the script starts the keeper with its pid
+and start time, and proves the keeper ready from outside before anything else: the process it
+launched is alive as recorded, its descriptors 8 and 9 hold the machine's and the checkout's flock,
+it leads its own session in its own scope, it watches this script, and it has the in-flight lock open
+on its own descriptor 6 without holding it. A keeper not proven ready within 10 s is killed, the gate
+settles, and the run is refused (exit 72) before the guardian starts. The script then proves the
+guardian ready the same way, except that it must hold neither lock, and must hold the in-flight lock
+on its descriptor 7. A guardian not proven ready within 10 s is killed with its launcher,
 the gate runs, and the run is refused (exit 72). Every record the holders keep is written whole or not
 at all, beside its place and then renamed onto it, and every write is checked. A holder record that
 cannot be written refuses the run before anything starts (exit 70). A keeper or guardian that cannot
@@ -244,18 +250,29 @@ still alive as recorded and still holding both locks: then it writes `.lab/runs/
 and exits, and the keeper, seeing that record, removes the holder record if it is still this run's
 and leaves. A keeper not proven at that moment is reported lost (`keeper-lost`, exit 79, and no
 release record): the script has held both locks until its gate settled, but the run had no second
-holder. The keeper reads the release record once a second, observes the script, and reads the
-record again. Only once the script is known to be gone (no process of its pid, another process under
-it, or a zombie) and never released the run does it take the run over: it says so (`handoff`), and
+holder. The keeper reads the release record once a second and observes the script. Once the script
+is known to be gone (no process of its pid, another process under it, or a zombie), the keeper decides
+nothing until it can take the in-flight lock on its descriptor 6 (it says once that it is `waiting`):
+until then a rename of the script's, a gate pass or the guardian's launch may still be in flight, and
+could still write a record or start something of the run. Once it holds the lock, every record the
+script left is final, and the keeper reads each it decides on in one checked reading: whole (the read
+succeeded with exactly one line and its end), absent (the read failed and a listing of the directory
+that succeeded lacks it), or unknown. A release record of the script's lets it leave; one it cannot
+read, or that is not the script's, keeps it waiting with both locks (`unknown`, said once); only an
+absent one lets it take the run over: it says so (`handoff`), and
 renames its own holder record onto the script's if that is still the script's exact text. A record
 it cannot rewrite still names the script, and the keeper says so. A script it cannot read is not
 gone, at any read: the keeper takes nothing over, leaves the record alone and says so (`unknown`).
-After a handoff, if the guardian was told to go, the keeper waits until the guardian is gone: the
+After a handoff, it reads the go record the same way: one it cannot read, or that names no guardian,
+keeps the gate waiting (`unknown`). If it names the guardian, the keeper waits until the guardian is
+gone: the
 script's death alone does not stop the run while the session's input stays open, since sshd, not
 the script, holds the input's writing end. The run goes on until the controller's end command, the
-input's close, the wall limit or another stop. Without a go nothing of the run started, and the gate
-fences the guardian's scope at once. Then the keeper runs the same four-scope gate until it settles,
-writes the release record, removes the holder record and leaves. So the locks are never held by one
+input's close, the wall limit or another stop. Without a go record nothing of the run started (the
+guardian's launch has ended, since the keeper holds the in-flight lock), and the gate fences the
+guardian's scope at once. Then the keeper runs the same four-scope gate until it settles,
+writes the release record, removes the holder record and leaves. A guardian gone without a whole done
+record was lost. So the locks are never held by one
 holder alone from the go to the release, and the script's death after the guardian's ordinary exit
 (H1, E3c) leaves them with the keeper until the four scopes are proven. If the guardian dies, or
 leaves without its done record, the gate owner reports it lost (`guardian-lost`, with who saw it),
@@ -316,8 +333,10 @@ expected one at its place, each settled), does not count. A script's answer afte
 the script started before it died, whose output arrived late) is recorded but neither counted nor a
 conflict. Each session is judged against the run id the controller issued, never one read from its
 facts. A fact that names another run id fails the worker, and so does contradictory evidence: two
-handoffs; an answer, release or loss report of the keeper's without a handoff before it; or a
-release, `keeper-lost` or `guardian-lost` of the script's after one. A worker is `clean` when the
+handoffs; an answer, release or loss report of the keeper's without a handoff before it; a release,
+`keeper-lost` or `guardian-lost` of the script's after one; or any fact of the run after the release
+that counts but the keeper's own leaving (`left`, and the `waiting` or `unknown` it may say before
+it): something of the run outlived its release. A worker is `clean` when the
 answer that counts came, the guardian's done record came before it (when anything of the run
 started), and the supervisor, if it admitted the run, finished and emptied its scopes itself, with
 none of `unrecorded`, `unreleased`, `guardian-lost` or `keeper-lost`. It is `failed` when the
@@ -359,7 +378,9 @@ sleeping processes, readings from a simulated sysfs tree (a FIFO for a read that
 stand-ins for a failing `systemctl` or one that cannot look up the guardian's unit, a `cat` that
 fails or cuts short a read of the script's start time, a wrong memory limit, a keeper or guardian
 that is slow, starts only once the script is gone, fails, lacks its scope or session, or holds the
-wrong locks, and an `mv` that cannot rename a record into place,
+wrong locks, a guardian's launcher that pauses before the guardian's scope, a `cat` that fails or cuts
+short the keeper's read of the go record, an `mv` that pauses one rename of the script's records
+until the script is dead, and an `mv` that cannot rename a record into place,
 read-only files where a record is first written, a FIFO as the session's input whose writer outlives
 the script, and two independent contenders, one blocked on each lock, to show that neither lock is
 free before the gate whose answer counts has settled. Its mutants must fail it (see the file).

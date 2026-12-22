@@ -53,8 +53,9 @@
 // - keeps both held by a second holder, the release keeper (scripts/lab-guardian.sh --keep), in its
 //   own scope and session outside the run's, proven ready before anything of the run starts, so the
 //   session script's death cannot release them before the run is settled: the keeper then runs the
-//   same release gate itself (beads lagrange-images-1abv, lagrange-images-idhw). The guardian that
-//   launches the run holds neither lock;
+//   same release gate itself, once the script's work still in flight (marked by the run's in-flight
+//   lock, .lab/runs/<run id>.inflight) has ended (beads lagrange-images-1abv, lagrange-images-idhw).
+//   The guardian that launches the run holds neither lock;
 // - is admitted only when Lagrange's thermal owner answers headroom-ok, every source it reported
 //   during admission still answering from that source;
 // - runs in its own transient systemd scope, `lab-images-<run id>.scope`, whose CPU, memory and
@@ -357,12 +358,19 @@ function packSource(source) {
 // both locks, on the same open file descriptions, until the run's release gate has proven all four
 // of its scopes settled: this script, and the release keeper (`guardian.sh --keep`), which it starts
 // first, in the keeper's own scope and session, with its own pid and start time (read in full, or the
-// run is refused: 70). It proves from outside that the keeper is ready (alive as recorded, both locks
-// held on its fds 8 and 9, its own session and scope, watching this script) before anything of the
-// run starts; a keeper not ready within 10 s is fenced and the run refused (72). Then it starts the
-// guardian, with fds 8 and 9 closed, in the guardian's own scope and session, and proves it ready in
-// the same way, holding no lock, before it lets the guardian start the supervisor; a guardian not
-// ready within 10 s is fenced, the gate settles, and the run is refused (72). Every record the run
+// run is refused: 70). Before it starts the keeper it takes the run's in-flight lock on fd 7
+// (.lab/runs/<run id>.inflight, or the run is refused: 70); everything it starts after that holds the
+// lock with it, but the keeper, which is started without it: each record's rename, each gate pass,
+// each check, and the guardian's launcher until the guardian has its go. Once this script is gone, the
+// keeper acts on the absence of a record or of a launch only when it can take that lock, that is when
+// nothing of this script's is left that could still write one or start one. It proves from outside
+// that the keeper is ready (alive as recorded, both locks held on its fds 8 and 9, its own session and
+// scope, watching this script, the in-flight lock open on its fd 6 and held by none of its
+// descriptors) before anything of the run starts; a keeper not ready within 10 s is fenced and the run
+// refused (72). Then it starts the guardian, with fds 8 and 9 closed, in the guardian's own scope and
+// session, and proves it ready in the same way, holding neither lock but the in-flight lock on its fd
+// 7, before it lets the guardian start the supervisor; a guardian not ready within 10 s is fenced, the
+// gate settles, and the run is refused (72). Every record the run
 // needs is written whole or not at all (`put`), and checked: a holder record that cannot be written
 // refuses the run before anything starts (70); a guardian scope record or go record that cannot be
 // written fences the guardian, the gate settles, and the run is refused (72). No go is written unless
@@ -446,6 +454,11 @@ put ".lab/runs/.$RUN.holder.tmp" ".lab/runs/$RUN.holder" "$HOLDER" || { emit '{"
 SSTART=
 for _ in 1 2 3 4 5 6 7 8 9 10; do SSTART=$(bash .lab/guardian.sh --start $$ </dev/null 2>/dev/null) && [ -n "$SSTART" ] && break; SSTART=; sleep 0.1; done
 [ -n "$SSTART" ] || { emit '{"t":"error","reason":"cannot read its own start time"}'; exit 70; }
+# The run's in-flight lock: this script holds it from here on, and so does everything it starts but
+# the keeper. Once this script is gone, the keeper acts on the absence of a record or of a launch only
+# when it can take this lock: when nothing of this script's is left that could still write one or
+# start one.
+{ exec 7>".lab/runs/$RUN.inflight"; } 2>/dev/null && flock -n 7 || { emit '{"t":"error","reason":"cannot take the in-flight lock of the run"}'; exit 70; }
 GUARD=".lab/runs/$RUN.guardian-scope"
 KPID=
 GPID=
@@ -463,7 +476,8 @@ settle() {
   done
 }
 # Whether the keeper, as this script launched it, is ready: alive as recorded, both locks held on its
-# fds 8 and 9, its own session and scope, watching this script.
+# fds 8 and 9, its own session and scope, watching this script, the in-flight lock open on its fd 6
+# and not held by it.
 keeper_ready() { KPROOF=$(bash .lab/guardian.sh --verify keeper "$RUN" "$KPID" "$LAB_LOCK_DIR/machine.lock" "$DIR/.lab/lock" $$ "$SSTART" </dev/null 2>&1); }
 # The release, once the gate has settled the run: the keeper must still be proven to hold both locks
 # before the release record lets it go. A keeper not proven then was lost (79). A release record
@@ -490,10 +504,11 @@ refuse() {
   release ${GUARDIAN_EXIT.NOT_READY}
 }
 # The release keeper: the second holder of both locks, in its own scope and session, outside every
-# scope the gate proves. It starts nothing; it leaves once this script has released the run, or runs
-# the gate itself if this script is gone before that. Nothing of the run starts until it is proven
-# ready: one that is not is fenced, the gate settles, and the run is refused.
-systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-keeper.scope" -p CPUQuota=${KEEPER_LIMITS.cpuQuotaPercent}% -p MemoryMax=${KEEPER_LIMITS.memoryMax} -p TasksMax=${KEEPER_LIMITS.tasksMax} -- setsid bash .lab/guardian.sh --keep "$RUN" $$ "$SSTART" "$NODE" </dev/null &
+# scope the gate proves, and without the in-flight lock. It starts nothing; it leaves once this script
+# has released the run, or runs the gate itself if this script is gone before that and its work in
+# flight has ended. Nothing of the run starts until it is proven ready: one that is not is fenced, the
+# gate settles, and the run is refused.
+systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-keeper.scope" -p CPUQuota=${KEEPER_LIMITS.cpuQuotaPercent}% -p MemoryMax=${KEEPER_LIMITS.memoryMax} -p TasksMax=${KEEPER_LIMITS.tasksMax} -- setsid bash .lab/guardian.sh --keep "$RUN" $$ "$SSTART" "$NODE" </dev/null 7>&- &
 KPID=$!
 READY_BY=$((SECONDS + 10))
 until keeper_ready; do
@@ -507,7 +522,8 @@ until keeper_ready; do
 done
 emit '{"t":"keeper","runId":"'"$RUN"'","pid":'"$KPID"',"phase":"ready"}'
 # The guardian: in its own scope and session, holding no lock, so that nothing of the run inherits
-# one. It starts the supervisor only once this script has proven it ready and said go.
+# one. It starts the supervisor only once this script has proven it ready and said go. Its launcher
+# holds the in-flight lock from here on, and the guardian lets go of it at its go.
 systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-guardian.scope" -- setsid bash .lab/guardian.sh "$RUN" -- "$NODE" .lab/supervisor.mjs --run-id "$RUN" --cpu-quota ${limits.cpuQuotaPercent} --memory-max ${limits.memoryMax} --tasks-max ${limits.tasksMax} --wall-seconds ${wallSeconds} --page-size "$PAGE" --evidence ".lab/runs/$RUN.jsonl" --scopes ".lab/runs/$RUN.scopes"${simulation} <&0 8>&- 9>&- &
 GPID=$!
 READY_BY=$((SECONDS + 10))
@@ -557,6 +573,8 @@ function provesEveryScope(answer, runId, gate) {
 }
 
 const isHandoff = (fact) => fact.t === 'keeper' && fact.phase === 'handoff';
+// What the keeper may still say after the run is released, as it leaves: nothing else of the run may.
+const KEEPER_LEAVING = new Set(['left', 'waiting', 'unknown']);
 const isAnswer = (fact) => fact.t === 'settled' || fact.t === 'unsettled';
 // Who reported a lost guardian: the script, unless the keeper says it did.
 const lostBy = (fact) => (fact.by === SETTLE_GATE.KEEPER ? SETTLE_GATE.KEEPER : SETTLE_GATE.SCRIPT);
@@ -577,7 +595,10 @@ const lostBy = (fact) => (fact.by === SETTLE_GATE.KEEPER ? SETTLE_GATE.KEEPER : 
 // - two handoffs, or anything of the keeper's gate (an answer, a release, a lost guardian) before a
 //   handoff: the keeper runs the gate only once it has taken the run over;
 // - after a handoff, the script's release or its report of a lost guardian or keeper; or the script's
-//   release before one: the keeper takes over only a run the script is gone without releasing.
+//   release before one: the keeper takes over only a run the script is gone without releasing;
+// - after the release that counts, any fact of the run but the keeper's as it leaves (`left`, and the
+//   `waiting` or `unknown` it may say before): a guardian launched late, a gate pass or another
+//   release means that something of the run outlived its release.
 // Answers:
 // - `lifecycle`: 'normal', 'handoff', 'guardian-lost', or 'contradictory' for such evidence;
 // - `conflict`: what made it contradictory, or null;
@@ -614,6 +635,11 @@ export function settlementOf(facts, {runId} = {}) {
   const said = answers.filter((fact) => fact.t === 'settled');
   const settled = said.find((answer) => provesEveryScope(answer, runId, gate)) ?? null;
   const released = settled ? span.slice(span.indexOf(settled) + 1).find((fact) => fact.t === 'released' && fact.gate === gate) ?? null : null;
+  const late = released ? own.slice(own.indexOf(released) + 1).find((fact) => !(fact.t === 'keeper' && KEEPER_LEAVING.has(fact.phase))) : null;
+  if (late) {
+    return {lifecycle: 'contradictory', conflict: `contradictory evidence: the run went on after its release (${[late.t, late.phase].filter(Boolean).join(' ')})`,
+      gate: null, settled: null, released: null, incomplete: null, unsettled: null, orphans: []};
+  }
   const lastHeld = (list) => (list.some((fact) => fact.t === 'settled') ? null : list.filter((fact) => fact.t === 'unsettled').at(-1) ?? null);
   const scriptBefore = handoff ? before.filter((fact) => isAnswer(fact) && fact.gate === SETTLE_GATE.SCRIPT) : [];
   const lost = own.some((fact) => fact.t === 'guardian-lost');

@@ -206,6 +206,7 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   const checkout = script.indexOf('flock -w 900 9');
   const runRecord = script.indexOf('\nput ".lab/runs/.$RUN.holder.tmp"');
   const self = script.indexOf('SSTART=$(bash .lab/guardian.sh --start $$ </dev/null 2>/dev/null)');
+  const inflight = script.indexOf('\n{ exec 7>".lab/runs/$RUN.inflight"; }');
   const keeper = script.indexOf('--unit="lab-images-$RUN-keeper.scope"');
   const keeperReady = script.indexOf('\nuntil keeper_ready; do\n');
   const guardian = script.indexOf('--unit="lab-images-$RUN-guardian.scope"');
@@ -213,9 +214,13 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   const go = script.indexOf('"go=$GPID:');
   const wait = script.indexOf('do wait "$GPID"; done');
   const release = script.lastIndexOf('\nrelease "${CODE:-78}"\n');
-  assert.ok(machine > 0 && machine < checkout && checkout < runRecord && runRecord < self && self < keeper && keeper < keeperReady
+  assert.ok(machine > 0 && machine < checkout && checkout < runRecord && runRecord < self && self < inflight && inflight < keeper && keeper < keeperReady
     && keeperReady < guardian && guardian < verify && verify < go && go < wait && wait < release,
-    'the machine lock, the checkout lock inside it, the script\'s own start time, the keeper proven ready, then the guardian proven ready before it may go, and the release after it');
+    'the machine lock, the checkout lock inside it, the script\'s own start time, the run\'s in-flight lock, the keeper proven ready, then the guardian proven ready before it may go, and the release after it');
+  // The run's in-flight lock, taken before the keeper exists, or the run is refused before anything
+  // starts: everything the script starts after it holds it with it, but the keeper.
+  assert.match(script, /\n\{ exec 7>"\.lab\/runs\/\$RUN\.inflight"; \} 2>\/dev\/null && flock -n 7 \|\| \{ emit '\{"t":"error","reason":"cannot take the in-flight lock of the run"\}'; exit 70; \}\n/);
+  assert.equal((script.match(/\bexec 7>/g) ?? []).length, 1, 'one way to open the in-flight lock');
   assert.match(script, /exec 8>"\$LAB_LOCK_DIR\/machine\.lock"/);
   assert.match(script, /\$\{LAB_LOCK_DIR:=\$HOME\/\.lab\}/, 'the shared lock directory of the Lagrange convention');
   assert.match(script, /exit 98/, 'a busy machine exits 98, as the convention says');
@@ -238,8 +243,9 @@ test('the worker program is valid bash, holds the machine and then the checkout,
     '.lab/guardian.sh': REMOTE.guardianSource, '.lab/thermal-owner.mjs': REMOTE.thermalOwnerSource,
   });
   // The keeper: its own scope, under limits, and session; it holds both locks, is told this script's
-  // pid and start time, and gets no input.
-  assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-keeper\.scope" -p CPUQuota=50% -p MemoryMax=256M -p TasksMax=32 -- setsid bash \.lab\/guardian\.sh --keep "\$RUN" \$\$ "\$SSTART" "\$NODE" <\/dev\/null &\nKPID=\$!\n/);
+  // pid and start time, gets no input, and does not hold the in-flight lock.
+  assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-keeper\.scope" -p CPUQuota=50% -p MemoryMax=256M -p TasksMax=32 -- setsid bash \.lab\/guardian\.sh --keep "\$RUN" \$\$ "\$SSTART" "\$NODE" <\/dev\/null 7>&- &\nKPID=\$!\n/);
+  assert.equal((script.match(/7>&-/g) ?? []).length, 1, 'only the keeper is started without the in-flight lock');
   assert.deepEqual({...KEEPER_LIMITS}, {cpuQuotaPercent: 50, memoryMax: '256M', tasksMax: 32});
   assert.match(script, /\nkeeper_ready\(\) \{ KPROOF=\$\(bash \.lab\/guardian\.sh --verify keeper "\$RUN" "\$KPID" "\$LAB_LOCK_DIR\/machine\.lock" "\$DIR\/\.lab\/lock" \$\$ "\$SSTART" <\/dev\/null 2>&1\); \}\n/);
   // Not ready in 10 s, or gone: the keeper is fenced, the gate runs, and the run is refused; nothing
@@ -295,26 +301,41 @@ test('the holders\' program is valid bash: the keeper holds both locks and start
   for (const check of [/alive_as "\$PID" "\$START" \|\| no/, /holds_lock "\$PID" 8 "\$MLOCK" \|\| no/, /holds_lock "\$PID" 9 "\$CLOCK" \|\| no/,
     /\[ "\$\(ready script\)" = "\$SHELL_PID:\$SHELL_START" \] \|\| no/, /no "the guardian has a lock open on fd \$\{fd##\*\/\}"/,
     /ls "\/proc\/\$PID\/fd" >\/dev\/null 2>&1 \|\| no/,
-    /\[ "\$SID" = "\$PID" \] \|\| no/, /\[ "\$SID" != "\$\(proc_field "\$SHELL_PID" 6\)" \] \|\| no/, /case "\$CG" in \*\/"\$UNIT"\) ;; \*\) no/]) {
+    /\[ "\$SID" = "\$PID" \] \|\| no/, /\[ "\$SID" != "\$\(proc_field "\$SHELL_PID" 6\)" \] \|\| no/, /case "\$CG" in \*\/"\$UNIT"\) ;; \*\) no/,
+    // The in-flight lock: the keeper has it open on fd 6 and holds it on no descriptor; the guardian
+    // holds it on fd 7.
+    /\[ "\$\(readlink "\/proc\/\$PID\/fd\/6" 2>\/dev\/null\)" = "\$\(readlink -f -- "\$INFLIGHT"\)" \] \|\| no/,
+    /\n    for fd in "\/proc\/\$PID\/fd\/"\*; do\n      ! holds_lock "\$PID" "\$\{fd##\*\/\}" "\$INFLIGHT" \|\| no /,
+    /holds_lock "\$PID" 7 "\$INFLIGHT" \|\| no/]) {
     assert.match(holders, check);
   }
   const keeper = holders.slice(holders.indexOf('\nif [ "$ROLE" = keeper ]; then\n'), holders.indexOf('\n# The guardian.\n'));
   const guardian = holders.slice(holders.indexOf('\n# The guardian.\n'));
   assert.ok(keeper.length > 0 && guardian.length > 0);
-  // The keeper: ready, watching, the handoff, the guardian's end, the gate, the release record.
-  const order = [keeper.indexOf('put "$RUNS/.$RUN.keeper.tmp" "$RUNS/$RUN.keeper"'), keeper.indexOf('[ -s "$RELEASED" ] && leave_released\n    case $(observe "$SHELL_PID" "$SHELL_START") in\n      gone) break ;;'),
-    keeper.indexOf('\\"phase\\":\\"handoff\\"'), keeper.indexOf('case $(observe "$GPID" "$GSTART") in'),
+  // The keeper: the in-flight lock opened, ready, watching, the in-flight lock taken, the release record
+  // read, the handoff, the go record read, the guardian's end, the gate, the release record.
+  const order = [keeper.indexOf('exec 6<"$RUNS/$RUN.inflight"'), keeper.indexOf('put "$RUNS/.$RUN.keeper.tmp" "$RUNS/$RUN.keeper"'),
+    keeper.indexOf('[ -s "$RELEASED" ] && leave_released\n    case $(observe "$SHELL_PID" "$SHELL_START") in\n      gone) break ;;'),
+    keeper.indexOf('\n  until flock -n 6; do\n'), keeper.indexOf('\n    record "$RELEASED"\n'),
+    keeper.indexOf('\\"phase\\":\\"handoff\\"'), keeper.indexOf('\n    record "$RUNS/$RUN.go"\n'), keeper.indexOf('case $(observe "$GPID" "$GSTART") in'),
     keeper.indexOf('"$NODE" .lab/supervisor.mjs --settle --gate keeper --run-id "$RUN" --scopes "$RUNS/$RUN.scopes" --guardian "$RUNS/$RUN.guardian-scope" --evidence "$EVIDENCE" $REPORT </dev/null 2>/dev/null && break'),
     keeper.indexOf('put "$RUNS/.$RUN.released.tmp" "$RELEASED" "released=keeper"')];
   assert.ok(order.every((index, at) => index > 0 && (at === 0 || index > order[at - 1])), `the keeper's order: ${JSON.stringify(order)}`);
-  // It reads the release record again after it saw the script gone: the script writes it before it exits.
-  assert.match(keeper, /\n  done\n  \[ -s "\$RELEASED" \] && leave_released\n/);
+  // Once it has seen the script gone, it decides nothing until it can take the in-flight lock; then it
+  // reads the release record again, the script's release lets it go, and only an absent one lets it
+  // take the run over. A record it cannot read is not absent: it waits.
+  assert.match(keeper, /\n  done\n(  #.*\n)+  WAITING=\n  until flock -n 6; do\n    \[ -n "\$WAITING" \] \|\| fact '"phase":"waiting",.*'\n    WAITING=1\n    sleep 1\n  done\n  UNKNOWN=\n  while :; do\n    record "\$RELEASED"\n    case \$\? in\n      0\) \[ "\$REC" = released=script \] && leave_released ;;\n      1\) break ;;\n    esac\n    \[ -n "\$UNKNOWN" \] \|\| fact '"phase":"unknown",.*'\n    UNKNOWN=1\n    sleep 1\n  done\n/);
+  // The go record the same way: a guardian only from a whole go record, none only from an absent one.
+  assert.match(keeper, /\n  while :; do\n    record "\$RUNS\/\$RUN\.go"\n    case \$\? in\n      0\) \[\[ \$REC =~ \^go=\(\[0-9\]\+\):\(\[0-9\]\+\)\$ \]\] && \{ GPID=\$\{BASH_REMATCH\[1\]\} GSTART=\$\{BASH_REMATCH\[2\]\}; break; \} ;;\n      1\) break ;;\n    esac\n/);
+  assert.match(keeper, /\{ record "\$RUNS\/\$RUN\.guardian-done" && \[\[ \$REC == code=\* \]\]; \} \|\|\n/);
+  assert.equal((keeper.replace(/#.*$/gm, '').match(/\[ -s /g) ?? []).length, 1, 'the one unchecked reading is the watch for the script\'s release while the script may still be alive');
   assert.doesNotMatch(keeper, /systemd-run|--unit=/, 'the keeper starts nothing of the run');
   // The guardian: ready, go, the supervisor, done; no gate, no lock, no reading of the script.
   const steps = [guardian.indexOf('put "$RUNS/.$RUN.guardian.tmp" "$RUNS/$RUN.guardian" "$READINESS"'), guardian.indexOf('= "go=$ME:$ME_START" ]'),
+    guardian.indexOf('\nfact \'"phase":"go"\'\n'), guardian.indexOf('\nexec 7>&-\n'),
     guardian.indexOf('--unit="lab-images-$RUN-supervisor.scope" -- "$@" <&0 &'), guardian.indexOf('put "$RUNS/.$RUN.guardian-done.tmp" "$RUNS/$RUN.guardian-done" "code=$CODE"')];
   assert.ok(steps.every((index, at) => index > 0 && (at === 0 || index > steps[at - 1])), `the guardian's order: ${JSON.stringify(steps)}`);
-  for (const absent of ['--settle', 'SHELL_PID', 'observe', 'machine.holder', '/fd/8']) assert.ok(!guardian.includes(absent), `the guardian's part names ${absent}`);
+  for (const absent of ['--settle', 'SHELL_PID', 'observe', 'machine.holder', '/fd/8', 'flock']) assert.ok(!guardian.includes(absent), `the guardian's part names ${absent}`);
   assert.equal((holders.match(/--settle/g) ?? []).length, 1, 'one gate, the keeper\'s');
   assert.match(guardian, /\n  fact '"phase":"unrecorded","reason":"cannot write its done record: the gate takes it as lost"'\n/);
   // Its records go in whole or not at all, the same way as the script's.
@@ -328,7 +349,8 @@ test('the holders\' program is valid bash: the keeper holds both locks and start
   assert.match(holders, /\n  s=\$\(cat "\/proc\/\$1\/stat" 2>\/dev\/null\) \|\| return 1\n  \[ "\$\{s%% \*\}" = "\$1" \] && \[\[ \$s == \*'\) '\* \]\] \|\| return 1\n/);
   assert.match(holders, /\n  \[ "\$\{#STAT\[@\]\}" -ge 21 \] && \[\[ \$\{STAT\[19\]\} =~ \^\[0-9\]\+\$ \]\]\n/);
   assert.equal((holders.match(/\$\(observe /g) ?? []).length, 2, 'the keeper decides on the script and on the guardian through observe alone');
-  assert.doesNotMatch(holders.replace(/#.*$/gm, ''), /\bflock\b|exec [89][<>]/, 'it never re-opens or re-acquires a lock');
+  assert.doesNotMatch(holders.replace(/#.*$/gm, ''), /exec [89][<>]/, 'it never re-opens either lock');
+  assert.deepEqual(holders.replace(/#.*$/gm, '').match(/\bflock\b.*/g), ['flock -n 6; do'], 'the one lock it takes is the in-flight lock, on the keeper\'s own descriptor');
 });
 
 // An observation of a live process from a reading that is cut short or fails: never gone. The
@@ -374,6 +396,61 @@ exec '${realCat}' "$@"
       const read = run(['--start', String(process.pid)], mode);
       assert.ok(read.code !== 0 && read.out === '', `${mode}: a start time from an incomplete reading: ${JSON.stringify(read)}`);
     }
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+// A record the keeper decides on, read once: whole only from a reading that succeeded with its one line
+// and that line's end; absent only when the reading failed and a listing that succeeded lacks it;
+// unknown otherwise. The stand-ins answer for the one record alone; `--record` is the holders' own.
+test('[RC] what the keeper knows of one of the run\'s records comes from a checked reading: a cut, failed or unlisted reading of one that is there is unknown, never absent', () => {
+  const realCat = execFileSync('sh', ['-c', 'command -v cat'], {encoding: 'utf8'}).trim();
+  const dir = mkdtempSync(join(tmpdir(), 'lab-record-'));
+  try {
+    const runs = join(dir, 'runs');
+    mkdirSync(runs);
+    const go = join(runs, '0123456789ab.go');
+    const run = (path, {cat = null, ls = null} = {}) => {
+      const bin = join(dir, `bin-${cat}-${ls}`);
+      mkdirSync(bin, {recursive: true});
+      if (cat) {
+        writeFileSync(join(bin, 'cat'), `#!/bin/bash
+for a in "$@"; do last=$a; done
+if [ "$last" = '${go}' ]; then
+  s=$('${realCat}' -- "$last") || exit 1
+  case ${cat} in
+    fail-empty) exit 1 ;;
+    prefix-fail) printf '%s' "\${s:0:\${#s}-1}"; exit 1 ;;
+    cut-ok) printf '%s' "\${s:0:\${#s}-1}"; exit 0 ;;
+  esac
+fi
+exec '${realCat}' "$@"
+`);
+        chmodSync(join(bin, 'cat'), 0o755);
+      }
+      if (ls) {
+        writeFileSync(join(bin, 'ls'), `#!/bin/bash\nexit 2\n`);
+        chmodSync(join(bin, 'ls'), 0o755);
+      }
+      const result = spawnSync('bash', [HOLDERS.pathname, '--record', path], {encoding: 'utf8', env: {...process.env, PATH: `${bin}:${process.env.PATH}`}});
+      return {code: result.status, out: result.stdout.trim()};
+    };
+    assert.deepEqual(run(go), {code: 0, out: 'absent'}, 'a record never written');
+    assert.deepEqual(run(go, {cat: 'fail-empty'}), {code: 0, out: 'absent'}, 'a failed reading of a record that is not listed');
+    assert.deepEqual(run(go, {ls: 'fails'}), {code: 0, out: 'unknown'}, 'no listing: not absent');
+    writeFileSync(go, 'go=4242:987654\n');
+    assert.deepEqual(run(go), {code: 0, out: 'whole go=4242:987654'});
+    for (const cat of ['fail-empty', 'prefix-fail', 'cut-ok']) {
+      assert.deepEqual(run(go, {cat}), {code: 0, out: 'unknown'}, `${cat}: a record that is there was not unknown`);
+    }
+    for (const [what, text] of [['without its end', 'go=4242:987654'], ['two lines', 'go=4242:987654\ngo=1:2\n'], ['empty', '']]) {
+      writeFileSync(go, text);
+      assert.deepEqual(run(go), {code: 0, out: 'unknown'}, what);
+    }
+    chmodSync(go, 0o000);
+    if (spawnSync(realCat, [go]).status !== 0) assert.deepEqual(run(go), {code: 0, out: 'unknown'}, 'a record that cannot be read');
+    chmodSync(go, 0o600);
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }
@@ -777,6 +854,31 @@ test('[V14] a keeper not proven at the script\'s release, or a release record th
     assert.deepEqual([run.supervision, run.ok, run.settled?.gate], ['failed', false, gate], what);
     assert.match(run.reasons.join('; '), /^the (script|keeper) could not write the run's release record$/, what);
   }
+});
+
+test('[V15] nothing of the run may speak after the release that counts but the keeper as it leaves: a guardian launched late, a gate pass or another release is contradictory', () => {
+  const late = [{t: 'guardian', runId: RUN, pid: 17, phase: 'started'}, {t: 'guardian', runId: RUN, pid: 17, phase: 'left', reason: 'the script did not confirm the guardian'}];
+  for (const [what, facts, sshCode] of [
+    ['a guardian started and gone after the script\'s release', passedRun(RUN_FACTS.finished, GATES.done, GATES.script, GATES.released, ...late), 0],
+    ['a guardian started and gone after the keeper\'s release', passedRun(RUN_FACTS.finished, GATES.done, GATES.handoff, GATES.keeper, GATES.keeperReleased, ...late), 255],
+    ['a gate pass after the script\'s release', passedRun(RUN_FACTS.finished, GATES.done, GATES.script, GATES.released, {...GATES.script, at: 'T2'}), 0],
+    ['a second release of the keeper\'s', passedRun(RUN_FACTS.finished, GATES.done, GATES.handoff, GATES.keeper, GATES.keeperReleased, GATES.keeperReleased), 255],
+    ['the supervisor after the script\'s release', passedRun(GATES.done, GATES.script, GATES.released, RUN_FACTS.finished), 0],
+  ]) {
+    const run = judgedSession(facts, sshCode);
+    assert.deepEqual([run.supervision, run.ok, run.lifecycle, run.settled], ['failed', false, 'contradictory', null], what);
+    assert.equal(run.reasons.length, 1, `${what}: ${JSON.stringify(run.reasons)}`);
+    assert.match(run.reasons[0], /^contradictory evidence: the run went on after its release \(/, what);
+  }
+  // The keeper's own leaving after the script's release, and what it may say before it: clean.
+  for (const phase of ['waiting', 'unknown']) {
+    const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.done, GATES.script, GATES.released,
+      {t: 'keeper', runId: RUN, pid: 9, phase, reason: 'r'}, {t: 'keeper', runId: RUN, pid: 9, phase: 'left', reason: 'the run was released'}), 0);
+    assert.deepEqual([run.supervision, run.ok, run.lifecycle], ['clean', true, 'normal'], phase);
+  }
+  // The script's facts before a handoff come before the release that counts: they decide nothing here.
+  const before = judgedSession(passedRun(RUN_FACTS.finished, GATES.done, GATES.script, GATES.unreleased, GATES.handoff, GATES.keeper, GATES.keeperReleased), 255);
+  assert.equal(before.lifecycle, 'handoff');
 });
 
 test('the controller judges a session only against the run id it issued', () => {

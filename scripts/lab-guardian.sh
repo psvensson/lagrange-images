@@ -9,11 +9,20 @@
 # and the release keeper this file runs with `--keep`. Nothing re-opens or re-acquires a lock. The
 # guardian, which launches the run, holds neither.
 #
+# The script also takes the run's in-flight lock (.lab/runs/<run id>.inflight) on fd 7, before the
+# keeper exists, and everything it starts from then on holds it with it, but the keeper: each record's
+# rename, each gate pass, each check, and the guardian's launcher, until the guardian has its go. Once
+# the script is gone, the keeper decides nothing on what is absent (a release record, a go, a launch)
+# until it can take that lock on a descriptor of its own (fd 6): only then has everything ended that
+# could still write a record or start something of the run (beads lagrange-images-1abv,
+# lagrange-images-idhw). It is not a lock on the machine: it only marks work in flight.
+#
 #   bash .lab/guardian.sh --keep <run id> <script pid> <script start time> <node>
 #   bash .lab/guardian.sh <run id> -- <supervisor command...>
 #   bash .lab/guardian.sh --verify <keeper|guardian> <run id> <launched pid> <machine lock> <checkout lock> <script pid> <script start time>
 #   bash .lab/guardian.sh --observe <pid> <start time>
 #   bash .lab/guardian.sh --start <pid>
+#   bash .lab/guardian.sh --record <path>
 #
 # The keeper runs in its own scope, lab-images-<run id>-keeper.scope, outside the four the gate proves,
 # and its own session. It inherits fds 8 and 9 and starts nothing of the run. It:
@@ -23,19 +32,22 @@
 #  2. watches the script and the run's release record (.lab/runs/<run id>.released). The script
 #     writes that record only once its gate has settled the run and it has proven the keeper still
 #     holds both locks; the keeper then leaves;
-#  3. once the script is known to be gone and has left no release record, takes the run over: it
-#     renames the holder record onto one that names it (only if the record is still the script's),
-#     says so (`handoff`), waits until the guardian the script told to go has gone, if it told one, and
-#     runs the same release gate (`--gate keeper`: all four scopes, the guardian's first) until it
-#     settles. Then it writes the release record, removes the holder record and leaves. A guardian gone
-#     without its done record was lost, and it says so. A script or guardian it cannot read is not
-#     gone: it waits, holding both locks, and says so once.
+#  3. once the script is known to be gone, waits until it can take the run's in-flight lock (`waiting`,
+#     said once): every record the script left is final then. A release record of the script's lets it
+#     leave. With none, it takes the run over: it renames the holder record onto one that names it
+#     (only if the record is still the script's), says so (`handoff`), waits until the guardian the go
+#     record names has gone, if there is one, and runs the same release gate (`--gate keeper`: all four
+#     scopes, the guardian's first) until it settles. Then it writes the release record, removes the
+#     holder record and leaves. A guardian gone without its done record was lost, and it says so. A
+#     script or guardian it cannot read is not gone, and a record it cannot read is not absent: it
+#     waits, holding both locks, and says so once.
 #
 # The guardian runs in its own scope, lab-images-<run id>-guardian.scope, and its own session. The
 # script starts it with fds 8 and 9 closed: it holds no lock, so nothing it starts inherits one. It:
 #  1. writes its readiness record (.lab/runs/<run id>.guardian) and waits until the script, having
-#     proven it from outside (`--verify guardian`), writes a go record naming it. It starts nothing
-#     before that, and leaves after 30 s without one;
+#     proven it from outside (`--verify guardian`, which also asks that it hold the in-flight lock),
+#     writes a go record naming it. It starts nothing before that, and leaves after 30 s without one.
+#     Told to go, it lets go of the in-flight lock: its launch is over, and nothing it starts holds it;
 #  2. starts the supervisor in lab-images-<run id>-supervisor.scope, with the session's input and
 #     output;
 #  3. once the supervisor has exited, however it ended, records its code
@@ -48,7 +60,8 @@
 # (`stat_of`): `cat` succeeded, its first field is the pid, and every field up to the 23rd is there, so
 # the 22nd, the start time, is whole. Anything else is no reading. Gone means another process under
 # that pid (a different start time) or a zombie; with no reading, only a pid that is not there at all.
-# Every record goes in whole or not at all (`put`): written beside its place, then renamed onto it.
+# Every record goes in whole or not at all (`put`): written beside its place, then renamed onto it. A
+# record the keeper decides on is read the same way (`record`): whole, absent, or unknown.
 set -u
 
 # The fields of /proc/<pid>/stat from the third on, in STAT (STAT[0] is field 3, STAT[19] field 22),
@@ -83,6 +96,24 @@ holds_lock() {
   [ "$target" = "$(readlink -f -- "$3")" ] || return 1
   grep -qE "^lock:.*FLOCK +ADVISORY +WRITE +[0-9]+ +[0-9a-f]+:[0-9a-f]+:$ino " "/proc/$1/fdinfo/$2" 2>/dev/null
 }
+# What one of the run's records says, from one checked reading (`record <path>`). Whole (0, its one
+# line in REC): `cat` succeeded and gave exactly one line with its end. Absent (1): the reading failed,
+# and a listing of the record's directory that succeeded does not name it. Unknown (2): anything else,
+# a reading that failed or came back without its line's end among it.
+record() {
+  local text names
+  REC=
+  if text=$(cat -- "$1" 2>/dev/null && printf .); then
+    text=${text%.}
+    case $text in
+      *$'\n'*$'\n'|'') ;;
+      *$'\n') REC=${text%$'\n'}; return 0 ;;
+    esac
+  elif names=$(ls -A -- "${1%/*}" 2>/dev/null) && ! grep -qxF -- "${1##*/}" <<< "$names"; then
+    return 1
+  fi
+  return 2
+}
 
 # ---------------------------------------------------------------------------------------------
 # A start time from a complete reading: the script asks for its own.
@@ -95,16 +126,24 @@ if [ "${1:-}" = --observe ]; then
   observe "${2:?}" "${3:-}"
   exit 0
 fi
+# What a record says: `whole <its line>`, `absent` or `unknown`.
+if [ "${1:-}" = --record ]; then
+  record "${2:?}"
+  case $? in 0) printf 'whole %s\n' "$REC" ;; 1) echo absent ;; *) echo unknown ;; esac
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------------------------
 # The script's proof that the keeper or the guardian is ready. Prints `<start time> <cgroup>` and
-# exits 0, or prints why not and exits 1. The keeper must hold both locks and watch this script; the
-# guardian must have neither lock descriptor open.
+# exits 0, or prints why not and exits 1. The keeper must hold both locks, watch this script, and have
+# the run's in-flight lock open on fd 6 without holding it; the guardian must have neither lock
+# descriptor open, and hold the in-flight lock on fd 7.
 if [ "${1:-}" = --verify ]; then
   ROLE=${2:?} RUN=${3:?} PID=${4:?} MLOCK=${5:?} CLOCK=${6:?} SHELL_PID=${7:?} SHELL_START=${8:?}
   no() { echo "$*"; exit 1; }
   case $ROLE in keeper|guardian) ;; *) no "no such holder: $ROLE" ;; esac
   READY=.lab/runs/$RUN.$ROLE
+  INFLIGHT=.lab/runs/$RUN.inflight
   UNIT=lab-images-$RUN-$ROLE.scope
   ready() { sed -n "s/^$1=//p" "$READY" 2>/dev/null | tail -1; }
   [ -s "$READY" ] || no "no readiness record yet"
@@ -114,6 +153,10 @@ if [ "${1:-}" = --verify ]; then
   if [ "$ROLE" = keeper ]; then
     holds_lock "$PID" 8 "$MLOCK" || no "fd 8 of the keeper does not hold the machine lock"
     holds_lock "$PID" 9 "$CLOCK" || no "fd 9 of the keeper does not hold the checkout lock"
+    [ "$(readlink "/proc/$PID/fd/6" 2>/dev/null)" = "$(readlink -f -- "$INFLIGHT")" ] || no "fd 6 of the keeper is not the run's in-flight lock"
+    for fd in "/proc/$PID/fd/"*; do
+      ! holds_lock "$PID" "${fd##*/}" "$INFLIGHT" || no "the keeper holds the run's in-flight lock on fd ${fd##*/}"
+    done
     [ "$(ready script)" = "$SHELL_PID:$SHELL_START" ] || no "the keeper watches $(ready script), not the script $SHELL_PID:$SHELL_START"
   else
     ls "/proc/$PID/fd" >/dev/null 2>&1 || no "cannot read the guardian's descriptors"
@@ -122,6 +165,7 @@ if [ "${1:-}" = --verify ]; then
       [ "$target" != "$(readlink -f -- "$MLOCK")" ] && [ "$target" != "$(readlink -f -- "$CLOCK")" ] ||
         no "the guardian has a lock open on fd ${fd##*/}"
     done
+    holds_lock "$PID" 7 "$INFLIGHT" || no "fd 7 of the guardian does not hold the run's in-flight lock"
   fi
   SID=$(proc_field "$PID" 6)
   [ "$SID" = "$PID" ] || no "the $ROLE does not lead a session of its own (session $SID)"
@@ -182,16 +226,21 @@ if [ "$ROLE" = keeper ]; then
     fact '"phase":"left","reason":"the run was released"'
     exit 0
   }
-  # 1. Started, then its readiness record: the script's word that it is ready comes after both.
+  # 1. Started, then its readiness record: the script's word that it is ready comes after both. The
+  # run's in-flight lock, on a descriptor of its own: the keeper does not hold it, and takes it only to
+  # learn that nothing of the script's is left.
   fact '"phase":"started"'
+  if ! { exec 6<"$RUNS/$RUN.inflight"; } 2>/dev/null; then
+    fact '"phase":"left","reason":"cannot open the in-flight lock"'
+    exit 71
+  fi
   if ! put "$RUNS/.$RUN.keeper.tmp" "$RUNS/$RUN.keeper" "$READINESS
 script=$SHELL_PID:$SHELL_START"; then
     fact '"phase":"left","reason":"cannot write its readiness record"'
     exit 71
   fi
 
-  # 2. Until the script has released the run, or is known to be gone. The release record is read
-  # again once the script is seen gone: the script writes it before it exits.
+  # 2. Until the script has released the run, or is known to be gone.
   UNKNOWN=
   while :; do
     [ -s "$RELEASED" ] && leave_released
@@ -204,7 +253,29 @@ script=$SHELL_PID:$SHELL_START"; then
     esac
     sleep 1
   done
-  [ -s "$RELEASED" ] && leave_released
+  # Then, the script gone: whatever it started that could still write one of the run's records or start
+  # something of the run holds the in-flight lock (a rename in flight, a gate pass, the guardian's
+  # launcher before its go). Until the keeper can take that lock it decides nothing. Once it can,
+  # every record of the script's is final, and the release record is read again: the script wrote it,
+  # or left a rename of it in flight, only once its gate had settled the run and it had proven this
+  # keeper's locks.
+  WAITING=
+  until flock -n 6; do
+    [ -n "$WAITING" ] || fact '"phase":"waiting","reason":"the script is gone and its work is still in flight: nothing taken over"'
+    WAITING=1
+    sleep 1
+  done
+  UNKNOWN=
+  while :; do
+    record "$RELEASED"
+    case $? in
+      0) [ "$REC" = released=script ] && leave_released ;;
+      1) break ;;
+    esac
+    [ -n "$UNKNOWN" ] || fact '"phase":"unknown","reason":"the release record cannot be read, or is not a release by the script: nothing taken over"'
+    UNKNOWN=1
+    sleep 1
+  done
 
   # 3. The script is gone and never released the run: the keeper takes it over.
   theirs=$(cat "$SHELL_RECORD" 2>/dev/null)
@@ -222,9 +293,21 @@ script=$SHELL_PID:$SHELL_START"; then
   fi
   # A guardian told to go runs the run on while the session's input stays open: the gate waits until
   # it has gone. Without a go nothing of the run started, and the gate fences the guardian's scope.
-  GO=$(cat "$RUNS/$RUN.go" 2>/dev/null)
-  if [[ $GO =~ ^go=([0-9]+):([0-9]+)$ ]]; then
-    GPID=${BASH_REMATCH[1]} GSTART=${BASH_REMATCH[2]}
+  # The go record is final by now; one that cannot be read is not an absent one, and the gate waits
+  # until it can read it.
+  GPID=
+  UNKNOWN=
+  while :; do
+    record "$RUNS/$RUN.go"
+    case $? in
+      0) [[ $REC =~ ^go=([0-9]+):([0-9]+)$ ]] && { GPID=${BASH_REMATCH[1]} GSTART=${BASH_REMATCH[2]}; break; } ;;
+      1) break ;;
+    esac
+    [ -n "$UNKNOWN" ] || fact '"phase":"unknown","reason":"the go record cannot be read, or names no guardian: the gate waits"'
+    UNKNOWN=1
+    sleep 1
+  done
+  if [ -n "$GPID" ]; then
     UNKNOWN=
     while :; do
       case $(observe "$GPID" "$GSTART") in
@@ -236,7 +319,7 @@ script=$SHELL_PID:$SHELL_START"; then
       esac
       sleep 1
     done
-    [ -s "$RUNS/$RUN.guardian-done" ] ||
+    { record "$RUNS/$RUN.guardian-done" && [[ $REC == code=* ]]; } ||
       emit "{\"t\":\"guardian-lost\",\"runId\":\"$RUN\",\"pid\":$GPID,\"by\":\"keeper\",\"reason\":\"no done record\"}"
   fi
   # The release gate: both locks stay held until it proves every scope of the run settled, the
@@ -274,6 +357,9 @@ until [ "$(cat "$RUNS/$RUN.go" 2>/dev/null)" = "go=$ME:$ME_START" ]; do
   sleep 0.1
 done
 fact '"phase":"go"'
+# Told to go, its launch is over: it lets go of the run's in-flight lock, so that nothing it starts
+# holds it, and the keeper can take the run over while the run goes on.
+exec 7>&-
 
 # 2. The supervisor, in its own scope, with the session's input.
 systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-supervisor.scope" -- "$@" <&0 &

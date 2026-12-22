@@ -55,6 +55,12 @@
 // after go and as it starts: an unreadable script is not a gone one, so the keeper takes nothing over
 // and the record stays the script's.
 //
+// The L cases (E3e) kill the remote script while work it started is still in flight: the guardian's
+// launcher before the guardian's scope, the rename of the go record or of the release record. The
+// keeper acts on no absence until that work has ended, which it learns by taking the run's in-flight
+// lock (.lab/runs/<run id>.inflight), and a record it cannot read (L2a-L2c) is not an absent one.
+// G0g and K0h make the guardian's and the keeper's part of that lock fail their readiness.
+//
 // The registration cases (R) make one record of the holders' fail to be written or renamed into
 // place, or the script's own start time unreadable: the run is refused before anything of it starts,
 // no go is ever written, and the locks go only as the gate allows.
@@ -262,6 +268,36 @@ const MUTANTS = {
     supervisor: [], script: [],
     guardian: [['    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine"; then',
       '    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine" || :; then']],
+  },
+  // E3e. The keeper acts on what is absent at once, without waiting for the script's work in flight.
+  'keeper-ignores-inflight': {supervisor: [], script: [], guardian: [['  until flock -n 6; do\n', '  until :; do\n']]},
+  // The guardian's launcher does not hold the in-flight lock, and readiness does not ask.
+  'launcher-without-fd7': {
+    supervisor: [],
+    script: [[' <&0 8>&- 9>&- &\n', ' <&0 7>&- 8>&- 9>&- &\n']],
+    guardian: [['    holds_lock "$PID" 7 "$INFLIGHT" || no "fd 7 of the guardian does not hold the run\'s in-flight lock"\n', '']],
+  },
+  // The guardian keeps the in-flight lock past its go, so the supervisor and the run inherit it.
+  'guardian-keeps-fd7': {supervisor: [], script: [], guardian: [['\nexec 7>&-\n', '\n']]},
+  // The keeper reads the go record once, unchecked, as the reviewed keeper did.
+  'go-read-unchecked': {
+    supervisor: [], script: [],
+    guardian: [['    record "$RUNS/$RUN.go"\n    case $? in\n', '    REC=$(cat "$RUNS/$RUN.go" 2>/dev/null)\n    [[ $REC =~ ^go=([0-9]+):([0-9]+)$ ]] || break\n    case 0 in\n']],
+  },
+  // A record that cannot be read is an absent one.
+  'unknown-is-absent': {supervisor: [], script: [], guardian: [['  fi\n  return 2\n}', '  fi\n  return 1\n}']]},
+  // The keeper is started with the script's in-flight lock, and readiness does not ask.
+  'keeper-holds-inflight': {
+    supervisor: [],
+    script: [[' </dev/null 7>&- &\n', ' </dev/null &\n']],
+    guardian: [['      ! holds_lock "$PID" "${fd##*/}" "$INFLIGHT" || no "the keeper holds the run\'s in-flight lock on fd ${fd##*/}"\n', '      :\n']],
+  },
+  // Readiness asks nothing of the in-flight lock.
+  'no-inflight-verify': {
+    supervisor: [], script: [],
+    guardian: [['    holds_lock "$PID" 7 "$INFLIGHT" || no "fd 7 of the guardian does not hold the run\'s in-flight lock"\n', ''],
+      ['    [ "$(readlink "/proc/$PID/fd/6" 2>/dev/null)" = "$(readlink -f -- "$INFLIGHT")" ] || no "fd 6 of the keeper is not the run\'s in-flight lock"\n', ''],
+      ['      ! holds_lock "$PID" "${fd##*/}" "$INFLIGHT" || no "the keeper holds the run\'s in-flight lock on fd ${fd##*/}"\n', '      :\n']],
   },
 };
 
@@ -539,6 +575,9 @@ function holdersOutside(lock, ancestor, tries = 20) {
 // A fact from the session or the evidence file, or null.
 const factOf = (run, predicate) => run.facts.find(predicate) ?? evidenceOf(run).find(predicate) ?? null;
 const isHandOver = (fact) => (fact.t === 'guardian' && fact.phase === 'takeover') || (fact.t === 'keeper' && fact.phase === 'handoff');
+// The keeper's `waiting`: it took the script for gone (E3e). While the script lives, the in-flight lock
+// the script holds keeps the keeper from acting on that, so a case about a live script checks it apart.
+const tookForGone = (run) => factOf(run, (fact) => fact.t === 'keeper' && fact.phase === 'waiting');
 // Waits until `pid` is gone.
 async function gone(pid, what, timeoutMs = 30_000) {
   for (const end = Date.now() + timeoutMs; alive(pid);) {
@@ -1353,6 +1392,8 @@ for (const [id, label, options, reason, check = async () => {}] of [
     /^the lock guardian was not ready: no readiness record yet$/],
   ['G0d', 'a guardian that keeps a lock descriptor', {standIns: {setsid: guardianSetsid('exec 8<"$LAB_LOCK_DIR/machine.lock"')}},
     /^the lock guardian was not ready: the guardian has a lock open on fd 8$/],
+  ['G0g', 'a guardian without the run\'s in-flight lock', {standIns: {setsid: guardianSetsid('exec 7>&-')}},
+    /^the lock guardian was not ready: fd 7 of the guardian does not hold the run's in-flight lock$/],
   ['G0e', 'a guardian left in the script\'s session', {standIns: {setsid: guardianSetsid('exec "$@"')}},
     /^the lock guardian was not ready: the guardian does not lead a session of its own/],
   ['G0f', 'a guardian outside its own scope',
@@ -1401,11 +1442,11 @@ for (const [id, label, options, reason, check = async () => {}] of [
   });
 }
 
-// A keeper that does not prove itself ready, in each clause of its readiness (K0a-K0g): it is fenced, the
+// A keeper that does not prove itself ready, in each clause of its readiness (K0a-K0h): it is fenced, the
 // gate settles, and the run is refused (72) before the guardian or anything else of it starts, with no
 // release record, since there is no keeper to release. The gate cannot ask systemd from the start, so
 // the refusal's gate is held until the case lets it settle: the contenders are blocked meanwhile.
-for (const [id, label, options, reason] of [
+for (const [id, label, options, reason, check = async () => {}] of [
   ['K0a', 'a keeper that dies as it starts', {standIns: {setsid: keeperSetsid('kill -KILL $$')}}, /^the release keeper was not ready: no readiness record yet$/],
   ['K0b', 'a keeper launcher too slow to start its scope', {standIns: {'systemd-run': (runId) => unitStandIn(keeperUnitName(runId), slowLaunch(25))}},
     /^the release keeper was not ready: no readiness record yet$/],
@@ -1423,6 +1464,14 @@ for (const [id, label, options, reason] of [
   ['K0g', 'a keeper that watches a process other than the script',
     {standIns: {setsid: keeperSetsid(`st=$(cut -d' ' -f22 /proc/$$/stat); set -- "$1" "$2" "$3" "$4" $$ "$st" "$7"`)}},
     /^the release keeper was not ready: the keeper watches \d+:\d+, not the script \d+:\d+$/],
+  // It cannot open the run's in-flight lock (E3e): it leaves before its readiness record.
+  ['K0h', 'a keeper that cannot open the run\'s in-flight lock', {standIns: {setsid: keeperSetsid('chmod 000 ".lab/runs/$4.inflight"')}},
+    /^the release keeper was not ready: no readiness record yet$/,
+    async (run) => {
+      const left = await laterFact(run, (fact) => fact.t === 'keeper' && fact.phase === 'left');
+      assert.equal(left.reason, 'cannot open the in-flight lock');
+      assert.equal(existsSync(runRecord(run, 'keeper')), false, 'the keeper wrote its readiness record');
+    }],
 ]) {
   test(`[${id}] ${label}: it is fenced, the run is refused before the guardian or anything else of it starts, and both locks stay held until the gate settles`, GCASE, async () => {
     const run = await startRun({...options, failingSystemctl: 'from-start'});
@@ -1430,6 +1479,7 @@ for (const [id, label, options, reason] of [
       const contenders = await contendBoth(run, []);
       const refused = await run.fact((fact) => fact.t === 'refused', 20_000);
       assert.match(refused.reason, reason);
+      await check(run);
       await run.fact((fact) => fact.t === 'unsettled', 15_000);
       await sleep(2000);
       for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock before the gate settled');
@@ -1714,7 +1764,7 @@ test('[G8] the remote script killed while its input\'s writer lives on, as sshd 
   }
 });
 
-test('[G9] the remote script gone before it said go, its guardian still starting: the keeper takes the run over, its gate fences the guardian\'s scope, nothing of the run starts, and both locks go only after it settles', GCASE, async () => {
+test('[G9] the remote script gone before it said go, its guardian still starting: the keeper waits until that launch has ended without a go, then takes the run over, its gate settles the guardian\'s scope, nothing of the run starts, and both locks go only after it settles', GCASE, async () => {
   // The guardian's launcher, in the guardian's scope, waits until the script is gone.
   const run = await startRun({standIns: {setsid: (runId, root) => guardianSetsid(
     `parent=$PPID\n: > '${join(root, 'launcher-waits')}'\nwhile kill -0 "$parent" 2>/dev/null; do sleep 0.05; done`)}});
@@ -1731,8 +1781,17 @@ test('[G9] the remote script gone before it said go, its guardian still starting
     const contenders = await contendBoth(run, [launcher]);
     process.kill(run.bash.pid, 'SIGKILL');
     await run.within(run.exited, 10_000, 'the remote script\'s death');
-    const handoff = await laterFact(run, (fact) => fact.t === 'keeper' && fact.phase === 'handoff', 15_000);
+    // The launcher holds the run's in-flight lock: the guardian it starts waits 30 s for a go that
+    // never comes, and leaves. Only then may the keeper act on the absent go.
+    const isLeft = (fact) => fact.t === 'guardian' && fact.phase === 'left';
+    const isHandoff = (fact) => fact.t === 'keeper' && fact.phase === 'handoff';
+    const left = await laterFact(run, isLeft, 50_000);
+    assert.match(left.reason, /did not confirm the guardian/);
+    const handoff = await laterFact(run, isHandoff, 15_000);
     assert.equal(handoff.record, undefined, `the keeper did not take the record over: ${JSON.stringify(handoff)}`);
+    const evidence = evidenceOf(run);
+    assert.ok(evidence.findIndex(isLeft) !== -1 && evidence.findIndex(isLeft) < evidence.findIndex(isHandoff), 'the keeper took the run over before the launch had ended');
+    assert.ok(evidence.some((fact) => fact.t === 'keeper' && fact.phase === 'waiting'), 'the keeper did not say it waited for the launch');
     const got = await run.within(Promise.all(contenders.map((each) => each.got)), 30_000, 'both contenders\' locks');
     for (const [index, each] of got.entries()) {
       const name = index === 0 ? 'machine' : 'checkout';
@@ -1762,6 +1821,7 @@ test('[G10] one failed read of the live remote script\'s start time after go: th
     await sleep(2500);
     const handOver = factOf(run, isHandOver);
     assert.equal(handOver, null, `the run was taken over while the script lives: ${JSON.stringify(handOver)}`);
+    assert.equal(tookForGone(run), null, `the keeper took the live script for gone: ${JSON.stringify(tookForGone(run))}`);
     assert.equal(run.exitedYet, null, 'the remote script is gone');
     assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record does not name the live script');
     t.diagnostic(`after the failed read: ${JSON.stringify(run.facts.filter((fact) => fact.t === 'keeper'))}`);
@@ -1805,6 +1865,7 @@ test('[G10s] one failed read of the remote script\'s start time as the keeper st
     await sleep(1500);
     const handOver = factOf(run, isHandOver);
     assert.equal(handOver, null, `the run was taken over as the keeper started, while the script lives: ${JSON.stringify(handOver)}`);
+    assert.equal(tookForGone(run), null, `the keeper took the live script for gone as it started: ${JSON.stringify(tookForGone(run))}`);
     assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record does not name the live script');
     await run.fact((fact) => fact.t === 'tree', 15_000);
     run.write('{"end":true}\n');
@@ -1944,6 +2005,9 @@ test('[H1] the remote script killed as the last holder of the run, after the gua
 // Source finding 1: a read of the script's start time that failed, or came back cut short, is not a
 // reading. Each case cuts one read of the live script's /proc/<pid>/stat, after go (O1, O2, O4) or as
 // the run starts (O3). Nothing may take the run over from the live script, and the record stays its.
+// Nor may the keeper take the live script for gone (its `waiting`, as in G10 and G10s): since E3e the
+// in-flight lock the live script holds would stop it from acting on that, so the reading is checked by
+// itself.
 for (const [id, mode, when, label] of [
   ['O1', 'prefix-fail', 'after go', 'cut inside the start time, and failed'],
   ['O2', 'cut-22', 'after go', 'cut inside the start time, and succeeded'],
@@ -1962,6 +2026,7 @@ for (const [id, mode, when, label] of [
       const handOver = factOf(run, isHandOver);
       t.diagnostic(`after the cut read: ${JSON.stringify(run.facts.filter((fact) => ['guardian', 'keeper'].includes(fact.t)))}`);
       assert.equal(handOver, null, `the run was taken over from the live script: ${JSON.stringify(handOver)}`);
+      assert.equal(tookForGone(run), null, `the keeper took the live script for gone: ${JSON.stringify(tookForGone(run))}`);
       assert.equal(run.exitedYet, null, 'the remote script is gone');
       assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record does not name the live script');
       run.write('{"end":true}\n');
@@ -1998,6 +2063,243 @@ test('[D1] the remote script killed, then the guardian cannot write its done rec
     assert.equal(suite.summarizeSupervision(run.facts, {runId: run.runId}).settled?.gate, 'keeper', 'the receipt lost the settlement that counts');
     await assertNothingLeft(run, {except: [run.sibling.pid]});
   } finally {
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
+// E3e (beads lagrange-images-1abv, lagrange-images-idhw): work the remote script started that can still
+// act after it has died: a guardian launcher that has not yet started the guardian's scope (L1), and the
+// rename of one of its records (L3go, L3rel). The keeper may take no step on the absence of a launch or
+// of a record while such work is in flight. And a reading of the go record by the keeper that failed or
+// came back cut short is no reading (L2a-L2c): it never decides that no guardian went.
+
+// A stand-in's body that pauses the process running it until <root>/<name>-continue exists, after it
+// has written its pid to <root>/<name>-paused. The stand-in then goes on as itself.
+const pauseThen = (root, name) => `printf '%s\\n' $$ > '${root}/${name}-paused'\nwhile [ ! -e '${root}/${name}-continue' ]; do sleep 0.05; done`;
+// The pid of the process a stand-in paused at `name`, once it is paused.
+async function pausedAt(run, name, timeoutMs = 20_000) {
+  for (const end = Date.now() + timeoutMs; ;) {
+    const text = safeRead(join(run.root, `${name}-paused`));
+    if (/^\d+\n$/.test(text)) return Number(text);
+    if (Date.now() > end) throw new Error(`nothing of the run paused at ${name} within ${timeoutMs} ms; facts: ${JSON.stringify(run.facts.map(({t, phase, reason}) => [t, phase, reason]))}`);
+    await sleep(20);
+  }
+}
+const goOn = (run, name) => writeFileSync(join(run.root, `${name}-continue`), '');
+// Ends a process a stand-in still holds paused, if it is the run's (it carries the case's token), so
+// that the teardown never waits on a keeper that waits on it (bead lagrange-images-6q4t).
+function endPaused(run, name) {
+  const pid = Number(safeRead(join(run.root, `${name}-paused`)));
+  if (pid > 0 && tokenProcesses(run.token).includes(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+}
+// A stand-in for mv that pauses the remote script's own rename onto the run's `<name>` record (never
+// one of the holders' renames), once, while <root>/rename-pauses exists: at `rename`.
+const pausedRename = (name) => (runId, root) => `#!/bin/bash
+for a in "$@"; do last=$a; done
+mapfile -d '' -t caller < "/proc/$PPID/cmdline" 2>/dev/null
+if [ "\${caller[1]:-}" != .lab/guardian.sh ] && [[ \${last:-} == */'${runId}.${name}' ]] && rm -- '${root}/rename-pauses' 2>/dev/null; then
+${pauseThen(root, 'rename')}
+fi
+exec '${REAL.mv}' "$@"
+`;
+// A stand-in for cat that answers the keeper's first reading of the run's go record wrongly, once,
+// while <root>/go-read-fails exists, and records in <root>/go-read-failed that it did. `fail-empty`
+// prints nothing and fails; `prefix-fail` prints the record cut inside the start time and fails;
+// `cut-ok` prints the same and succeeds. Every other cat is the real one.
+const goReadCut = (mode) => (runId, root) => `#!/bin/bash
+for a in "$@"; do last=$a; done
+mapfile -d '' -t caller < "/proc/$PPID/cmdline" 2>/dev/null
+if [ -e '${root}/go-read-fails' ] && [ "\${caller[1]:-}" = .lab/guardian.sh ] && [ "\${caller[2]:-}" = --keep ] && [[ \${last:-} == */'${runId}.go' ]] &&
+  s=$('${REAL.cat}' -- "$last") && rm -- '${root}/go-read-fails' 2>/dev/null; then
+  date +%s%N > '${root}/go-read-failed'
+  case '${mode}' in
+    fail-empty) exit 1 ;;
+    prefix-fail) printf '%s' "\${s:0:\${#s}-1}"; exit 1 ;;
+    cut-ok) printf '%s' "\${s:0:\${#s}-1}"; exit 0 ;;
+  esac
+fi
+exec '${REAL.cat}' "$@"
+`;
+// The order of the first facts in the run's evidence file that match each predicate: their indices.
+const evidenceOrder = (run, ...predicates) => { const evidence = evidenceOf(run); return predicates.map((predicate) => evidence.findIndex(predicate)); };
+const keeperSays = (t) => (fact) => fact.t === t && fact.gate === 'keeper';
+// Waits until the stand-in cat has answered the keeper's reading of the go record wrongly.
+async function goReadFailed(run, timeoutMs = 15_000) {
+  for (const end = Date.now() + timeoutMs; !existsSync(join(run.root, 'go-read-failed'));) {
+    if (Date.now() > end) throw new Error('the keeper did not read the go record');
+    await sleep(50);
+  }
+}
+
+test('[L1] the remote script killed while its guardian\'s launcher has not yet started the guardian\'s scope: the keeper takes no step until that launch has ended, nothing of the run outlives the release, and both locks go only after the four-scope gate settles', GCASE, async (t) => {
+  const run = await startRun({standIns: {'systemd-run': (runId, root) => unitStandIn(guardianUnitName(runId), pauseThen(root, 'launcher'))}});
+  try {
+    const launcher = await pausedAt(run, 'launcher');
+    const keeper = keeperOf(run);
+    assert.ok(keeper && alive(keeper.pid), `no keeper: ${JSON.stringify(keeper)}`);
+    assert.equal(unitState(guardianUnitName(run.runId)).loadState, 'not-found', 'the guardian\'s scope was started before its launcher went on');
+    const contenders = await contendBoth(run, []);
+    const killedAt = Date.now();
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    // Until 5 s after the kill: past the script's own short-lived children and several of the keeper's
+    // polls, with the launch still in flight.
+    while (Date.now() < killedAt + 5000) {
+      for (const [index, each] of contenders.entries()) {
+        const got = await gotYet(each);
+        assert.equal(got, 'waiting', `the ${index === 0 ? 'machine' : 'checkout'} contender got its lock ${got?.at - killedAt} ms after the script's death, while the guardian's launcher had not yet started its scope`);
+      }
+      assert.ok(alive(launcher), 'the paused launcher is gone');
+      await sleep(100);
+    }
+    t.diagnostic(`5 s after the kill: keeper ${JSON.stringify(run.facts.filter((fact) => fact.t === 'keeper'))}; evidence ${JSON.stringify(evidenceOf(run).map(({t: kind, phase, gate}) => [kind, phase, gate]))}`);
+    assert.equal(factOf(run, isHandOver), null, 'the keeper took the run over while the guardian\'s launch was in flight');
+    assert.equal(factOf(run, (fact) => fact.t === 'settled' || fact.t === 'released'), null, 'a gate settled or released the run while the guardian\'s launch was in flight');
+    assert.ok(alive(keeper.pid), 'the keeper left while the guardian\'s launch was in flight');
+    assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the guardian\'s launch is in flight');
+    // The launch goes on: the guardian starts in its scope, is never told to go, and leaves. Only then
+    // does the keeper take the run over and settle it.
+    goOn(run, 'launcher');
+    const left = await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'left', 60_000);
+    assert.match(left.reason, /did not confirm the guardian/);
+    await laterFact(run, keeperSays('released'), 30_000);
+    await assertContendersAfterSettle(run, contenders, {gate: 'keeper'});
+    await assertSettlement(run, {lifecycle: 'handoff', gate: 'keeper'});
+    const order = evidenceOrder(run, (fact) => fact.t === 'guardian' && fact.phase === 'left', isHandOver, keeperSays('settled'), keeperSays('released'));
+    assert.ok(order.every((index, at) => index !== -1 && (at === 0 || index > order[at - 1])), `the guardian's leaving, the handoff, the keeper's settlement and its release, in that order: ${JSON.stringify(order)}`);
+    // Nothing of the run speaks or starts after its release.
+    await sleep(5000);
+    const late = evidenceOf(run).slice(order[3] + 1).filter((fact) => !(fact.t === 'keeper' && fact.phase === 'left'));
+    assert.deepEqual(late, [], 'a fact of the run after its release');
+    for (const unit of runUnitsWithGuardian(run.runId)) assert.notEqual(unitState(unit).activeState, 'active', `${unit} is active after the release`);
+    assert.equal(existsSync(runRecord(run, 'go')), false, 'the late guardian was told to go');
+    assert.equal(factOf(run, (fact) => fact.t === 'guardian' && fact.phase === 'go'), null, 'the late guardian went');
+    await assertNothingLeft(run);
+  } finally {
+    endPaused(run, 'launcher');
+    await run.cleanup();
+  }
+});
+
+for (const [id, mode, label] of [
+  ['L2a', 'fail-empty', 'failed with nothing read'],
+  ['L2b', 'prefix-fail', 'failed after part of the record'],
+  ['L2c', 'cut-ok', 'cut inside the start time, and succeeded'],
+]) {
+  test(`[${id}] the remote script killed while its input's writer lives on, and the keeper's first reading of the go record ${label}: the run goes on with both locks held, takes the controller's end command, and the keeper's gate settles it once the guardian is done`, GCASE, async (t) => {
+    const run = await startedTree({input: 'independent', standIns: {cat: goReadCut(mode)}});
+    try {
+      const contenders = await contendBoth(run);
+      writeFileSync(join(run.root, 'go-read-fails'), '');
+      process.kill(run.bash.pid, 'SIGKILL');
+      await run.within(run.exited, 10_000, 'the remote script\'s death');
+      await goReadFailed(run);
+      // Past several more of the keeper's polls and the supervisor's readings.
+      await sleep(5000);
+      const stop = factOf(run, (fact) => fact.t === 'stopped');
+      const tree = Object.fromEntries(Object.entries(run.tree.pids).map(([name, pid]) => [name, alive(pid)]));
+      t.diagnostic(`5 s after the cut read: stop ${JSON.stringify(stop)}; tree alive ${JSON.stringify(tree)}; keeper ${JSON.stringify(evidenceOf(run).filter((fact) => fact.t === 'keeper' || fact.t === 'guardian-lost'))}`);
+      assert.ok(Object.values(tree).every(Boolean), 'the tree did not outlive the keeper\'s cut reading of the go record');
+      assert.equal(stop, null, 'the run stopped although its input is still open');
+      assert.equal(factOf(run, (fact) => fact.t === 'guardian-lost'), null, 'a live guardian was reported lost');
+      assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the run goes on');
+      assert.equal(holderRecord(run)?.pid, run.keeper.pid, 'the holder record does not name the keeper');
+      assert.ok(alive(run.guardian.pid), 'the guardian is gone while the run goes on');
+      for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the run goes on');
+      assert.ok(factOf(run, (fact) => fact.t === 'keeper' && fact.phase === 'unknown' && /go record/.test(fact.reason)), 'the keeper did not say it could not read the go record');
+      run.write('{"end":true}\n');
+      const finished = await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'finished', 30_000);
+      assert.deepEqual([finished.driverCode, finished.stop, finished.empty], [0, null, true], JSON.stringify(finished));
+      await holdersGone(run, run.guardian);
+      assert.equal((await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'done')).code, 0);
+      await assertContendersAfterSettle(run, contenders, {gate: 'keeper'});
+      await assertSettlement(run, {lifecycle: 'handoff', gate: 'keeper'});
+      await assertNothingLeft(run, {except: [run.sibling.pid]});
+    } finally {
+      rmSync(join(run.root, 'go-read-fails'), {force: true});
+      run.sibling?.kill('SIGKILL');
+      await run.cleanup();
+    }
+  });
+}
+
+test('[L3go] the remote script killed while the rename of its go record is in flight: the keeper takes no step until that rename has ended; then the one launch decision is the go, and the keeper takes the run over after it and settles it once the guardian is done', GCASE, async (t) => {
+  const run = await startRun({input: 'independent', standIns: {mv: pausedRename('go')}, prepare: ({root}) => writeFileSync(join(root, 'rename-pauses'), '')});
+  try {
+    const rename = await pausedAt(run, 'rename');
+    const guardian = guardianOf(run);
+    assert.ok(guardian && alive(guardian.pid), `the guardian runs: ${JSON.stringify(guardian)}`);
+    const contenders = await contendBoth(run, knownCgroups(run));
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    // Past the script's own short-lived children and several of the keeper's polls.
+    await sleep(3000);
+    t.diagnostic(`3 s after the kill: evidence ${JSON.stringify(evidenceOf(run).map(({t: kind, phase, gate}) => [kind, phase, gate]))}`);
+    assert.equal(factOf(run, isHandOver), null, 'the keeper took the run over while the rename of the go record was in flight');
+    assert.equal(factOf(run, (fact) => fact.t === 'settled' || fact.t === 'released'), null, 'a gate settled or released the run while the rename of the go record was in flight');
+    assert.ok(alive(rename), 'the paused rename is gone');
+    assert.ok(alive(guardian.pid), 'the guardian, waiting for its go, is gone');
+    assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the rename is in flight');
+    for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the rename is in flight');
+    // The rename goes on: the go record lands, the guardian goes and starts the run, and only then does
+    // the keeper take the run over. The run goes on under it.
+    goOn(run, 'rename');
+    const tree = await laterFact(run, (fact) => fact.t === 'tree', 30_000);
+    await laterFact(run, isHandOver, 15_000);
+    const order = evidenceOrder(run, (fact) => fact.t === 'guardian' && fact.phase === 'go', isHandOver);
+    assert.ok(order[0] !== -1 && order[0] < order[1], `the guardian's go before the keeper's handoff: ${JSON.stringify(order)}`);
+    assert.equal(safeRead(runRecord(run, 'go')), `go=${guardian.pid}:${guardian.start}\n`, 'the go record');
+    await sleep(2000);
+    assert.ok(Object.values(tree.pids).every(alive), 'the tree did not outlive the handoff');
+    assert.equal(holderRecord(run)?.pid, keeperOf(run)?.pid, 'the holder record does not name the keeper');
+    for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the run goes on');
+    run.write('{"end":true}\n');
+    await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'finished', 30_000);
+    await holdersGone(run, guardian);
+    assert.equal((await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'done')).code, 0);
+    await assertContendersAfterSettle(run, contenders, {gate: 'keeper'});
+    await assertSettlement(run, {lifecycle: 'handoff', gate: 'keeper'});
+    await assertNothingLeft(run);
+  } finally {
+    endPaused(run, 'rename');
+    await run.cleanup();
+  }
+});
+
+test('[L3rel] the remote script killed while the rename of its release record is in flight, after its gate settled the run: the keeper takes no step until that rename has ended, then leaves on the script\'s release: one release, with no handoff and no gate of the keeper\'s', GCASE, async (t) => {
+  const run = await startedTree({standIns: {mv: pausedRename('released')}, prepare: ({root}) => writeFileSync(join(root, 'rename-pauses'), '')});
+  try {
+    const contenders = await contendBoth(run);
+    run.write('{"end":true}\n');
+    const rename = await pausedAt(run, 'rename', 60_000);
+    await run.fact((fact) => fact.t === 'settled' && fact.gate === 'script', 10_000);
+    process.kill(run.bash.pid, 'SIGKILL');
+    await run.within(run.exited, 10_000, 'the remote script\'s death');
+    await sleep(3000);
+    t.diagnostic(`3 s after the kill: evidence ${JSON.stringify(evidenceOf(run).map(({t: kind, phase, gate}) => [kind, phase, gate]))}`);
+    assert.equal(factOf(run, isHandOver), null, 'the keeper took the run over while the rename of the script\'s release record was in flight');
+    assert.equal(factOf(run, (fact) => keeperSays('settled')(fact) || keeperSays('unsettled')(fact) || keeperSays('released')(fact)), null,
+      'the keeper ran its gate or released the run while the script\'s release was in flight');
+    assert.ok(alive(rename), 'the paused rename is gone');
+    assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the rename is in flight');
+    for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the rename is in flight');
+    goOn(run, 'rename');
+    const left = await laterFact(run, (fact) => fact.t === 'keeper' && fact.phase === 'left', 15_000);
+    assert.equal(left.reason, 'the run was released');
+    await keeperGone(run);
+    assert.equal(safeRead(runRecord(run, 'released')), 'released=script\n', 'the release record is not the script\'s');
+    assert.equal(factOf(run, isHandOver), null, 'the keeper took the run over');
+    assert.equal(factOf(run, (fact) => keeperSays('settled')(fact) || keeperSays('released')(fact)), null, 'the keeper ran its gate or released the run');
+    await assertContendersAfterSettle(run, contenders, {gate: 'script', promptMs: 20_000});
+    await assertSettlement(run, {lifecycle: 'normal', gate: 'script'});
+    // The script's word that it released the run never came: the controller does not infer it.
+    const judged = suite.aggregate([{name: 'w', facts: run.facts, dispatched: [], sshCode: 255}], {runId: run.runId}).supervision.workers.w;
+    t.diagnostic(`controller: ${JSON.stringify(judged)}`);
+    assert.equal(judged.state, 'unconfirmed', JSON.stringify(judged));
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    endPaused(run, 'rename');
     run.sibling?.kill('SIGKILL');
     await run.cleanup();
   }
