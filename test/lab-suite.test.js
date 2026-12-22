@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {readdir} from 'node:fs/promises';
@@ -411,63 +411,114 @@ exec '${realCat}' "$@"
 // A record the keeper decides on, read once: whole only from a reading that succeeded with its one line
 // and that line's end; absent only when the reading failed and a listing that succeeded lacks it;
 // unknown otherwise. The stand-ins answer for the one record alone; `--record` is the holders' own.
-test('[RC] what the keeper knows of one of the run\'s records comes from a checked reading: a cut, failed or unlisted reading of one that is there is unknown, never absent', () => {
-  const realCat = execFileSync('sh', ['-c', 'command -v cat'], {encoding: 'utf8'}).trim();
+// The record reader of the holders' program (scripts/lab-guardian.sh --record) and its rules (E3g, beads
+// lagrange-images-1abv, lagrange-images-idhw): one bounded reading by the shell itself that keeps every
+// byte, and absence only from a lookup that finds nothing in a directory that can be searched. Each
+// case reads plainly and `hostile`ly: with QUOTING_STYLE=shell-always, and with cat, ls, grep, stat,
+// find, head and od failing on its PATH, none of which may enter the answer.
+const ROOT = process.getuid?.() === 0;
+function withRecordDir(body) {
   const dir = mkdtempSync(join(tmpdir(), 'lab-record-'));
   try {
     const runs = join(dir, 'runs');
     mkdirSync(runs);
-    const go = join(runs, '0123456789ab.go');
-    const run = (path, {cat = null, ls = null, grep = null} = {}) => {
-      const bin = join(dir, `bin-${cat}-${ls}-${grep}`);
-      mkdirSync(bin, {recursive: true});
-      if (cat) {
-        writeFileSync(join(bin, 'cat'), `#!/bin/bash
-for a in "$@"; do last=$a; done
-if [ "$last" = '${go}' ]; then
-  s=$('${realCat}' -- "$last") || exit 1
-  case ${cat} in
-    fail-empty) exit 1 ;;
-    prefix-fail) printf '%s' "\${s:0:\${#s}-1}"; exit 1 ;;
-    cut-ok) printf '%s' "\${s:0:\${#s}-1}"; exit 0 ;;
-  esac
-fi
-exec '${realCat}' "$@"
-`);
-        chmodSync(join(bin, 'cat'), 0o755);
-      }
-      if (ls) {
-        writeFileSync(join(bin, 'ls'), `#!/bin/bash\nexit 2\n`);
-        chmodSync(join(bin, 'ls'), 0o755);
-      }
-      if (grep) {
-        writeFileSync(join(bin, 'grep'), `#!/bin/bash\nexit 2\n`);
-        chmodSync(join(bin, 'grep'), 0o755);
-      }
-      const result = spawnSync('bash', [HOLDERS.pathname, '--record', path], {encoding: 'utf8', env: {...process.env, PATH: `${bin}:${process.env.PATH}`}});
-      return {code: result.status, out: result.stdout.trim()};
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    for (const name of ['cat', 'ls', 'grep', 'stat', 'find', 'head', 'od']) {
+      writeFileSync(join(bin, name), '#!/bin/bash\nexit 2\n');
+      chmodSync(join(bin, name), 0o755);
+    }
+    const read = (path, hostile) => {
+      const env = hostile ? {...process.env, QUOTING_STYLE: 'shell-always', PATH: `${bin}:${process.env.PATH}`} : process.env;
+      const result = spawnSync('bash', [HOLDERS.pathname, '--record', path], {encoding: 'utf8', env});
+      return {code: result.status, out: result.stdout.replace(/\n$/, '')};
     };
-    assert.deepEqual(run(go), {code: 0, out: 'absent'}, 'a record never written');
-    assert.deepEqual(run(go, {cat: 'fail-empty'}), {code: 0, out: 'absent'}, 'a failed reading of a record that is not listed');
-    assert.deepEqual(run(go, {ls: 'fails'}), {code: 0, out: 'unknown'}, 'no listing: not absent');
-    assert.deepEqual(run(go, {grep: 'fails'}), {code: 0, out: 'absent'}, 'a record never written, whatever another program answers');
-    writeFileSync(go, 'go=4242:987654\n');
-    assert.deepEqual(run(go), {code: 0, out: 'whole go=4242:987654'});
-    for (const cat of ['fail-empty', 'prefix-fail', 'cut-ok']) {
-      assert.deepEqual(run(go, {cat}), {code: 0, out: 'unknown'}, `${cat}: a record that is there was not unknown`);
-      // E3f: a record that is listed stays unknown when a program that might compare the listing fails.
-      assert.deepEqual(run(go, {cat, grep: 'fails'}), {code: 0, out: 'unknown'}, `${cat}: a record that is there, with grep failing, was not unknown`);
-    }
-    for (const [what, text] of [['without its end', 'go=4242:987654'], ['two lines', 'go=4242:987654\ngo=1:2\n'], ['empty', '']]) {
-      writeFileSync(go, text);
-      assert.deepEqual(run(go), {code: 0, out: 'unknown'}, what);
-    }
-    chmodSync(go, 0o000);
-    if (spawnSync(realCat, [go]).status !== 0) assert.deepEqual(run(go), {code: 0, out: 'unknown'}, 'a record that cannot be read');
-    chmodSync(go, 0o600);
+    const says = (path, expected, what) => {
+      for (const hostile of [false, true]) {
+        assert.deepEqual(read(path, hostile), {code: 0, out: expected}, `${what}${hostile ? ' (QUOTING_STYLE=shell-always, every other program failing)' : ''}`);
+      }
+    };
+    body({dir, runs, says});
   } finally {
+    spawnSync('chmod', ['-R', 'u+rwx', dir]);
     rmSync(dir, {recursive: true, force: true});
   }
+}
+
+test('[RC1] a record is absent only when a lookup in a directory that can be searched finds nothing there: a link to nothing, a record that cannot be read, or one in a directory that cannot be searched or is not there is unknown', () => {
+  withRecordDir(({dir, runs, says}) => {
+    const go = join(runs, '0123456789ab.go');
+    says(go, 'absent', 'a record never written');
+    symlinkSync(join(dir, 'nowhere'), go);
+    says(go, 'unknown', 'a link to nothing');
+    rmSync(go);
+    says(join(dir, 'gone', '0123456789ab.go'), 'unknown', 'a record in a directory that is not there');
+    if (!ROOT) {
+      writeFileSync(go, 'go=4242:987654\n');
+      chmodSync(go, 0o000);
+      says(go, 'unknown', 'a record that cannot be read');
+      rmSync(go);
+      chmodSync(runs, 0o600);
+      says(go, 'unknown', 'a record in a directory that cannot be searched');
+      chmodSync(runs, 0o300);
+      says(go, 'absent', 'a record never written, in a directory that can be searched but not listed');
+      chmodSync(runs, 0o700);
+    }
+  });
+});
+
+test('[RC2] a record as its writer writes it, one line of printable ASCII with its end, is whole, whatever any other program does', () => {
+  withRecordDir(({runs, says}) => {
+    const go = join(runs, '0123456789ab.go');
+    writeFileSync(go, 'go=4242:987654\n');
+    says(go, 'whole go=4242:987654', 'a go record');
+    const released = join(runs, '0123456789ab.released');
+    writeFileSync(released, 'released=script\n');
+    says(released, 'whole released=script', 'a release record');
+    if (!ROOT) {
+      chmodSync(runs, 0o300);
+      says(go, 'whole go=4242:987654', 'a go record in a directory that can be searched but not listed');
+      chmodSync(runs, 0o700);
+    }
+  });
+});
+
+test('[RC3] every byte counts: a NUL byte anywhere, a carriage return, a space, a tab, a byte past ASCII, a second line, a missing line end, or no line at all makes a record unknown, and so does a directory in its place', () => {
+  withRecordDir(({runs, says}) => {
+    const released = join(runs, '0123456789ab.released');
+    for (const [what, bytes] of [
+      ['a NUL byte inside the script\'s own text', Buffer.from('released=scr\0ipt\n', 'latin1')],
+      ['a NUL byte after the line', Buffer.from('released=script\n\0', 'latin1')],
+      ['a NUL byte before the line', Buffer.from('\0released=script\n', 'latin1')],
+      ['a carriage return', Buffer.from('released=script\r\n', 'latin1')],
+      ['a space', Buffer.from('released= script\n', 'latin1')],
+      ['a tab', Buffer.from('released=\tscript\n', 'latin1')],
+      ['a byte past ASCII', Buffer.from('released=scr\xe9ipt\n', 'latin1')],
+      ['two lines', Buffer.from('released=script\nreleased=script\n', 'latin1')],
+      ['no line end', Buffer.from('released=script', 'latin1')],
+      ['a line end alone', Buffer.from('\n', 'latin1')],
+      ['nothing', Buffer.alloc(0)],
+    ]) {
+      writeFileSync(released, bytes);
+      says(released, 'unknown', what);
+    }
+    rmSync(released);
+    mkdirSync(released);
+    says(released, 'unknown', 'a directory');
+  });
+});
+
+test('[RC4] the reading is bounded: a record of 255 bytes in all is whole, one of 256 bytes or more is unknown', () => {
+  withRecordDir(({runs, says}) => {
+    const done = join(runs, '0123456789ab.guardian-done');
+    const record = (bytes) => `code=${'0'.repeat(bytes - 6)}\n`;
+    writeFileSync(done, record(255));
+    says(done, `whole ${record(255).slice(0, -1)}`, '255 bytes');
+    for (const bytes of [256, 257, 4096, 1 << 20]) {
+      writeFileSync(done, record(bytes));
+      says(done, 'unknown', `${bytes} bytes`);
+    }
+  });
 });
 
 test('the worker program refuses a directory, limit, identity or holder value it could misuse', () => {

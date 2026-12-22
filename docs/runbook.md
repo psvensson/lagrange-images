@@ -257,10 +257,13 @@ so once (`unknown`) and stays (bead `lagrange-images-1abv`, E3f). Once the scrip
 nothing until it can take the in-flight lock on its descriptor 6 (it says once that it is `waiting`):
 until then a rename of the script's, a gate pass or the guardian's launch may still be in flight, and
 could still write a record or start something of the run. Once it holds the lock, every record the
-script left is final, and the keeper reads each it decides on in one checked reading: whole (the read
-succeeded with exactly one line and its end), absent (the read failed and a listing of the directory
-that succeeded lacks it, compared within the shell, so that no other program's failure can stand for
-an absence), or unknown. A release record of the script's lets it leave; one it cannot
+script left is final, and the keeper reads each it decides on in one checked reading, which the
+shell makes alone (bead `lagrange-images-1abv`, E3g): no other program, its failure, its output or
+the environment it would read (such as `QUOTING_STYLE`) enters the answer. The record is whole when
+it opens and its end comes before 256 bytes and before any NUL byte, and what came is one line of
+printable ASCII without a space, with its end; it is absent when it does not open and a lookup of its
+name finds nothing there, neither a file nor a link, in a directory that is there and can be
+searched; it is unknown otherwise. A release record of the script's lets it leave; one it cannot
 read, or that is not the script's, keeps it waiting with both locks (`unknown`, said once); only an
 absent one lets it take the run over: it says so (`handoff`), and
 renames its own holder record onto the script's if that is still the script's exact text. A record
@@ -381,8 +384,10 @@ sleeping processes, readings from a simulated sysfs tree (a FIFO for a read that
 stand-ins for a failing `systemctl` or one that cannot look up the guardian's unit, a `cat` that
 fails or cuts short a read of the script's start time, a wrong memory limit, a keeper or guardian
 that is slow, starts only once the script is gone, fails, lacks its scope or session, or holds the
-wrong locks, a guardian's launcher that pauses before the guardian's scope, a `cat` that fails or cuts
-short the keeper's read of the go record, an `mv` that pauses one rename of the script's records
+wrong locks, a guardian's launcher that pauses before the guardian's scope, a go record the keeper
+cannot read (also with `QUOTING_STYLE=shell-always` in the run's environment) or that is cut short,
+release records that are not the script's (one with a NUL byte inside its text among them), an `mv`
+that pauses one rename of the script's records
 until the script is dead, and an `mv` that cannot rename a record into place,
 read-only files where a record is first written, a FIFO as the session's input whose writer outlives
 the script, and two independent contenders, one blocked on each lock, to show that neither lock is

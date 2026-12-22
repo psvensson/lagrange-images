@@ -97,22 +97,22 @@ holds_lock() {
   [ "$target" = "$(readlink -f -- "$3")" ] || return 1
   grep -qE "^lock:.*FLOCK +ADVISORY +WRITE +[0-9]+ +[0-9a-f]+:[0-9a-f]+:$ino " "/proc/$1/fdinfo/$2" 2>/dev/null
 }
-# What one of the run's records says, from one checked reading (`record <path>`). Whole (0, its one
-# line in REC): `cat` succeeded and gave exactly one line with its end. Absent (1): the reading failed,
-# and a listing of the record's directory that succeeded does not name it, compared within the shell,
-# so that no other program's failure can stand for the record's absence. Unknown (2): anything else,
-# a reading that failed or came back without its line's end among it.
+# What one of the run's records says (`record <path>`), from one bounded reading that keeps every byte,
+# made by this shell alone: no other program's failure, output or environment enters the answer.
+# Whole (0, its line in REC): the record opened, its end came before 256 bytes and before any NUL byte,
+# and what came is one line of printable ASCII without a space, with its line's end. Absent (1): it did
+# not open, and a lookup of its name finds nothing there, neither a file nor a link, in a directory that
+# is there and can be searched. Unknown (2): anything else. (`read` takes a read that fails part-way
+# for the record's end: what it gave must still be one whole line.)
 record() {
-  local text names
+  local LC_ALL=C text= line opened= status=
   REC=
-  if text=$(cat -- "$1" 2>/dev/null && printf .); then
-    text=${text%.}
-    case $text in
-      *$'\n'*$'\n'|'') ;;
-      *$'\n') REC=${text%$'\n'}; return 0 ;;
-    esac
-  elif names=$(ls -A -- "${1%/*}" 2>/dev/null); then
-    [[ $'\n'$names$'\n' == *$'\n'"${1##*/}"$'\n'* ]] || return 1
+  { opened=1; IFS= read -r -d '' -n 256 text; status=$?; } 2>/dev/null < "$1"
+  if [ -n "$opened" ]; then
+    line=${text%$'\n'}
+    [ "$status" = 1 ] && [ "$line"$'\n' = "$text" ] && [[ $line =~ ^[!-~]+$ ]] && { REC=$line; return 0; }
+  elif [[ ! -e $1 && ! -L $1 && -d ${1%/*} && -x ${1%/*} ]]; then
+    return 1
   fi
   return 2
 }
@@ -245,7 +245,7 @@ script=$SHELL_PID:$SHELL_START"; then
   # 2. Until the script has released the run, or is known to be gone. The release record is read as
   # every record the keeper decides on is: only the script's own, whole, lets it go. Anything else
   # keeps it here; it says so once that has stood for two readings, since a release the script renames
-  # into place between a failed reading and its listing reads as unknown once.
+  # into place between a reading that finds no record and the lookup after it reads as unknown once.
   UNKNOWN=
   MARKED=0
   while :; do

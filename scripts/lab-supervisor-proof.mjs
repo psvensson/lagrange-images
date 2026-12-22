@@ -58,10 +58,14 @@
 // The L cases (E3e) kill the remote script while work it started is still in flight: the guardian's
 // launcher before the guardian's scope, the rename of the go record or of the release record. The
 // keeper acts on no absence until that work has ended, which it learns by taking the run's in-flight
-// lock (.lab/runs/<run id>.inflight), and a record it cannot read (L2a-L2c) is not an absent one.
+// lock (.lab/runs/<run id>.inflight), and a record it cannot read (L2e-L2g) is not an absent one.
 // G0g and K0h make the guardian's and the keeper's part of that lock fail their readiness. E3f: a
-// record that is listed is not absent when the program that would compare the listing fails (L2d),
-// and a release record that is not the script's own lets no keeper go (L4a, L4b).
+// release record that is not the script's own lets no keeper go (L4a, L4b). E3g: the keeper reads each
+// record itself, every byte of it (L4c: a NUL byte inside the script's own text is no release), and
+// takes a record for absent only when a lookup in a directory it can search finds nothing: a go record
+// it cannot read, also with QUOTING_STYLE=shell-always in its environment (L2e, L2f), or one cut short
+// (L2g), keeps the run going with both locks held. L2e-L2g replace E3e's and E3f's L2a-L2d, whose
+// stand-ins for cat and grep a reader that starts no program never meets.
 //
 // The registration cases (R) make one record of the holders' fail to be written or renamed into
 // place, or the script's own start time unreadable: the run is refused before anything of it starts,
@@ -74,8 +78,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, unlinkSync,
-  writeFileSync, writeSync} from 'node:fs';
+import {chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync,
+  unlinkSync, writeFileSync, writeSync} from 'node:fs';
 import {tmpdir, totalmem} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -97,7 +101,7 @@ function which(name) {
   return found;
 }
 const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run'), setsid: which('setsid'), perl: which('perl'), mv: which('mv'),
-  cat: which('cat'), grep: which('grep')});
+  cat: which('cat')});
 
 // Run ids handed out in order, or random.
 const RUN_IDS = (process.env.LAB_PROOF_RUN_IDS ?? '').split(',').filter(Boolean);
@@ -208,10 +212,10 @@ const MUTANTS = {
   },
   // The script releases the run without proving the keeper still holds both locks.
   'no-overlap-check': {supervisor: [], script: [['  settle\n  if ! keeper_ready; then', '  settle\n  if false; then']]},
-  // The script writes the release record before its gate has settled the run.
+  // The script writes its release record, valid and whole, before its gate has settled the run.
   'released-before-settle': {
     supervisor: [],
-    script: [['release() {\n  settle\n', 'release() {\n  put ".lab/runs/.$RUN.released.tmp" ".lab/runs/$RUN.released" "released=early"\n  settle\n']],
+    script: [['release() {\n  settle\n', 'release() {\n  put ".lab/runs/.$RUN.released.tmp" ".lab/runs/$RUN.released" "released=script"\n  settle\n']],
   },
   // The reviewed reading: a failed or cut read of /proc/<pid>/stat is parsed, and a prefix of the start
   // time is taken for one.
@@ -271,11 +275,26 @@ const MUTANTS = {
     guardian: [['    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine"; then',
       '    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine" || :; then']],
   },
-  // E3f. A failed comparison of the listing stands for the record's absence, as E3e's grep let it.
-  'grep-error-is-absence': {
+  // E3g. Absence comes from a listing by ls, compared within the shell, as E3f's reader had it.
+  'listing-is-absence': {
     supervisor: [], script: [],
-    guardian: [['    [[ $\'\\n\'$names$\'\\n\' == *$\'\\n\'"${1##*/}"$\'\\n\'* ]] || return 1\n', '    ! grep -qxF -- "${1##*/}" <<< "$names" && return 1\n']],
+    guardian: [['  elif [[ ! -e $1 && ! -L $1 && -d ${1%/*} && -x ${1%/*} ]]; then\n    return 1\n',
+      '  elif names=$(ls -A -- "${1%/*}" 2>/dev/null); then\n    case "\n$names\n" in *"\n${1##*/}\n"*) ;; *) return 1 ;; esac\n']],
   },
+  // E3g. The record is read through a command substitution, which drops NUL bytes, as E3f's reader did.
+  'nul-dropping-read': {
+    supervisor: [], script: [],
+    guardian: [['  { opened=1; IFS= read -r -d \'\' -n 256 text; status=$?; } 2>/dev/null < "$1"\n',
+      '  text=$(cat -- "$1" 2>/dev/null && printf .) && { opened=1; status=1; text=${text%.}; }\n']],
+  },
+  // E3g, the record reader's own mutants, which its unit cases RC1-RC4 judge: no bound; any byte that is
+  // not a control byte; a NUL byte or the bound taken for the record's end; absence without the
+  // directory's lookup; a link to nothing taken for absence.
+  'record-unbounded': {supervisor: [], script: [], guardian: [["-d '' -n 256 text", "-d '' text"]]},
+  'record-any-bytes': {supervisor: [], script: [], guardian: [['[[ $line =~ ^[!-~]+$ ]]', '[[ $line =~ ^[^[:cntrl:]]+$ ]]']]},
+  'record-ignores-status': {supervisor: [], script: [], guardian: [['[ "$status" = 1 ] && ', '']]},
+  'record-lookup-without-directory': {supervisor: [], script: [], guardian: [[' && -d ${1%/*} && -x ${1%/*} ]]', ' ]]']]},
+  'record-dangling-is-absent': {supervisor: [], script: [], guardian: [['! -e $1 && ! -L $1 &&', '! -e $1 &&']]},
   // E3f. The keeper leaves on any release record that is not empty while the script lives, as E3e's did.
   'release-marker-unchecked': {
     supervisor: [], script: [],
@@ -646,9 +665,10 @@ function lockFds(pid, file) {
 // directory answering it. `failingRename` ({target: run id => file name, from: 'start' | 'flag'})
 // makes `mv` fail to rename onto that file from the start, or while `run.renameFails` exists.
 // `prepare` gets {root, dir, lockDir, runId} before the script starts. `input: 'independent'` gives
-// the script a FIFO as its input, whose writer is this process alone.
+// the script a FIFO as its input, whose writer is this process alone. `env` adds to the script's
+// environment, which everything of the run inherits.
 async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limits = LIMITS, failingSystemctl = false, memoryInForce = null,
-  standIns = {}, launch = 'plain', failingRename = null, prepare = null, input = 'pipe'} = {}) {
+  standIns = {}, launch = 'plain', failingRename = null, prepare = null, input = 'pipe', env: extraEnv = {}} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'lab-idhw-proof-'));
   const lockDir = join(root, 'lock');
   const sysRoot = join(root, 'sys');
@@ -698,7 +718,7 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
     blocker = spawn('flock', [machineLock, 'sleep', '60'], {stdio: 'ignore', detached: true});
     for (let tries = 0; tries < 100 && lockFree(machineLock); tries += 1) await sleep(20);
   }
-  const env = {...process.env, LAB_LOCK_DIR: lockDir, LAB_PROOF_TOKEN: token, PATH: `${stand}:${process.env.PATH}`};
+  const env = {...process.env, ...extraEnv, LAB_LOCK_DIR: lockDir, LAB_PROOF_TOKEN: token, PATH: `${stand}:${process.env.PATH}`};
   // The script's input: this process's pipe, which Node closes when the script exits, or a FIFO whose
   // one writer is this process, which outlives the script as sshd's end of the session does. The FIFO
   // is opened for reading and writing first, so that neither of the two ends blocks as it opens; the
@@ -2084,7 +2104,7 @@ test('[D1] the remote script killed, then the guardian cannot write its done rec
 // act after it has died: a guardian launcher that has not yet started the guardian's scope (L1), and the
 // rename of one of its records (L3go, L3rel). The keeper may take no step on the absence of a launch or
 // of a record while such work is in flight. And a reading of the go record by the keeper that failed or
-// came back cut short is no reading (L2a-L2c): it never decides that no guardian went.
+// came back cut short is no reading (L2e-L2g, as E3g reads it): it never decides that no guardian went.
 
 // A stand-in's body that pauses the process running it until <root>/<name>-continue exists, after it
 // has written its pid to <root>/<name>-paused. The stand-in then goes on as itself.
@@ -2115,45 +2135,9 @@ ${pauseThen(root, 'rename')}
 fi
 exec '${REAL.mv}' "$@"
 `;
-// A stand-in for cat that answers the keeper's first reading of the run's go record wrongly, once,
-// while <root>/go-read-fails exists, and records in <root>/go-read-failed that it did. `fail-empty`
-// prints nothing and fails; `prefix-fail` prints the record cut inside the start time and fails;
-// `cut-ok` prints the same and succeeds. Every other cat is the real one.
-const goReadCut = (mode) => (runId, root) => `#!/bin/bash
-for a in "$@"; do last=$a; done
-mapfile -d '' -t caller < "/proc/$PPID/cmdline" 2>/dev/null
-if [ -e '${root}/go-read-fails' ] && [ "\${caller[1]:-}" = .lab/guardian.sh ] && [ "\${caller[2]:-}" = --keep ] && [[ \${last:-} == */'${runId}.go' ]] &&
-  s=$('${REAL.cat}' -- "$last") && rm -- '${root}/go-read-fails' 2>/dev/null; then
-  date +%s%N > '${root}/go-read-failed'
-  case '${mode}' in
-    fail-empty) exit 1 ;;
-    prefix-fail) printf '%s' "\${s:0:\${#s}-1}"; exit 1 ;;
-    cut-ok) printf '%s' "\${s:0:\${#s}-1}"; exit 0 ;;
-  esac
-fi
-exec '${REAL.cat}' "$@"
-`;
-// A stand-in for grep that fails (exit 2) once, for the keeper alone, once the stand-in cat has cut its
-// reading of the go record and while '<root>/grep-fails' exists (E3f, L2d).
-const grepFailsAfterGoCut = (runId, root) => `#!/bin/bash
-mapfile -d '' -t caller < "/proc/$PPID/cmdline" 2>/dev/null
-if [ -e '${root}/grep-fails' ] && [ -e '${root}/go-read-failed' ] && [ "\${caller[1]:-}" = .lab/guardian.sh ] && [ "\${caller[2]:-}" = --keep ] &&
-  rm -- '${root}/grep-fails' 2>/dev/null; then
-  date +%s%N > '${root}/grep-failed'
-  exit 2
-fi
-exec '${REAL.grep}' "$@"
-`;
 // The order of the first facts in the run's evidence file that match each predicate: their indices.
 const evidenceOrder = (run, ...predicates) => { const evidence = evidenceOf(run); return predicates.map((predicate) => evidence.findIndex(predicate)); };
 const keeperSays = (t) => (fact) => fact.t === t && fact.gate === 'keeper';
-// Waits until the stand-in cat has answered the keeper's reading of the go record wrongly.
-async function goReadFailed(run, timeoutMs = 15_000) {
-  for (const end = Date.now() + timeoutMs; !existsSync(join(run.root, 'go-read-failed'));) {
-    if (Date.now() > end) throw new Error('the keeper did not read the go record');
-    await sleep(50);
-  }
-}
 
 test('[L1] the remote script killed while its guardian\'s launcher has not yet started the guardian\'s scope: the keeper takes no step until that launch has ended, nothing of the run outlives the release, and both locks go only after the four-scope gate settles', GCASE, async (t) => {
   const run = await startRun({standIns: {'systemd-run': (runId, root) => unitStandIn(guardianUnitName(runId), pauseThen(root, 'launcher'))}});
@@ -2205,35 +2189,53 @@ test('[L1] the remote script killed while its guardian\'s launcher has not yet s
   }
 });
 
-for (const [id, mode, label, grepFails = false] of [
-  ['L2a', 'fail-empty', 'failed with nothing read'],
-  ['L2b', 'prefix-fail', 'failed after part of the record'],
-  ['L2c', 'cut-ok', 'cut inside the start time, and succeeded'],
-  // E3f: the record is listed, and the comparison of the listing fails.
-  ['L2d', 'fail-empty', 'failed with nothing read, and the keeper\'s comparison of the listing failed', true],
+// E3g: once the script is gone, the go record the keeper reads cannot be read (L2e: its mode is 000;
+// L2f: the same, with QUOTING_STYLE=shell-always in the run's environment, which makes GNU ls quote
+// every name it lists) or is cut short (L2g: its line without its end). Until the keeper can read it
+// whole, the run goes on with both locks held; then the keeper waits for the guardian it names.
+const goUnreadable = (path) => chmodSync(path, 0o000);
+const goCut = (path, text) => { writeFileSync(`${path}.cut`, text.slice(0, -1)); renameSync(`${path}.cut`, path); };
+for (const [id, label, env, spoil] of [
+  ['L2e', 'cannot be read (its mode is 000)', {}, goUnreadable],
+  ['L2f', 'cannot be read (its mode is 000), with QUOTING_STYLE=shell-always in the run\'s environment', {QUOTING_STYLE: 'shell-always'}, goUnreadable],
+  ['L2g', 'is cut short (its line without its end)', {}, goCut],
 ]) {
-  test(`[${id}] the remote script killed while its input's writer lives on, and the keeper's first reading of the go record ${label}: the run goes on with both locks held, takes the controller's end command, and the keeper's gate settles it once the guardian is done`, GCASE, async (t) => {
-    const run = await startedTree({input: 'independent', standIns: {cat: goReadCut(mode), ...(grepFails ? {grep: grepFailsAfterGoCut} : {})}});
+  test(`[${id}] the remote script killed while its input's writer lives on, and the go record ${label}: the run goes on with both locks held, and once the record is whole again it takes the controller's end command and the keeper's gate settles it once the guardian is done`, GCASE, async (t) => {
+    const run = await startedTree({input: 'independent', env});
+    const go = runRecord(run, 'go');
     try {
+      assert.notEqual(process.getuid(), 0, 'a mode of 000 keeps nothing from root');
+      const text = readFileSync(go, 'utf8');
+      assert.match(text, /^go=\d+:\d+\n$/, 'the go record was not whole before the case spoiled it');
+      for (const [name, value] of Object.entries(env)) {
+        const environ = readFileSync(`/proc/${run.keeper.pid}/environ`, 'utf8').split('\0');
+        assert.ok(environ.includes(`${name}=${value}`), `the keeper does not run with ${name}=${value}`);
+      }
       const contenders = await contendBoth(run);
-      writeFileSync(join(run.root, 'go-read-fails'), '');
-      if (grepFails) writeFileSync(join(run.root, 'grep-fails'), '');
+      spoil(go, text);
       process.kill(run.bash.pid, 'SIGKILL');
       await run.within(run.exited, 10_000, 'the remote script\'s death');
-      await goReadFailed(run);
-      // Past several more of the keeper's polls and the supervisor's readings.
+      // The handoff comes before the keeper's reading of the go record; then past several of its polls.
+      await laterFact(run, isHandOver, 15_000);
       await sleep(5000);
       const stop = factOf(run, (fact) => fact.t === 'stopped');
       const tree = Object.fromEntries(Object.entries(run.tree.pids).map(([name, pid]) => [name, alive(pid)]));
-      t.diagnostic(`5 s after the cut read: stop ${JSON.stringify(stop)}; tree alive ${JSON.stringify(tree)}; keeper ${JSON.stringify(evidenceOf(run).filter((fact) => fact.t === 'keeper' || fact.t === 'guardian-lost'))}`);
-      assert.ok(Object.values(tree).every(Boolean), 'the tree did not outlive the keeper\'s cut reading of the go record');
+      t.diagnostic(`5 s after the handoff: stop ${JSON.stringify(stop)}; tree alive ${JSON.stringify(tree)}; keeper ${JSON.stringify(evidenceOf(run).filter((fact) => fact.t === 'keeper' || fact.t === 'guardian-lost'))}`);
+      assert.ok(Object.values(tree).every(Boolean), 'the tree did not outlive the keeper\'s reading of a go record it could not read whole');
       assert.equal(stop, null, 'the run stopped although its input is still open');
       assert.equal(factOf(run, (fact) => fact.t === 'guardian-lost'), null, 'a live guardian was reported lost');
+      assert.equal(factOf(run, (fact) => fact.t === 'settled' || fact.t === 'released'), null, 'a gate settled or released the run while the go record could not be read');
       assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the run goes on');
       assert.equal(holderRecord(run)?.pid, run.keeper.pid, 'the holder record does not name the keeper');
       assert.ok(alive(run.guardian.pid), 'the guardian is gone while the run goes on');
       for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the run goes on');
       assert.ok(factOf(run, (fact) => fact.t === 'keeper' && fact.phase === 'unknown' && /go record/.test(fact.reason)), 'the keeper did not say it could not read the go record');
+      // The record whole again: the keeper reads the guardian it names and waits for it.
+      writeFileSync(`${go}.whole`, text);
+      renameSync(`${go}.whole`, go);
+      await sleep(3000);
+      assert.ok(Object.values(run.tree.pids).every((pid) => alive(pid)), 'the tree did not outlive the keeper\'s reading of the whole go record');
+      for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the run goes on');
       run.write('{"end":true}\n');
       const finished = await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'finished', 30_000);
       assert.deepEqual([finished.driverCode, finished.stop, finished.empty], [0, null, true], JSON.stringify(finished));
@@ -2243,8 +2245,7 @@ for (const [id, mode, label, grepFails = false] of [
       await assertSettlement(run, {lifecycle: 'handoff', gate: 'keeper'});
       await assertNothingLeft(run, {except: [run.sibling.pid]});
     } finally {
-      rmSync(join(run.root, 'go-read-fails'), {force: true});
-      rmSync(join(run.root, 'grep-fails'), {force: true});
+      try { chmodSync(go, 0o644); } catch {}
       run.sibling?.kill('SIGKILL');
       await run.cleanup();
     }
@@ -2339,6 +2340,9 @@ test('[L3rel] the remote script killed while the rename of its release record is
 for (const [id, marker, label] of [
   ['L4a', 'released=early\n', 'a whole release record that is not the script\'s'],
   ['L4b', 'released=script', 'a release record without its line\'s end'],
+  // E3g: the script's own text with a NUL byte inside, which a reading through a command substitution
+  // drops.
+  ['L4c', 'released=scr\0ipt\n', 'a release record of the script\'s own text with a NUL byte inside'],
 ]) {
   test(`[${id}] ${label} appears while the remote script lives: the keeper keeps custody, also once the script is killed and the run has ended, and settles the run only once that record is gone`, GCASE, async (t) => {
     const run = await startedTree({input: 'independent'});
