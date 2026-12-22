@@ -17,6 +17,7 @@ import {
   renderRemoteScript,
   selectWorkers,
   judgeSupervision,
+  settlementOf,
   summarizeSupervision,
   simulateSchedule,
   updateLearning,
@@ -285,6 +286,13 @@ test('the lock guardian is valid bash: proven ready from outside, it starts the 
   assert.match(guardian, /\n    if put "\$LOCKDIR\/\.machine\.holder\.\$ME\.tmp" "\$LOCKDIR\/machine\.holder\.json" "\$mine"; then\n      MINE=\$mine\n/);
   assert.match(guardian, /"record\\":\\"not rewritten: the write failed\\"/);
   assert.equal((guardian.match(/\bmv\b/g) ?? []).length, 1, 'every record goes through put');
+  // What it knows of the script is alive, gone or unknown, and only gone lets it take the run over or
+  // leave as the last holder; one it cannot read at its start ends it without touching the record.
+  assert.match(guardian, /\n  case \$\(script_state\) in\n    gone\) ;;\n    alive\) UNKNOWN=; return 0 ;;\n    \*\)\n/);
+  assert.match(guardian, /\n  echo unknown\n\}\n/);
+  assert.match(guardian, /\n  if \[ -z "\$SHELL_START" \]; then fact '"phase":"left","reason":"cannot read the start time of the script that started it"'; exit 71; fi\n/);
+  assert.equal((guardian.match(/script_state\) in|"\$\(script_state\)" = gone/g) ?? []).length, 3, 'every decision on the script goes through script_state');
+  assert.doesNotMatch(guardian, /shell_alive/, 'no second rule for the script\'s life');
   assert.doesNotMatch(guardian.replace(/#.*$/gm, ''), /\bflock\b|exec [89][<>]/, 'it never re-opens or re-acquires a lock');
 });
 
@@ -315,7 +323,14 @@ const GATES = Object.freeze({
   scriptHeld: {t: 'unsettled', gate: 'script', runId: RUN, at: 'TU', units: gateUnits('script').map((each, index) => (index === 0 ? {...each, state: 'unknown'} : each))},
   takeover: {t: 'guardian', runId: RUN, pid: 7, phase: 'takeover', script: 5},
   lost: {t: 'guardian-lost', runId: RUN, pid: 7},
+  unrecorded: {t: 'guardian', runId: RUN, pid: 7, phase: 'unrecorded', reason: 'cannot write its done record: the script takes it as lost'},
 });
+// Another run, and a run's facts as that run's: every fact that carries a run id, and every unit a
+// gate names, moved to it.
+const OTHER = 'ba9876543210';
+const asRun = (facts, runId) => facts.map((fact) => (typeof fact.runId !== 'string' ? fact : {...fact, runId,
+  ...(Array.isArray(fact.units) ? {units: fact.units.map((each) => ({...each, unit: each.unit.replace(RUN, runId)}))} : {}),
+  ...(typeof fact.unit === 'string' ? {unit: fact.unit.replace(RUN, runId)} : {})}));
 
 // One worker's supervision facts, as the supervisor and the release gate send them.
 const RUN_FACTS = Object.freeze({
@@ -340,7 +355,7 @@ test('a refused or stopped worker is noted, its files run elsewhere, and the rec
     {name: 'hot', facts: stoppedRun, dispatched: [JOB], sshCode: 76},
     {name: 'busy', facts: [{t: 'refused', reason: 'machine busy: another run holds its lock'}], dispatched: [], sshCode: 98},
     {name: 'cool', facts: cleanRun(DONE), dispatched: [JOB], sshCode: 0},
-  ]);
+  ], {runId: RUN});
   assert.equal(verdict.ok, true, JSON.stringify([verdict.problems, verdict.supervision]));
   assert.deepEqual([verdict.coverage.ok, verdict.supervision.state], [true, 'clean']);
   assert.deepEqual(verdict.supervision.workers.hot, {state: 'clean', started: true, lifecycle: 'normal', admitted: true, reasons: [],
@@ -348,15 +363,15 @@ test('a refused or stopped worker is noted, its files run elsewhere, and the rec
   assert.deepEqual(verdict.supervision.workers.busy, {state: 'clean', started: false, reasons: [], firstStop: null});
   assert.ok(verdict.notes.includes('hot: stopped by its supervisor: thermal-hold (cpu 76C >= 75C)'));
   assert.ok(verdict.notes.includes('busy: refused the run: machine busy: another run holds its lock'));
-  const summary = summarizeSupervision(stoppedRun);
+  const summary = summarizeSupervision(stoppedRun, {runId: RUN});
   assert.deepEqual([summary.runId, summary.admission.outcome, summary.scope.unit, summary.stop.reason, summary.readings, summary.finished.empty, summary.settled.at],
     ['0123456789ab', 'headroom-ok', 'lab-images-0123456789ab.scope', 'thermal-hold', 2, true, 'T']);
-  assert.equal(summarizeSupervision([{t: 'refused', reason: 'x'}]).refused, 'x');
+  assert.equal(summarizeSupervision([{t: 'refused', reason: 'x'}], {runId: RUN}).refused, 'x');
 });
 
 test('every file passing is not enough: the run is ok only when each worker\'s cleanup is confirmed', () => {
   const judged = (facts, sshCode = 0) => {
-    const verdict = aggregate([{name: 'w', facts, dispatched: [JOB], sshCode}]);
+    const verdict = aggregate([{name: 'w', facts, dispatched: [JOB], sshCode}], {runId: RUN});
     return {ok: verdict.ok, coverage: verdict.coverage.ok, supervision: verdict.supervision.state, worker: verdict.supervision.workers.w};
   };
   assert.deepEqual(judged(cleanRun(DONE)).ok, true);
@@ -387,19 +402,19 @@ test('every file passing is not enough: the run is ok only when each worker\'s c
   const guardianStarted = {t: 'guardian', runId: '0123456789ab', pid: 7, phase: 'started'};
   assert.equal(judged([guardianStarted, {t: 'refused', reason: 'the lock guardian was not ready: fd 8 of the guardian does not hold the machine lock'},
     RUN_FACTS.settled], GUARDIAN_EXIT.NOT_READY).supervision, 'clean');
-  // The guardian was lost before its gate settled: the script's gate stopped and settled the run, which still fails it.
+  // The guardian left without its done record: the script's gate stopped and settled the run, which still fails it.
   const lostGuardian = judged([guardianStarted, ...cleanRun(DONE).slice(0, -1), {t: 'guardian-lost', runId: '0123456789ab', pid: 7}, RUN_FACTS.settled],
     GUARDIAN_EXIT.LOST);
   assert.deepEqual([lostGuardian.ok, lostGuardian.supervision], [false, 'failed']);
-  assert.match(lostGuardian.worker.reasons.at(-1), /lock guardian was lost before its gate settled/);
+  assert.match(lostGuardian.worker.reasons.at(-1), /^the lock guardian left without its done record$/);
   assert.equal(judged([...cleanRun(DONE)], GUARDIAN_EXIT.LOST).supervision, 'failed', 'exit 78 alone');
 });
 
 // One worker's session, judged on each part separately: coverage, supervision, the overall verdict,
 // and the settlement the receipt keeps.
 function judgedSession(facts, sshCode) {
-  const verdict = aggregate([{name: 'w', facts, dispatched: [JOB], sshCode}]);
-  const receipt = summarizeSupervision(facts);
+  const verdict = aggregate([{name: 'w', facts, dispatched: [JOB], sshCode}], {runId: RUN});
+  const receipt = summarizeSupervision(facts, {runId: RUN});
   return {coverage: verdict.coverage.ok, supervision: verdict.supervision.state, ok: verdict.ok, reasons: verdict.supervision.workers.w.reasons,
     notes: verdict.notes, lifecycle: receipt.lifecycle,
     settled: receipt.settled && {gate: receipt.settled.gate, at: receipt.settled.at, units: receipt.settled.units.length}};
@@ -452,18 +467,22 @@ test('[V4] the script lost and the guardian took the run over: the guardian\'s g
   assert.deepEqual(unanswered.reasons, ['the session ended before the guardian\'s release gate answered (ssh exit 255)']);
 });
 
-test('[V5] the guardian lost: failed, and the receipt keeps the script\'s answer, from the gate that stopped and settled the run', () => {
-  for (const facts of [passedRun(RUN_FACTS.finished, GATES.guardian, GATES.lost, GATES.script), passedRun(GATES.lost, GATES.script)]) {
-    const run = judgedSession(facts, GUARDIAN_EXIT.LOST);
-    assert.equal(run.coverage, true, 'coverage');
-    assert.equal(run.supervision, 'failed', 'supervision');
-    assert.equal(run.ok, false, 'verdict');
-    assert.ok(run.reasons.includes('the lock guardian was lost before its gate settled: the script\'s gate stopped and settled the run'), JSON.stringify(run.reasons));
-    assert.deepEqual(run.settled, {gate: 'script', at: 'T', units: 4}, 'the receipt\'s settlement');
-    assert.equal(run.lifecycle, 'guardian-lost');
+test('[V5] the guardian lost: failed whatever the transport\'s exit, and the receipt keeps the script\'s answer from its own gate', () => {
+  for (const [facts, reasons] of [
+    [passedRun(RUN_FACTS.finished, GATES.guardian, GATES.lost, GATES.script), ['the lock guardian left without its done record, after its own gate had settled its three scopes']],
+    [passedRun(GATES.lost, GATES.script), ['the lock guardian left without its done record', 'the supervisor admitted the run and left no finished record']],
+  ]) {
+    // The transport's own exit first: a lost guardian alone, and not exit 78, must fail the run.
+    for (const sshCode of [255, GUARDIAN_EXIT.LOST]) {
+      const run = judgedSession(facts, sshCode);
+      assert.equal(run.coverage, true, 'coverage');
+      assert.equal(run.supervision, 'failed', `supervision (ssh exit ${sshCode})`);
+      assert.equal(run.ok, false, 'verdict');
+      assert.deepEqual(run.reasons, reasons);
+      assert.deepEqual(run.settled, {gate: 'script', at: 'T', units: 4}, 'the receipt\'s settlement');
+      assert.equal(run.lifecycle, 'guardian-lost');
+    }
   }
-  const unanswered = judgedSession(passedRun(GATES.lost), GUARDIAN_EXIT.LOST);
-  assert.deepEqual([unanswered.coverage, unanswered.supervision, unanswered.ok, unanswered.settled], [true, 'failed', false, null]);
 });
 
 test('[V6] a settled answer that does not prove every scope of its gate, or names no gate, does not settle the run', () => {
@@ -482,13 +501,105 @@ test('[V6] a settled answer that does not prove every scope of its gate, or name
   }
 });
 
+test('[V7] the guardian lost and the session ended before the script\'s gate answered: failed, and neither the reasons nor the receipt claim a settlement', () => {
+  for (const [facts, lost] of [
+    [passedRun(RUN_FACTS.finished, GATES.guardian, GATES.lost), 'the lock guardian left without its done record, after its own gate had settled its three scopes'],
+    [passedRun(RUN_FACTS.finished, GATES.lost), 'the lock guardian left without its done record'],
+  ]) {
+    const run = judgedSession(facts, 255);
+    assert.equal(run.coverage, true, 'coverage');
+    assert.equal(run.supervision, 'failed', 'supervision');
+    assert.equal(run.ok, false, 'verdict');
+    assert.deepEqual(run.reasons, [lost, 'the session ended before the script\'s release gate answered (ssh exit 255)']);
+    assert.equal(run.settled, null, 'the receipt\'s settlement');
+    assert.equal(run.lifecycle, 'guardian-lost');
+  }
+});
+
+test('[V8] the guardian\'s gate settled but its done record could not be written: failed as a missing record, not as a guardian lost before its gate settled', () => {
+  for (const sshCode of [GUARDIAN_EXIT.LOST, 255]) {
+    const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.guardian, GATES.unrecorded, GATES.lost, GATES.script), sshCode);
+    assert.equal(run.coverage, true, 'coverage');
+    assert.equal(run.supervision, 'failed', 'supervision');
+    assert.equal(run.ok, false, 'verdict');
+    assert.deepEqual(run.reasons, ['the lock guardian could not write its done record, after its own gate had settled its three scopes']);
+    assert.deepEqual(run.settled, {gate: 'script', at: 'T', units: 4}, 'the receipt\'s settlement');
+    assert.equal(run.lifecycle, 'guardian-lost');
+  }
+});
+
+test('[V9] a takeover alongside an answer of the script\'s own gate, or the script\'s report that the guardian was lost, is contradictory: failed, with no settlement', () => {
+  for (const [what, facts, sshCode] of [
+    ['the script\'s gate could not settle', passedRun(RUN_FACTS.finished, GATES.guardian, GATES.takeover, GATES.scriptHeld), 255],
+    ['the script\'s gate settled', passedRun(GATES.takeover, RUN_FACTS.finished, GATES.guardian, GATES.script), 0],
+    ['the script reported the guardian lost', passedRun(RUN_FACTS.finished, GATES.guardian, GATES.takeover, GATES.lost, GATES.script), GUARDIAN_EXIT.LOST],
+  ]) {
+    const run = judgedSession(facts, sshCode);
+    assert.equal(run.coverage, true, `${what}: coverage`);
+    assert.equal(run.supervision, 'failed', `${what}: supervision`);
+    assert.equal(run.ok, false, `${what}: verdict`);
+    assert.equal(run.settled, null, `${what}: the receipt's settlement`);
+    assert.equal(run.lifecycle, 'contradictory', `${what}: lifecycle`);
+    assert.equal(run.reasons.length, 1, `${what}: ${JSON.stringify(run.reasons)}`);
+    assert.match(run.reasons[0], /^contradictory evidence: the guardian took the run over/, what);
+  }
+});
+
+test('[V10] a fact of another run in a session fails it, whatever this run\'s own gates said', () => {
+  for (const [what, stray] of [['a takeover', GATES.takeover], ['a lost guardian', GATES.lost], ['a settled answer', GATES.guardian]]) {
+    const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.guardian, ...asRun([stray], OTHER), GATES.script), 0);
+    assert.equal(run.coverage, true, `${what}: coverage`);
+    assert.equal(run.supervision, 'failed', `${what}: supervision`);
+    assert.equal(run.ok, false, `${what}: verdict`);
+    assert.equal(run.settled, null, `${what}: the receipt's settlement`);
+    assert.equal(run.reasons.length, 1, `${what}: ${JSON.stringify(run.reasons)}`);
+    assert.match(run.reasons[0], new RegExp(`of another run \\(${OTHER}\\)`), what);
+  }
+});
+
+test('[V11] a session whose every fact is another run\'s fails, even a complete and clean one', () => {
+  const run = judgedSession(asRun(passedRun(RUN_FACTS.finished, GATES.guardian, GATES.script), OTHER), 0);
+  assert.equal(run.coverage, true, 'coverage');
+  assert.equal(run.supervision, 'failed', 'supervision');
+  assert.equal(run.ok, false, 'verdict');
+  assert.equal(run.settled, null, 'the receipt\'s settlement');
+  assert.equal(run.reasons.length, 1, JSON.stringify(run.reasons));
+  assert.match(run.reasons[0], new RegExp(`of another run \\(${OTHER}\\)`));
+});
+
+test('[V12] a gate\'s answer settles the run only unit by unit: one unit named by joining the four, or one unit too many, does not', () => {
+  const units = gateUnits('script');
+  for (const [what, answer] of [
+    ['one unit named by joining the four', {...GATES.script, units: [{...units[0], unit: units.map((each) => each.unit).join(' ')}]}],
+    ['the four and one more', {...GATES.script, units: [...units, {...units[0], unit: 'lab-images-0123456789ab-other.scope'}]}],
+  ]) {
+    const run = judgedSession(passedRun(RUN_FACTS.finished, GATES.guardian, answer), 0);
+    assert.equal(run.coverage, true, `${what}: coverage`);
+    assert.equal(run.supervision, 'failed', `${what}: supervision`);
+    assert.equal(run.ok, false, `${what}: verdict`);
+    assert.equal(run.settled, null, `${what}: the receipt's settlement`);
+    assert.match(run.reasons[0] ?? '', /^the script's release gate said settled without proving every scope of run 0123456789ab: /, what);
+  }
+});
+
+test('the controller judges a session only against the run id it issued', () => {
+  const facts = passedRun(RUN_FACTS.finished, GATES.guardian, GATES.script);
+  for (const runId of [undefined, null, '', 'run', '0123456789AB', OTHER.slice(1)]) {
+    assert.throws(() => settlementOf(facts, {runId}), /run id/, String(runId));
+    assert.throws(() => judgeSupervision({facts, sshCode: 0, runId}), /run id/, String(runId));
+    assert.throws(() => summarizeSupervision(facts, {runId}), /run id/, String(runId));
+    assert.throws(() => aggregate([{name: 'w', facts, dispatched: [JOB], sshCode: 0}], {runId}), /run id/, String(runId));
+  }
+  assert.equal(summarizeSupervision(asRun(facts, OTHER), {runId: RUN}).runId, RUN, 'the receipt names the run the controller issued');
+});
+
 test('the first stop is the one the receipt keeps', () => {
   const facts = cleanRun(
     {t: 'stopped', runId: '0123456789ab', reason: 'telemetry-lost', detail: 'no reading within 5000 ms', at: 'T1'},
     {t: 'stopped', runId: '0123456789ab', reason: 'controller-lost', detail: 'later', at: 'T2'},
   );
-  assert.deepEqual(judgeSupervision({facts, sshCode: 76}).firstStop, {reason: 'telemetry-lost', detail: 'no reading within 5000 ms', at: 'T1'});
-  assert.equal(summarizeSupervision(facts).stop.reason, 'telemetry-lost');
+  assert.deepEqual(judgeSupervision({facts, sshCode: 76, runId: RUN}).firstStop, {reason: 'telemetry-lost', detail: 'no reading within 5000 ms', at: 'T1'});
+  assert.equal(summarizeSupervision(facts, {runId: RUN}).stop.reason, 'telemetry-lost');
 });
 
 test('the driver splits the session into the snapshot and the commands, whatever the chunk boundaries', () => {
@@ -544,7 +655,7 @@ test('the verdict sums every worker, counts sweeps by name, and times each file 
       {t: 'done', id: 3, lane: 'fast', file: 'test/b.test.js', code: 0, ms: 400},
     ]},
     {name: 'c', dispatched: [], sshCode: 255, facts: []},
-  ]);
+  ], {runId: RUN});
   assert.equal(green.coverage.ok, true);
   assert.deepEqual([green.supervision.state, green.ok], ['unconfirmed', false], 'these sessions carry no supervision evidence, and c never answered');
   assert.deepEqual(green.totals.fast, {tests: 5, pass: 5});
@@ -555,13 +666,13 @@ test('the verdict sums every worker, counts sweeps by name, and times each file 
 });
 
 test('a lost file, a crash without a reported failure, a worker error or an undispatched file fails the run', () => {
-  const lost = aggregate([{name: 'a', sshCode: 255, dispatched: dispatched([1, 'fast', 'test/a.test.js']), facts: [{t: 'ready'}]}]);
+  const lost = aggregate([{name: 'a', sshCode: 255, dispatched: dispatched([1, 'fast', 'test/a.test.js']), facts: [{t: 'ready'}]}], {runId: RUN});
   assert.equal(lost.ok, false);
   assert.match(lost.problems[0], /\[fast\] test\/a\.test\.js never finished \(ssh exit 255\)/, 'a silent worker is not a passing worker');
 
   const crashed = aggregate([{name: 'a', dispatched: dispatched([1, 'fast', 'test/a.test.js']), facts: [
     {t: 'ready'}, {t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 1, ms: 50, stderr: 'SyntaxError: bad'},
-  ]}]);
+  ]}], {runId: RUN});
   assert.equal(crashed.ok, false);
   assert.match(crashed.problems[0], /exited 1 without a reported failure: SyntaxError: bad/);
 
@@ -569,7 +680,7 @@ test('a lost file, a crash without a reported failure, a worker error or an undi
     {t: 'ready'},
     {t: 'result', lane: 'fast', file: '/w/test/a.test.js', name: 'inner', nesting: 1, status: 'fail', ms: 3, error: {message: 'boom'}},
     {t: 'summary', lane: 'fast', key: 'fail', value: 1}, {t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 1, ms: 50},
-  ]}]);
+  ]}], {runId: RUN});
   assert.equal(failed.ok, false);
   assert.equal(failed.failures[0].error.message, 'boom');
   assert.deepEqual(failed.problems, [], 'a reported test failure is a failure, not also a crash');
@@ -577,14 +688,14 @@ test('a lost file, a crash without a reported failure, a worker error or an undi
   const rerun = aggregate([
     {name: 'flaky', sshCode: 255, dispatched: dispatched([1, 'fast', 'test/a.test.js']), facts: [{t: 'ready'}]},
     {name: 'steady', dispatched: dispatched([1, 'fast', 'test/a.test.js']), facts: [{t: 'ready'}, {t: 'done', id: 1, lane: 'fast', file: 'test/a.test.js', code: 0, ms: 10}]},
-  ]);
+  ], {runId: RUN});
   assert.equal(rerun.coverage.ok, true, 'a file lost with a dropped worker and completed on another is not a coverage failure');
   assert.equal(rerun.supervision.workers.flaky.state, 'unconfirmed', 'the dropped worker\'s cleanup is not confirmed');
   assert.match(rerun.notes[0], /flaky: \[fast\] test\/a\.test\.js was lost when the worker dropped \(ssh exit 255\) and re-run on another worker/);
 
-  const locked = aggregate([{name: 'a', dispatched: [], facts: [{t: 'error', reason: 'another lab run holds this worker'}]}]);
+  const locked = aggregate([{name: 'a', dispatched: [], facts: [{t: 'error', reason: 'another lab run holds this worker'}]}], {runId: RUN});
   assert.equal(locked.ok, false);
-  const orphaned = aggregate([], {undispatched: [{id: 9, lane: 'fast', file: 'test/z.test.js'}]});
+  const orphaned = aggregate([], {undispatched: [{id: 9, lane: 'fast', file: 'test/z.test.js'}], runId: RUN});
   assert.equal(orphaned.ok, false);
   assert.match(orphaned.problems[0], /1 file\(s\) were never dispatched/);
 });
@@ -679,7 +790,7 @@ test('the reporter classifies a test as node counts it: a failing todo or skip i
   // The run's FAIL lines are the verdict's failures and its EXIT= is the verdict's `ok`, here with
   // the worker's cleanup confirmed.
   const verdict = (facts, code) => aggregate([{name: 'w', dispatched: dispatched([1, 'fast', 'test/t.test.js']), sshCode: 0,
-    facts: cleanRun(...facts, {t: 'done', id: 1, lane: 'fast', file: 'test/t.test.js', code, ms: 80})}]);
+    facts: cleanRun(...facts, {t: 'done', id: 1, lane: 'fast', file: 'test/t.test.js', code, ms: 80})}], {runId: RUN});
   const todoRun = verdict(directives, 0);
   assert.deepEqual(todoRun.failures, [], 'no FAIL line for a todo or skipped test');
   assert.equal(todoRun.ok, true, 'node exits 0 for this file, and so does the lab run');

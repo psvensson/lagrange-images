@@ -28,10 +28,12 @@
 #     decides nothing itself;
 #  4. records that it settled (.lab/runs/<run id>.guardian-done) and leaves. If that record cannot be
 #     written, it says so: the script then takes it as lost, and its own gate stops and settles the run.
-# Throughout, once the script is gone it takes the holder record over (only if the record is still
-# the one the script wrote), so the record names the holder that is left, and as the last holder it
-# removes the record before it leaves. A record it cannot rewrite still names the script, and it says
-# so. A script that outlives the guardian removes the record itself.
+# Throughout, once the script is known to be gone it takes the holder record over (only if the record
+# is still the one the script wrote), so the record names the holder that is left, and as the last
+# holder it removes the record before it leaves. A record it cannot rewrite still names the script, and
+# it says so. A script that outlives the guardian removes the record itself. Gone means no process of
+# the script's pid, another process under it (a different start time), or a zombie. A script it cannot
+# read is not gone: the guardian takes nothing over and leaves the record alone, and says so.
 # Every record goes in whole or not at all (`put`): written beside its place, then renamed onto it.
 #
 # The script, after the guardian has left, runs the same gate with the guardian's scope first. Every
@@ -101,15 +103,40 @@ LOCKDIR=$(dirname "$(readlink "/proc/$ME/fd/8" 2>/dev/null || echo ./none)")
 SHELL_RECORD=$RUNS/$RUN.holder
 MINE=
 TOOK=
-# The script that started this guardian is its parent; only then is the start time read for it its own.
+# The script's start time, read once its own: only while the script is this guardian's parent.
 SHELL_START=
-[ "$PPID" = "$SHELL_PID" ] && SHELL_START=$(proc_field "$SHELL_PID" 22)
-shell_alive() { alive_as "$SHELL_PID" "$SHELL_START"; }
+# What this guardian knows of the script, by its pid and start time:
+#  alive    the process that started this guardian, and not a zombie;
+#  gone     no process of that pid, another process under it, or a zombie;
+#  unknown  anything else: it could not be read, or this guardian never learned its start time.
+script_state() {
+  local s a
+  s=$(cat "/proc/$SHELL_PID/stat" 2>/dev/null)
+  if [ -z "$s" ]; then
+    kill -0 "$SHELL_PID" 2>/dev/null || [ -e "/proc/$SHELL_PID" ] || { echo gone; return; }
+  else
+    s=${s##*) }; a=($s)
+    if [[ ${a[19]:-} =~ ^[0-9]+$ ]]; then
+      [ -z "$SHELL_START" ] || [ "${a[19]}" = "$SHELL_START" ] || { echo gone; return; }
+      case ${a[0]} in Z|X) echo gone; return ;; esac
+      [ -z "$SHELL_START" ] || { echo alive; return; }
+    fi
+  fi
+  echo unknown
+}
+UNKNOWN=
 # Once the script is gone, the record names this guardian: rewritten whole, and only if it is still
-# the one the script wrote.
+# the one the script wrote. A script it cannot read changes nothing.
 take_over() {
   [ -z "$TOOK" ] || return 0
-  shell_alive && return 0
+  case $(script_state) in
+    gone) ;;
+    alive) UNKNOWN=; return 0 ;;
+    *)
+      [ -n "$UNKNOWN" ] || fact '"phase":"unknown","reason":"cannot tell whether the script lives: nothing taken over"'
+      UNKNOWN=1
+      return 0 ;;
+  esac
   TOOK=1
   local theirs now mine
   theirs=$(cat "$SHELL_RECORD" 2>/dev/null)
@@ -140,9 +167,24 @@ leave() {
   exit "$1"
 }
 
-# A script already gone never confirms this guardian: nothing of the run starts, and it leaves as the
-# last holder.
-if [ -z "$SHELL_START" ]; then fact '"phase":"left","reason":"the script was gone before the guardian started"'; leave 71; fi
+# The script that started this guardian is its parent while it lives. A start time that cannot be read
+# is read again; one that still cannot, or a script this guardian cannot tell gone, ends it here
+# without touching the record: nothing of the run starts, and the script, which holds both locks,
+# refuses the run. A script already gone never confirms this guardian: nothing of the run starts, and
+# it leaves as the last holder.
+if [ "$PPID" = "$SHELL_PID" ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    SHELL_START=$(proc_field "$SHELL_PID" 22)
+    [[ $SHELL_START =~ ^[0-9]+$ ]] && break
+    SHELL_START=
+    sleep 0.1
+  done
+  if [ -z "$SHELL_START" ]; then fact '"phase":"left","reason":"cannot read the start time of the script that started it"'; exit 71; fi
+elif [ "$(script_state)" = gone ]; then
+  fact '"phase":"left","reason":"the script was gone before the guardian started"'; leave 71
+else
+  fact '"phase":"left","reason":"cannot tell whether the script that started it lives"'; exit 71
+fi
 
 CGROUP=$(sed -n 's/^0:://p' "/proc/$ME/cgroup" 2>/dev/null)
 if ! put "$RUNS/.$RUN.guardian.tmp" "$RUNS/$RUN.guardian" "$(printf 'pid=%s\nstart=%s\nsid=%s\ncgroup=%s' "$ME" "$ME_START" "$(proc_field "$ME" 6)" "$CGROUP")"; then
@@ -153,7 +195,7 @@ fact '"phase":"started"'
 # 1. Nothing starts until the script has proven this guardian ready and says go.
 GO_BY=$((SECONDS + 30))
 until [ "$(cat "$RUNS/$RUN.go" 2>/dev/null)" = "go=$ME:$ME_START" ]; do
-  if ! shell_alive; then fact '"phase":"left","reason":"the script left before it confirmed the guardian"'; leave 71; fi
+  if [ "$(script_state)" = gone ]; then fact '"phase":"left","reason":"the script left before it confirmed the guardian"'; leave 71; fi
   if [ "$SECONDS" -ge "$GO_BY" ]; then fact '"phase":"left","reason":"the script did not confirm the guardian within 30 s"'; leave 71; fi
   sleep 0.1
 done

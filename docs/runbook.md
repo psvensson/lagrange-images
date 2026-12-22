@@ -230,12 +230,21 @@ the guardian is killed, the gate settles, and the run is refused (exit 72). Only
 are in place does the script write the go, and only then does the guardian start the supervisor. If
 the script dies (an OOM kill, a `kill -9` of the session, its process group or its scope), the
 guardian still holds both locks, takes the holder record over, and removes it as the last holder. A
-record it cannot rewrite still names the script, and the guardian says so. The script's death alone
+record it cannot rewrite still names the script, and the guardian says so. The guardian takes over
+only once the script is known to be gone: no process of its pid, another process under it, or a
+zombie. A script it cannot read is not gone: the guardian takes nothing over, leaves the record
+alone and says so (`unknown`). A guardian that cannot read the script's start time as it starts
+reads it again; if it still cannot, it leaves without touching the record, and the run is refused
+(exit 72). The script's death alone
 does not stop the run while the session's input stays open: sshd, not the script, holds the input's
 writing end. The run goes on under the guardian until the controller's end command, the input's
 close, the wall limit or another stop, and the guardian's gate settles it before the locks go. If the
-guardian dies, the script's own gate stops and settles the run before the locks go (exit 78, and the
-worker's supervision fails). Both holders lost at once is not covered.
+guardian dies, or leaves without its done record, the script's own gate stops and settles the run
+before the locks go (exit 78, and the worker's supervision fails). Both holders lost at once is not
+covered. Nor is the script's death after the guardian has settled its three scopes and left in the
+ordinary way, while the script's own gate cannot yet settle: the script is then the only holder, and
+its death frees both locks once its gate's short-lived processes have ended, without the four-scope
+answer. The witness H1 (bead `lagrange-images-1abv`, E3c) showed this; it is open for protocol review.
 
 The guardian starts `scripts/lab-supervisor.mjs` in the run's first scope,
 `lab-images-<run id>-supervisor.scope`. The supervisor:
@@ -285,26 +294,34 @@ every worker's cleanup is confirmed, which needs the `settled` answer of the gat
 holder (`settlementOf` in `scripts/lab-suite.mjs`). That is the script's gate, over all four scopes,
 also when the guardian was lost. It is the guardian's, over its three, only when the guardian took
 the holder record over: the script was gone, and the guardian was the last holder. Which answer came
-first or last decides nothing, and an answer that does not prove every scope of its gate does not
-count. A worker is `clean` when that answer came and the supervisor, if it admitted the run, finished
+first or last decides nothing, and an answer that does not prove every scope of its gate, unit by
+unit (the same number of units, each the expected one at its place, each settled), does not count.
+Each session is judged against the run id the controller issued, never one read from its facts. A
+fact that names another run id fails the worker, and so does contradictory evidence: a takeover
+alongside any answer of the script's gate, or alongside the script's report that the guardian left
+without its done record. The script's gate runs only once the guardian has left, and the guardian
+takes over only once the script is gone, so neither pair can be true. A worker is `clean` when that answer came and the supervisor, if it admitted the run, finished
 and emptied its scopes itself. It is `failed` when the supervisor could not empty them, left no
 finished record, a gate reported scopes it could not settle and never settled, or a gate said
 settled without proving every scope it owns. It is `unconfirmed` when the session ended without that
 answer: the worker may still hold the run. A guardian's settlement followed by the session's end is
 `unconfirmed`, and followed by a script gate that could not settle is `failed`. A worker whose
-guardian was lost is `failed` even when the script's gate settled. Its `.lab/runs/<run id>.jsonl`
-says how it ended.
+guardian left without its done record is `failed` whatever the transport's exit, even when the
+script's gate settled. Its reasons say whether the guardian could not write that record, whether
+its own gate had settled, and, when the script's gate never answered, that the session ended first.
+Its `.lab/runs/<run id>.jsonl` says how it ended.
 The run is ok only when both parts are. A clean stop does not fail it: the stopped worker's files
 run elsewhere, and the receipt keeps the stop's first cause.
 
 The receipt's `supervision` names, for each worker:
-- the run id;
+- the run id the controller issued;
 - the owner's path, digest and Lagrange revision;
 - the admission reading;
 - the scope, and the limits the kernel applied;
 - the first stop;
-- how the scopes emptied, the run's lifecycle (normal, taken over by the guardian, or guardian
-  lost), the settlement that counts, and every answer of either gate, in order;
+- how the scopes emptied, the run's lifecycle (normal, taken over by the guardian, guardian lost, or
+  contradictory, with the conflict), the settlement that counts (none when contradictory), and every
+  answer of either gate, in order, with the run id each names;
 - its supervision verdict.
 
 Every reading is in the `.thermal.jsonl` file beside the receipt, and on the worker in
@@ -320,8 +337,10 @@ the verdict and the script's shape by `test/lab-suite.test.js`. The real scopes,
 the guardian, the gate and the owner's reader are proved on a lab host by
 `scripts/lab-supervisor-proof.mjs`. That proof uses a harmless tree of sleeping processes, readings
 from a simulated sysfs tree (a FIFO for a read that never returns), stand-ins for a failing
-`systemctl`, a wrong memory limit, a guardian that is slow, starts only once the script is gone,
-fails or lacks its scope, session or locks, and an `mv` that cannot rename a record into place,
+`systemctl` or one that cannot look up the guardian's unit, a `cat` that fails one read of the
+script's start time by the guardian, a wrong memory limit, a guardian that is slow, starts only once
+the script is gone, fails or lacks its scope, session or locks, and an `mv` that cannot rename a
+record into place,
 read-only files where a record is first written, a FIFO as the session's input whose writer outlives
 the script, and two independent contenders, one blocked on each lock, to show that neither lock is
 free before the gate whose answer counts has settled. Its mutants must fail it (see the file).

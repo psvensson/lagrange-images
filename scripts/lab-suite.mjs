@@ -473,7 +473,7 @@ put ".lab/runs/.$RUN.go.tmp" ".lab/runs/$RUN.go" "go=$GPID:\${PROOF%% *}" || ref
 # A signal ends this wait, not the script.
 while kill -0 "$GPID" 2>/dev/null; do wait "$GPID"; done
 if [ ! -s ".lab/runs/$RUN.guardian-done" ]; then
-  emit '{"t":"guardian-lost","runId":"'"$RUN"'","pid":'"$GPID"'}'
+  emit '{"t":"guardian-lost","runId":"'"$RUN"'","pid":'"$GPID"',"reason":"no done record"}'
   settle
   exit 78
 fi
@@ -492,38 +492,68 @@ export function parseLabLine(text) {
 // held checkout, or a worker that cannot run the supervisor.
 const REFUSED_BEFORE_START = new Set([70, 75, 98]);
 
-// Which release gate's answer settles one worker's run, from the facts its session delivered (beads
-// lagrange-images-idhw, lagrange-images-1abv). Each holder of the locks runs its own gate, and every
-// answer names it (`gate`): the guardian's proves the run's three scopes, the script's all four, the
-// guardian's first. The script is the run's last holder, and only its answer settles the run, also
-// when the guardian was lost (the script's gate then stops and settles the run). The one exception is
-// a guardian that took the holder record over, which it does only once the script is gone: the
-// guardian is then the last holder, and its answer settles the run. Which answer came first or last
-// decides nothing. An answer settles the run only when it proves every scope its gate owns
-// (gateUnits) for this run, each settled. Answers:
-// - `lifecycle`: 'normal', 'takeover' or 'guardian-lost';
-// - `gate`: the gate whose answer counts;
+// The run id the controller issued, required wherever a session is judged: the facts' own run ids
+// are what is checked against it, never where it comes from.
+function issuedRunId(runId) {
+  if (!RUN_ID.test(runId ?? '')) throw new TypeError(`a session is judged against the run id the controller issued, not ${JSON.stringify(runId)}`);
+  return runId;
+}
+
+// Whether a gate's answer proves every scope that gate owns for the run (gateUnits), unit by unit: the
+// same number of units, each the one expected at its place, each settled.
+function provesEveryScope(answer, runId, gate) {
+  const expected = gateUnits(runId, gate);
+  return Array.isArray(answer.units) && answer.units.length === expected.length
+    && expected.every((unit, index) => answer.units[index]?.unit === unit && answer.units[index]?.state === 'settled');
+}
+
+// Which release gate's answer settles one worker's run, from the facts its session delivered and the
+// run id the controller issued (beads lagrange-images-idhw, lagrange-images-1abv). Each holder of the
+// locks runs its own gate, and every answer names it (`gate`): the guardian's proves the run's three
+// scopes, the script's all four, the guardian's first. The script is the run's last holder, and only
+// its answer settles the run, also when the guardian left without its done record (the script's gate
+// then stops and settles the run). The one exception is a guardian that took the holder record over,
+// which it does only once the script is gone: the guardian is then the last holder, and its answer
+// settles the run. Which answer came first or last decides nothing. An answer settles the run only
+// when it proves every scope its gate owns for this run, each settled.
+// Nothing settles a session whose evidence cannot all be this run's:
+// - a fact that names another run id: the session's facts are not this run's alone;
+// - a takeover alongside any answer of the script's gate, or the script's report that the guardian
+//   was lost: the script's gate runs only once the guardian has left, and a guardian takes over only
+//   once the script is gone, so both cannot be true.
+// Answers:
+// - `lifecycle`: 'normal', 'takeover', 'guardian-lost', or 'contradictory' for such evidence;
+// - `conflict`: what made it contradictory, or null;
+// - `gate`: the gate whose answer counts (null when contradictory);
 // - `settled`: that gate's complete `settled` answer, or null;
 // - `incomplete`: a `settled` answer of that gate's that does not prove every scope, when none does;
 // - `unsettled`: when nothing settled, the last `unsettled` answer of a gate that never settled, the
-//   counting gate's first.
-export function settlementOf(facts) {
-  const runId = facts.find((fact) => typeof fact.runId === 'string')?.runId ?? null;
-  const takeover = facts.some((fact) => fact.t === 'guardian' && fact.phase === 'takeover');
-  const lost = facts.some((fact) => fact.t === 'guardian-lost');
+//   counting gate's first;
+// - `guardianSettled`: whether the guardian's own gate settled its three scopes.
+export function settlementOf(facts, {runId} = {}) {
+  issuedRunId(runId);
+  const foreign = [...new Set(facts.filter((fact) => fact.runId !== undefined && fact.runId !== runId).map((fact) => String(fact.runId)))];
+  const own = facts.filter((fact) => fact.runId === runId);
+  const takeover = own.some((fact) => fact.t === 'guardian' && fact.phase === 'takeover');
+  const lost = own.some((fact) => fact.t === 'guardian-lost');
+  const answersOf = (name) => own.filter((fact) => (fact.t === 'settled' || fact.t === 'unsettled') && fact.gate === name);
+  const contradiction = takeover && (lost || answersOf(SETTLE_GATE.SCRIPT).length > 0);
+  const conflict = foreign.length ? `the session delivered facts of another run (${foreign.join(', ')}) than ${runId}`
+    : contradiction ? `contradictory evidence: the guardian took the run over, and the script ${lost ? 'reported it lost' : 'ran its own release gate'}`
+    : null;
+  const guardianSettled = answersOf(SETTLE_GATE.GUARDIAN).some((fact) => fact.t === 'settled' && provesEveryScope(fact, runId, SETTLE_GATE.GUARDIAN));
+  if (conflict) return {lifecycle: 'contradictory', conflict, gate: null, settled: null, incomplete: null, unsettled: null, guardianSettled};
   const lifecycle = lost ? 'guardian-lost' : takeover ? 'takeover' : 'normal';
   const gate = lifecycle === 'takeover' ? SETTLE_GATE.GUARDIAN : SETTLE_GATE.SCRIPT;
-  const answersOf = (name) => facts.filter((fact) => (fact.t === 'settled' || fact.t === 'unsettled') && fact.gate === name);
-  const complete = (answer) => runId !== null && answer.runId === runId && Array.isArray(answer.units)
-    && answer.units.map((each) => each?.unit).join(' ') === gateUnits(runId, gate).join(' ') && answer.units.every((each) => each.state === 'settled');
   const said = answersOf(gate).filter((fact) => fact.t === 'settled');
-  const settled = said.find(complete) ?? null;
+  const settled = said.find((answer) => provesEveryScope(answer, runId, gate)) ?? null;
   const held = (name) => {
     const answers = answersOf(name);
     return answers.some((fact) => fact.t === 'settled') ? null : answers.filter((fact) => fact.t === 'unsettled').at(-1) ?? null;
   };
   const other = gate === SETTLE_GATE.SCRIPT ? SETTLE_GATE.GUARDIAN : SETTLE_GATE.SCRIPT;
-  return {lifecycle, gate, settled, incomplete: settled ? null : said[0] ?? null, unsettled: settled ? null : held(gate) ?? held(other)};
+  return {lifecycle, conflict: null, gate, settled, incomplete: settled ? null : said[0] ?? null, unsettled: settled ? null : held(gate) ?? held(other),
+    guardianSettled};
 }
 
 const gateOwner = (gate) => (gate === SETTLE_GATE.GUARDIAN ? 'the guardian\'s' : 'the script\'s');
@@ -536,17 +566,19 @@ const gateOwner = (gate) => (gate === SETTLE_GATE.GUARDIAN ? 'the guardian\'s' :
 //   finished and emptied its scopes itself;
 // - `failed`: the supervisor could not empty its scopes, its finished record is missing although the
 //   run settled, a gate reported scopes it could not settle and never settled, a gate said settled
-//   without proving every scope it owns, or the lock guardian was lost before its gate settled (the
-//   script's gate then stopped and settled the run);
+//   without proving every scope it owns, the lock guardian left without its done record (the script's
+//   gate then stops and settles the run: whether it did is reported as observed), or the evidence is
+//   contradictory or names another run (settlementOf);
 // - `unconfirmed`: the session ended without that answer (its transport was lost or cut), so the
 //   worker may still hold the run. Its evidence file (`.lab/runs/<run id>.jsonl`) on the worker says
 //   how it ended.
-// `lifecycle` is settlementOf's, and `firstStop` the first stop the supervisor recorded.
-export function judgeSupervision({facts, sshCode}) {
+// `lifecycle` is settlementOf's, and `firstStop` the first stop the supervisor recorded. `runId` is the
+// run id the controller issued.
+export function judgeSupervision({facts, sshCode, runId}) {
+  const settlement = settlementOf(facts, {runId});
+  const {settled, unsettled, incomplete, lifecycle, conflict} = settlement;
   const phase = (name) => facts.find((fact) => fact.t === 'supervision' && fact.phase === name) ?? null;
-  const started = facts.some((fact) => typeof fact.runId === 'string');
-  const settlement = settlementOf(facts);
-  const {settled, unsettled, incomplete, lifecycle} = settlement;
+  const started = facts.some((fact) => fact.runId === runId);
   const admission = phase('admission');
   const scope = phase('scope');
   const finished = phase('finished');
@@ -554,6 +586,7 @@ export function judgeSupervision({facts, sshCode}) {
   const refused = facts.find((fact) => fact.t === 'refused') ?? null;
   const admitted = admission?.outcome === 'headroom-ok';
   const firstStop = stopped && {reason: stopped.reason, detail: stopped.detail, at: stopped.at};
+  if (conflict) return {state: 'failed', started, lifecycle, reasons: [conflict], firstStop};
   if (!started) {
     const refusal = facts.find((fact) => fact.t === 'refused' || fact.t === 'error');
     if (refusal && REFUSED_BEFORE_START.has(sshCode)) return {state: 'clean', started: false, reasons: [], firstStop};
@@ -563,8 +596,14 @@ export function judgeSupervision({facts, sshCode}) {
   const unitStates = (answer) => (Array.isArray(answer.units) ? answer.units : []).map((unit) => `${unit?.unit} ${unit?.state}`);
   if (finished && finished.empty !== true) failures.push(`the supervisor could not empty its scopes: ${JSON.stringify(finished.scopes ?? null)}`);
   if (sshCode === SUPERVISOR_EXIT.NOT_EMPTY && !failures.length) failures.push('the supervisor exited 77: a scope was not empty');
-  if (lifecycle === 'guardian-lost' || sshCode === GUARDIAN_EXIT.LOST) {
-    failures.push('the lock guardian was lost before its gate settled: the script\'s gate stopped and settled the run');
+  // A guardian that left without its done record: what it left without, and whether its own gate had
+  // settled. Whether the script's gate then settled the run is its own answer, below.
+  if (lifecycle === 'guardian-lost') {
+    const unrecorded = facts.some((fact) => fact.t === 'guardian' && fact.phase === 'unrecorded');
+    failures.push(`the lock guardian ${unrecorded ? 'could not write' : 'left without'} its done record${settlement.guardianSettled ? ', after its own gate had settled its three scopes' : ''}`);
+    if (!settled && !incomplete && !unsettled) failures.push(`the session ended before the script's release gate answered (ssh exit ${sshCode})`);
+  } else if (sshCode === GUARDIAN_EXIT.LOST) {
+    failures.push('the remote script exited 78: its lock guardian left without its done record');
   }
   if (incomplete) {
     failures.push(`${gateOwner(incomplete.gate)} release gate said settled without proving every scope of run ${incomplete.runId}: ${unitStates(incomplete).join(', ')}`);
@@ -591,7 +630,8 @@ export function judgeSupervision({facts, sshCode}) {
 //
 // Supervision: every worker's judgeSupervision must be `clean`. A stopped run whose gate settled is
 // clean: its files are re-run elsewhere. The run is ok only when both parts are.
-export function aggregate(sessions, {undispatched = []} = {}) {
+export function aggregate(sessions, {undispatched = [], runId} = {}) {
+  issuedRunId(runId);
   const totals = {};
   const failures = [];
   const problems = [];
@@ -637,7 +677,7 @@ export function aggregate(sessions, {undispatched = []} = {}) {
         notes.push(`${name}: stopped by its supervisor: ${fact.reason} (${fact.detail})`);
       }
     }
-    supervision[name] = judgeSupervision({facts, sshCode});
+    supervision[name] = judgeSupervision({facts, sshCode, runId});
     if (supervision[name].lifecycle === 'takeover') {
       notes.push(`${name}: the remote script was lost; its lock guardian took the run over${supervision[name].state === 'clean' ? ' and settled it' : ''}`);
     }
@@ -921,20 +961,22 @@ function runSessions({workers, jobs, tarBuffer, remote, timeoutMs, startWaitMs =
   });
 }
 
-// One worker's supervision, from its facts, for the receipt: how it was admitted, the scope and the
-// limits the kernel applied, the first stop, how the scopes emptied, the settlement that counts
-// (settlementOf) and every answer of either gate, in order.
-export function summarizeSupervision(facts) {
+// One worker's supervision, from its facts and the run id the controller issued, for the receipt: how
+// it was admitted, the scope and the limits the kernel applied, the first stop, how the scopes emptied,
+// the settlement that counts (settlementOf; none for contradictory evidence, and `conflict` says why)
+// and every answer of either gate, in order.
+export function summarizeSupervision(facts, {runId} = {}) {
   const phase = (name) => facts.find((fact) => fact.t === 'supervision' && fact.phase === name) ?? null;
   const admission = phase('admission');
   const scope = phase('scope');
   const finished = phase('finished');
   const stopped = facts.find((fact) => fact.t === 'stopped') ?? null;
   const refused = facts.find((fact) => fact.t === 'refused') ?? null;
-  const {lifecycle, settled} = settlementOf(facts);
+  const {lifecycle, conflict, settled} = settlementOf(facts, {runId});
   return {
-    runId: facts.find((fact) => typeof fact.runId === 'string')?.runId ?? null,
+    runId,
     lifecycle,
+    conflict,
     admission: admission && {outcome: admission.outcome, reading: admission.reading, simulated: admission.simulated},
     scope: scope && {unit: scope.unit, cgroup: scope.cgroup, limits: scope.limits, observed: scope.observed, expected: scope.expected},
     refused: refused?.reason ?? null,
@@ -943,7 +985,7 @@ export function summarizeSupervision(facts) {
     finished: finished && {driverCode: finished.driverCode, samples: finished.samples, peak: finished.peak, empty: finished.empty,
       kills: finished.kills, waitedMs: finished.waitedMs, scopes: finished.scopes ?? null},
     settled: settled && {gate: settled.gate, at: settled.at, units: settled.units.map(({unit, systemd, cgroups}) => ({unit, systemd, cgroups}))},
-    gates: facts.filter((fact) => fact.t === 'settled' || fact.t === 'unsettled').map(({t, gate, at}) => ({t, gate: gate ?? null, at})),
+    gates: facts.filter((fact) => fact.t === 'settled' || fact.t === 'unsettled').map(({t, gate, runId: of, at}) => ({t, gate: gate ?? null, runId: of ?? null, at})),
   };
 }
 
@@ -1058,14 +1100,14 @@ async function main(argv) {
     workers, jobs: costed, tarBuffer, remote, timeoutMs: options.timeoutMs,
     log: (text) => process.stdout.write(`${text}\n`),
   });
-  const verdict = aggregate(run.sessions, {undispatched: run.undispatched});
+  const verdict = aggregate(run.sessions, {undispatched: run.undispatched, runId});
 
   await mkdir(cacheDir, {recursive: true});
   const learned = updateLearning({speeds, timings, fileMs: verdict.fileMs, workers});
   await writeFile(speedsPath, `${JSON.stringify(learned.speeds, null, 1)}\n`);
   await writeFile(timingsPath, `${JSON.stringify(learned.timings, null, 1)}\n`);
   const receipt = {
-    format: 'lagrange-images-lab-receipt/v4', tree: snapshot.tree, head: snapshot.head, dirty: snapshot.dirty,
+    format: 'lagrange-images-lab-receipt/v5', tree: snapshot.tree, head: snapshot.head, dirty: snapshot.dirty,
     lanes: options.lanes, files: options.files.length ? files : 'default', startedAt: new Date(Date.now() - run.wallMs).toISOString(),
     wallMs: run.wallMs, predictedMs: prediction.makespanMs,
     workers: run.sessions.map(({name, dispatched, finishedMs}) => {
@@ -1087,7 +1129,7 @@ async function main(argv) {
       runId,
       thermalOwner: {path: thermalOwner.path, sha256: thermalOwner.sha256, revision: thermalOwner.revision, dirty: thermalOwner.dirty},
       state: verdict.supervision.state,
-      workers: Object.fromEntries(run.sessions.map(({name, facts}) => [name, {...summarizeSupervision(facts), verdict: verdict.supervision.workers[name]}])),
+      workers: Object.fromEntries(run.sessions.map(({name, facts}) => [name, {...summarizeSupervision(facts, {runId}), verdict: verdict.supervision.workers[name]}])),
     },
     coverage: verdict.coverage,
     totals: verdict.totals, problems: verdict.problems, notes: verdict.notes,

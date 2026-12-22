@@ -11,11 +11,12 @@
 // - the driver is a harmless tree of sleeping processes;
 // - the readings come from a simulated sysfs tree that the case writes. A sensor file replaced by a
 //   FIFO is a read that never returns;
-// - some cases put a stand-in first on PATH: a `systemctl` that fails while a flag file exists, a
-//   `systemd-run` that puts a different memory limit in force than the one asked for, for the
-//   guardian's startup a `systemd-run` or `setsid` that is slow, fails, waits until the script is
-//   gone, or does not give the guardian its own scope, session or lock descriptors, and an `mv` that
-//   cannot rename onto one of the run's records;
+// - some cases put a stand-in first on PATH: a `systemctl` that fails while a flag file exists, or
+//   fails only to look up the guardian's unit, a `cat` that fails one read of the remote script's
+//   start time by the guardian, a `systemd-run` that puts a different memory limit in force than the
+//   one asked for, for the guardian's startup a `systemd-run` or `setsid` that is slow, fails, waits
+//   until the script is gone, or does not give the guardian its own scope, session or lock
+//   descriptors, and an `mv` that cannot rename onto one of the run's records;
 // - a record that cannot be written is a read-only file in the place where it is first written, and
 //   a holder record that cannot be renamed into place may also be a directory of that name;
 // - one case gives the script its input from a FIFO whose writer is the proof alone, so that the
@@ -45,6 +46,10 @@
 // that moment. The settlement each case waits for is the one that counts for its run: the script's
 // gate's, over all four scopes, unless the script was gone and the guardian took the run over. Each
 // case also checks that the controller's choice (settlementOf in lab-suite.mjs) is that answer.
+//
+// G10 and G10s fail one read of the live remote script's start time by the guardian, after go and as
+// it starts: an unreadable script is not a gone one, so the guardian takes nothing over and the
+// record stays the script's.
 //
 // The registration cases (R) make one record of the holders' fail to be written or renamed into
 // place: the run is refused before anything of it starts, no go is ever written, and the locks go
@@ -79,7 +84,8 @@ function which(name) {
   if (!found.startsWith('/')) throw new Error(`no ${name} on this host`);
   return found;
 }
-const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run'), setsid: which('setsid'), perl: which('perl'), mv: which('mv')});
+const REAL = Object.freeze({systemctl: which('systemctl'), systemdRun: which('systemd-run'), setsid: which('setsid'), perl: which('perl'), mv: which('mv'),
+  cat: which('cat')});
 
 // Run ids handed out in order, or random.
 const RUN_IDS = (process.env.LAB_PROOF_RUN_IDS ?? '').split(',').filter(Boolean);
@@ -194,7 +200,16 @@ const MUTANTS = {
   // A guardian that is not ready, or whose registration failed, is left to run.
   'no-fence': {supervisor: [], script: [['  kill -KILL "$GPID" 2>/dev/null\n', '']]},
   // The guardian never takes the holder record over.
-  'no-takeover': {supervisor: [], script: [], guardian: [['  [ -z "$TOOK" ] || return 0\n  shell_alive && return 0', '  return 0']]},
+  'no-takeover': {supervisor: [], script: [], guardian: [['  [ -z "$TOOK" ] || return 0\n  case $(script_state) in', '  return 0\n  case $(script_state) in']]},
+  // The reviewed rule: a script whose start time cannot be read is gone, after go and as the guardian
+  // starts, and the guardian takes the run over.
+  'unknown-is-death': {
+    supervisor: [], script: [],
+    guardian: [['  echo unknown\n}', '  echo gone\n}'],
+      ['  for _ in 1 2 3 4 5 6 7 8 9 10; do\n', '  for _ in 1; do\n'],
+      [`fact '"phase":"left","reason":"cannot read the start time of the script that started it"'; exit 71`,
+        `fact '"phase":"left","reason":"the script was gone before the guardian started"'; leave 71`]],
+  },
   // Every gate's answer says it is the script's.
   'gate-misnamed': {supervisor: [['gate: options.gate, runId: options.runId', "gate: 'script', runId: options.runId"]], script: []},
   // The script goes on when a holder record could not be written, as the reviewed script did.
@@ -391,6 +406,32 @@ function unitStandIn(unit, body) {
 function guardianSetsid(body) {
   return `#!/bin/bash\nif [ "$2" = .lab/guardian.sh ]; then\n${body}\nfi\nexec '${REAL.setsid}' "$@"\n`;
 }
+// A stand-in for cat that fails one read of the remote script's /proc/<pid>/stat by the guardian
+// (not by its --verify), while <root>/script-read-fails exists, and records that it did in
+// <root>/script-read-failed. The remote script is the guardian's parent: its pid is the guardian's
+// argument after the run id. Every other cat is the real one.
+const scriptReadFails = (runId, root) => `#!/bin/bash
+if [ "$#" = 1 ] && [ -e '${root}/script-read-fails' ]; then
+  mapfile -d '' -t caller < "/proc/$PPID/cmdline" 2>/dev/null
+  if [ "\${caller[1]:-}" = .lab/guardian.sh ] && [ "\${caller[2]:-}" != --verify ] && [ "$1" = "/proc/\${caller[3]:-none}/stat" ] &&
+    rm -- '${root}/script-read-fails' 2>/dev/null; then
+    date +%s%N > '${root}/script-read-failed'
+    echo "cat: $1: cannot be read (proof)" >&2
+    exit 1
+  fi
+fi
+exec '${REAL.cat}' "$@"
+`;
+// A stand-in for systemctl whose `show` of the guardian's unit fails while <root>/guardian-lookup-fails
+// exists. Only the script's release gate asks for that unit: the guardian's proves the other three.
+const guardianLookupFails = (runId, root) => `#!/bin/bash
+for a in "$@"; do last=$a; done
+if [ -e '${root}/guardian-lookup-fails' ] && [ "\${2:-}" = show ] && [ "\${last:-}" = '${guardianUnitName(runId)}' ]; then
+  echo 'Failed to get properties: no answer for the guardian unit (proof)' >&2
+  exit 1
+fi
+exec '${REAL.systemctl}' "$@"
+`;
 // One process that waits, then becomes the real systemd-run: a launcher that is slow to start its scope.
 const slowLaunch = (seconds) => `exec '${REAL.perl}' -e 'select(undef, undef, undef, ${seconds}); exec { $ARGV[0] } @ARGV' '${REAL.systemdRun}' "$@"`;
 
@@ -710,7 +751,7 @@ async function assertSettlement(run, {lifecycle, gate}) {
   // The session delivers it too, a moment later than the evidence file may have it.
   for (const end = Date.now() + 5000; !run.facts.some((fact) => fact.t === 'settled' && fact.gate === gate) && Date.now() < end;) await sleep(50);
   assert.equal(typeof suite.settlementOf, 'function', 'the controller has no rule for which settlement counts');
-  const chosen = suite.settlementOf(run.facts);
+  const chosen = suite.settlementOf(run.facts, {runId: run.runId});
   assert.deepEqual([chosen.lifecycle, chosen.gate, chosen.settled?.at], [lifecycle, gate, answer.at],
     `the controller took ${JSON.stringify([chosen.lifecycle, chosen.gate, chosen.settled?.at])} as the run's settlement`);
 }
@@ -1465,6 +1506,85 @@ test('[G9] a guardian that starts only once the remote script is gone: it starts
     }
     assert.equal(existsSync(runRecord(run, 'guardian')), false, 'the late guardian wrote a readiness record');
     assert.equal(existsSync(runRecord(run, 'go')), false, 'the late guardian was told to go');
+    await assertNothingLeft(run);
+  } finally {
+    await run.cleanup();
+  }
+});
+
+const isTakeover = (fact) => fact.t === 'guardian' && fact.phase === 'takeover';
+// A takeover fact from the session or the evidence file, or null.
+const takeoverOf = (run) => run.facts.find(isTakeover) ?? evidenceOf(run).find(isTakeover) ?? null;
+// Waits until the stand-in cat has failed its one read of the remote script's start time.
+async function scriptReadFailed(run, timeoutMs = 10_000) {
+  for (const end = Date.now() + timeoutMs; !existsSync(join(run.root, 'script-read-failed'));) {
+    if (Date.now() > end) throw new Error('the guardian did not read the remote script\'s start time');
+    await sleep(50);
+  }
+}
+
+test('[G10] one failed read of the live remote script\'s start time after go: the guardian does not take the run over, the record stays the script\'s, and a session cut while only the script\'s gate is unresolved is not clean', GCASE, async (t) => {
+  const run = await startedTree({standIns: {cat: scriptReadFails, systemctl: guardianLookupFails}});
+  try {
+    const contenders = await contendBoth(run);
+    writeFileSync(join(run.root, 'script-read-fails'), '');
+    await scriptReadFailed(run);
+    // Past two more of the guardian's polls.
+    await sleep(2500);
+    const takeover = takeoverOf(run);
+    assert.equal(takeover, null, `the guardian took the run over while the script lives: ${JSON.stringify(takeover)}`);
+    assert.equal(run.exitedYet, null, 'the remote script is gone');
+    assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record does not name the live script');
+    t.diagnostic(`after the failed read: ${JSON.stringify(run.facts.filter((fact) => fact.t === 'guardian'))}`);
+    // The run ends. The guardian's gate settles its three scopes and the guardian leaves; the script's
+    // gate cannot ask systemd for the guardian's unit, so it stays unresolved.
+    writeFileSync(join(run.root, 'guardian-lookup-fails'), '');
+    run.write('{"end":true}\n');
+    await run.fact((fact) => fact.t === 'settled' && fact.gate === 'guardian', 30_000);
+    for (const end = Date.now() + 15_000; alive(run.guardian.pid);) {
+      if (Date.now() > end) throw new Error('the guardian did not leave after its gate settled');
+      await sleep(50);
+    }
+    await run.fact((fact) => fact.t === 'unsettled' && fact.gate === 'script', 15_000);
+    // The session cut here, as a transport lost now would leave it.
+    const cut = [...run.facts];
+    const judged = suite.aggregate([{name: 'w', facts: cut, dispatched: [], sshCode: 255}], {runId: run.runId}).supervision.workers.w;
+    t.diagnostic(`the session cut while the script's gate is unresolved: ${JSON.stringify(judged)}`);
+    assert.equal(cut.some(isTakeover), false, 'the cut session holds a takeover');
+    assert.notEqual(judged.state, 'clean', 'a session cut while the script\'s gate is unresolved was judged clean');
+    assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record does not name the script, the last holder');
+    assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the script\'s gate is unresolved');
+    for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the script\'s gate is unresolved');
+    assert.equal(run.exitedYet, null, 'the script left before its gate settled');
+    // The lookup answers again: the script's gate settles all four scopes, then the locks go.
+    unlinkSync(join(run.root, 'guardian-lookup-fails'));
+    const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+    assert.equal(exit.code, 0, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+    await assertContendersAfterSettle(run, contenders, {gate: 'script'});
+    await assertSettlement(run, {lifecycle: 'normal', gate: 'script'});
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
+test('[G10s] one failed read of the remote script\'s start time as the guardian starts: the guardian neither takes the run over nor touches the record, and the run goes on', GCASE, async () => {
+  const run = await startRun({standIns: {cat: scriptReadFails}, prepare: ({root}) => writeFileSync(join(root, 'script-read-fails'), '')});
+  try {
+    await scriptReadFailed(run, 20_000);
+    const first = await run.fact((fact) => fact.t === 'guardian' && ['go', 'left'].includes(fact.phase), 20_000);
+    // Past anything the guardian does next.
+    await sleep(1500);
+    const takeover = takeoverOf(run);
+    assert.equal(takeover, null, `the guardian took the run over as it started, while the script lives: ${JSON.stringify(takeover)}`);
+    assert.equal(holderRecord(run)?.pid, run.bash.pid, 'the holder record does not name the live script');
+    assert.equal(first.phase, 'go', `the guardian left: ${first.reason}`);
+    await run.fact((fact) => fact.t === 'tree', 15_000);
+    run.write('{"end":true}\n');
+    const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+    assert.equal(exit.code, 0, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+    await assertSettlement(run, {lifecycle: 'normal', gate: 'script'});
     await assertNothingLeft(run);
   } finally {
     await run.cleanup();
