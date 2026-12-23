@@ -223,11 +223,17 @@ launches nothing, reads no input, and runs with the thermal reader's limits (50%
 tasks). It starts with nothing of the run's environment but `PATH`, `HOME`, `USER`, `LOGNAME`,
 `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, those of them the script has (`env -i`; bead
 `lagrange-images-meh4`): no shell option, startup file, exported function or node option of the run
-reaches it, its record reader or its gate. The script itself begins by removing from what it starts
-the bash startup state it inherited: `SHELLOPTS` and `BASHOPTS` are no longer exported, `BASH_ENV`
-and `ENV` are unset, and every function it inherited is removed. The rest of the run's environment
-(`NODE_OPTIONS` among it) stays the run's. The script's own shell keeps the options it took; if they
-end it early, the keeper covers that as it covers any death of the script. The guardian, `scripts/lab-guardian.sh`, in `lab-images-<run id>-guardian.scope` and its own
+reaches it, its record reader or its gate. The script itself begins by setting its own shell
+options, whatever it took from its environment or a startup file: those of a plain non-interactive
+bash and `nounset` on, every other `set -o` option off (`errexit` among them, which would end it at a
+wait or a kill that answers non-zero, with its gate unsettled), and each `shopt` option that changes
+what its own words mean off. Turning `posix` off also unsets `POSIXLY_CORRECT`. It then removes from
+what it starts the bash startup state it inherited: `SHELLOPTS` and `BASHOPTS` are no longer
+exported, `BASH_ENV` and `ENV` are unset, and every function it inherited is removed by its name, read
+as a whole line without globbing, whatever `IFS` was. It proves all of this (no function left, none of
+that state in its environment, `IFS` unset, its options as set) or refuses the run before it takes a
+lock (exit 70). The rest of the run's environment (`NODE_OPTIONS` among it) stays the run's. Code that
+a startup file runs in the script's own shell before its first line is outside what this guards. The guardian, `scripts/lab-guardian.sh`, in `lab-images-<run id>-guardian.scope` and its own
 session, only launches: it is started with both locks closed, so neither it nor the supervisor nor the
 tree holds one. The script first reads its own start time (a read it cannot complete refuses the run,
 exit 70), then takes the run's in-flight lock, `.lab/runs/<run id>.inflight`, on its descriptor 7
@@ -401,7 +407,10 @@ cannot read (also with `QUOTING_STYLE=shell-always` in the run's environment), t
 that is in other capitals (with `BASHOPTS=nocasematch`), a library preloaded into the run (built with
 the host's C compiler) that makes every lookup of a go record that is there fail with `EIO`, release
 records that are not the script's (one with a NUL byte inside its text, and one in other capitals with
-`BASHOPTS=nocasematch`, among them), an `mv`
+`BASHOPTS=nocasematch`, among them), a run environment that carries bash startup state
+(`SHELLOPTS=errexit`, also with a keeper that dies or is killed and a run scope it cannot read, a
+`BASH_ENV` file, exported functions, a function a startup file made read-only) or a `NODE_OPTIONS`
+hook, an `mv`
 that pauses one rename of the script's records
 until the script is dead, and an `mv` that cannot rename a record into place,
 read-only files where a record is first written, a FIFO as the session's input whose writer outlives

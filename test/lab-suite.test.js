@@ -247,9 +247,13 @@ test('the worker program is valid bash, holds the machine and then the checkout,
   // the run's environment but its allow-list (bead lagrange-images-meh4).
   assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-keeper\.scope" -p CPUQuota=50% -p MemoryMax=256M -p TasksMax=32 -- env -i \$\{PATH\+"PATH=\$PATH"\} \$\{HOME\+"HOME=\$HOME"\} \$\{USER\+"USER=\$USER"\} \$\{LOGNAME\+"LOGNAME=\$LOGNAME"\} \$\{XDG_RUNTIME_DIR\+"XDG_RUNTIME_DIR=\$XDG_RUNTIME_DIR"\} \$\{DBUS_SESSION_BUS_ADDRESS\+"DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS"\} setsid bash \.lab\/guardian\.sh --keep "\$RUN" \$\$ "\$SSTART" "\$NODE" <\/dev\/null 7>&- &\nKPID=\$!\n/);
   assert.equal((script.match(/ -- env -i /g) ?? []).length, 1, 'only the keeper is started with env -i');
-  // Before anything else: nothing the script starts takes the bash startup state it inherited.
-  assert.ok(script.startsWith('set -u\n') && script.indexOf('\nexport -n SHELLOPTS BASHOPTS\nunset BASH_ENV ENV\nfor _f in $(compgen -A function); do unset -f "$_f"; done\nunset _f\nDIR=') > 0,
-    'the script begins by removing the bash startup state it inherited from what it starts');
+  // Before anything else: the script sets its own options, removes the bash startup state it
+  // inherited from what it starts, and proves both or refuses the run (70) before it takes a lock.
+  const firstCommand = script.split('\n').find((line) => line && !line.startsWith('#'));
+  assert.match(firstCommand, /^set (\+o [a-z-]+ )+(-o [a-z-]+ ?)+$/, 'the script\'s first command is not the setting of its own options');
+  const refusal = script.indexOf('{"t":"error","reason":"cannot clear the bash startup state it inherited"}\'; exit 70; }\n');
+  assert.ok(refusal > 0 && refusal < script.indexOf('\nDIR=') && script.indexOf('\nDIR=') < script.indexOf('flock -w'),
+    'the script does not prove its startup state, or refuse, before it takes a lock');
   assert.equal((script.match(/7>&-/g) ?? []).length, 1, 'only the keeper is started without the in-flight lock');
   assert.deepEqual({...KEEPER_LIMITS}, {cpuQuotaPercent: 50, memoryMax: '256M', tasksMax: 32});
   assert.match(script, /\nkeeper_ready\(\) \{ KPROOF=\$\(bash \.lab\/guardian\.sh --verify keeper "\$RUN" "\$KPID" "\$LAB_LOCK_DIR\/machine\.lock" "\$DIR\/\.lab\/lock" \$\$ "\$SSTART" <\/dev\/null 2>&1\); \}\n/);
@@ -636,15 +640,19 @@ test('[RC6] the keeper takes the reader\'s answer only when it is exactly `whole
   });
 });
 
-// meh4: what the remote script starts, as it starts it, from an environment that carries bash startup
-// state and a node option. The script's own beginning, up to its first line of work, then two children,
-// each a plain command as the script's launches of its holders are (the subshell of a command
-// substitution would drop errexit by itself): one started as the script starts the guardian and the
-// holders' checks, and one started as it starts the keeper (the rendered launch up to `setsid`). Each
-// child writes what it took: errexit, nocasematch, its functions, whether the startup file ran, and the
-// names in its environment as it was started. The same children without the script's beginning show
-// that each of these reaches a child.
-test('[RE1] nothing the remote script starts takes the bash startup state it inherited, and the release keeper starts with nothing of the run\'s environment but its allow-list: no option, startup file, function or node option of the run reaches it', () => {
+// meh4: the remote script's own beginning, up to its first line of work, run from an environment that
+// carries bash startup state, then what it starts, each a plain command as the script's launches of its
+// holders are (the subshell of a command substitution would drop errexit by itself): one started as the
+// script starts the guardian and the holders' checks, and one started as it starts the keeper (the
+// rendered launch up to `setsid`). Each child writes what it took: errexit, nocasematch, its functions,
+// whether the startup file ran, and the names in its environment as it was started. `self`, run in the
+// script's own shell after its beginning, writes its SHELLOPTS, BASHOPTS, functions and IFS. A case
+// runs the same children without the script's beginning first, to show that its startup state does
+// reach a child. Every shell here is started by `shell`, its input /dev/null: a `bash -c` whose input
+// is a socket (as node's pipes are) and whose shell level is below 2 (these environments carry no
+// SHLVL) takes itself for one started by rshd or sshd, and reads ~/.bashrc in place of BASH_ENV, so
+// that a startup file would never run in the script's own shell. RE2 and RE3 show it does.
+function withStartupProbe(body) {
   const script = renderRemoteScript(REMOTE);
   const beginning = script.slice(0, script.indexOf('\nDIR=') + 1);
   const keeperLine = script.split('\n').find((line) => line.includes('--unit="lab-images-$RUN-keeper.scope"'));
@@ -653,47 +661,97 @@ test('[RE1] nothing the remote script starts takes the bash startup state it inh
   const launch = to > from ? keeperLine.slice(from, to) : '';
   const dir = mkdtempSync(join(tmpdir(), 'lab-startup-'));
   try {
-    const startup = join(dir, 'startup.sh');
-    writeFileSync(startup, 'RAN_STARTUP=yes\n');
-    // The child's errexit, nocasematch, functions, whether the startup file ran, and the names of the
-    // environment it was started with (an exported function's body may span lines: its first is a name).
+    const out = (name) => join(dir, `${name}.out`);
+    // An exported function's body may span lines: the first line of each environment entry is a name.
     const probe = join(dir, 'probe.sh');
     writeFileSync(probe, `printf '%s|%s|%s|%s|%s\\n' "\${-//[^e]/}" "$(shopt -q nocasematch && echo nocasematch)" "$(declare -F | tr '\\n' ,)" "\${RAN_STARTUP:-}" "$(tr '\\0' '\\n' < /proc/$$/environ | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_%]*\\)=.*/\\1/p' | sort | tr '\\n' ,)"\n`);
-    const guardianOut = join(dir, 'guardian');
-    const keeperOut = join(dir, 'keeper');
-    const children = `bash '${probe}' > '${guardianOut}'\n${launch} bash '${probe}' > '${keeperOut}'\n`;
+    const self = `printf '%s|%s|%s|%s\\n' "$SHELLOPTS" "$BASHOPTS" "$(declare -F | tr '\\n' ,)" "\${IFS-unset}" > '${out('script')}'\n`;
+    const children = `bash '${probe}' > '${out('guardian')}'\n${launch} bash '${probe}' > '${out('keeper')}'\n`;
+    const names = ['script', 'guardian', 'keeper', 'after'];
+    const shell = (text, env) => spawnSync('bash', ['-c', text], {encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe']});
     const run = (text, env) => {
-      rmSync(guardianOut, {force: true});
-      rmSync(keeperOut, {force: true});
-      const result = spawnSync('bash', ['-c', text], {encoding: 'utf8', env});
-      const read = (path) => { try { return readFileSync(path, 'utf8').trim().split('|'); } catch { return null; } };
-      return {status: result.status, stderr: result.stderr, guardian: read(guardianOut), keeper: read(keeperOut)};
+      for (const name of names) rmSync(out(name), {force: true});
+      const result = shell(text, env);
+      const read = (name) => { try { return readFileSync(out(name), 'utf8').trim().split('|'); } catch { return null; } };
+      return {status: result.status, stdout: result.stdout, stderr: result.stderr, ...Object.fromEntries(names.map((name) => [name, read(name)]))};
     };
-    const allowed = ['PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'];
-    const env = {PATH: process.env.PATH, HOME: '/home/proof', USER: 'proof', LOGNAME: 'proof', XDG_RUNTIME_DIR: '/run/user/proof', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/proof/bus',
-      SHELLOPTS: 'errexit', BASHOPTS: 'nocasematch', BASH_ENV: startup, ENV: startup, 'BASH_FUNC_hostile%%': '() { :; }', NODE_OPTIONS: '--max-old-space-size=64', LAB_RUN_VALUE: 'kept'};
-    // [errexit, nocasematch, functions, startup file, environment names]
-    const bare = run(children, env);
-    assert.equal(bare.status, 0, `the children did not run: ${bare.stderr}`);
-    assert.deepEqual(bare.guardian?.slice(0, 4), ['e', 'nocasematch', 'declare -fx hostile,', 'yes'],
-      `a child started without the script's beginning did not take the bash startup state, so the probe shows nothing: ${JSON.stringify(bare.guardian)}`);
-    const said = run(`${beginning}${children}`, env);
-    assert.equal(said.status, 0, `the script's beginning did not run through: ${said.stderr}`);
-    const [gErr, gCase, gFunctions, gStartup, gNames] = said.guardian ?? [];
-    assert.deepEqual([gErr, gCase, gFunctions, gStartup], ['', '', '', ''], `what the script starts took the script's bash startup state: ${JSON.stringify(said.guardian)}`);
-    const guardianNames = gNames.split(',').filter(Boolean);
-    for (const name of ['SHELLOPTS', 'BASHOPTS', 'BASH_ENV', 'ENV', 'BASH_FUNC_hostile%%']) assert.ok(!guardianNames.includes(name), `what the script starts was given ${name}`);
-    for (const name of ['NODE_OPTIONS', 'LAB_RUN_VALUE', ...allowed]) assert.ok(guardianNames.includes(name), `the run's own ${name} did not stay the run's`);
-    const [kErr, kCase, kFunctions, kStartup, kNames] = said.keeper ?? [];
-    assert.deepEqual([kErr, kCase, kFunctions, kStartup], ['', '', '', ''], `the keeper took the run's bash startup state: ${JSON.stringify(said.keeper)}`);
-    assert.deepEqual(kNames.split(',').filter(Boolean), [...allowed].sort(), 'the keeper was started with something of the run\'s environment beyond its allow-list');
-    // Only the names that are set: a name the script does not have is not given to the keeper empty.
-    const sparse = run(`${beginning}${children}`, {PATH: process.env.PATH, HOME: '/home/proof', NODE_OPTIONS: '--max-old-space-size=64'});
-    assert.equal(sparse.keeper?.[4], 'HOME,PATH,', `the keeper of a script with only PATH and HOME: ${JSON.stringify(sparse)}`);
+    return body({beginning, self, children, run, shell, dir, out});
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }
-});
+}
+const KEEPER_ALLOWED = ['PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'];
+const SCRIPT_SHELLOPTS = 'braceexpand:hashall:interactive-comments:nounset';
+
+test('[RE1] the remote script sets its own shell options before anything else, nothing it starts takes the bash startup state it inherited, and the release keeper starts with nothing of the run\'s environment but its allow-list: no option, startup file, function or node option of the run reaches it', () => withStartupProbe(({beginning, self, children, run, dir}) => {
+  const startup = join(dir, 'startup.sh');
+  writeFileSync(startup, 'RAN_STARTUP=yes\n');
+  const inherited = ['nocasematch', 'failglob', 'nullglob', 'extglob', 'lastpipe', 'expand_aliases'];
+  const env = {PATH: process.env.PATH, HOME: '/home/proof', USER: 'proof', LOGNAME: 'proof', XDG_RUNTIME_DIR: '/run/user/proof', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/proof/bus',
+    SHELLOPTS: 'errexit:noclobber:pipefail', BASHOPTS: inherited.join(':'), BASH_ENV: startup, ENV: startup, 'BASH_FUNC_hostile%%': '() { :; }',
+    NODE_OPTIONS: '--max-old-space-size=64', LAB_RUN_VALUE: 'kept'};
+  // [errexit, nocasematch, functions, startup file, environment names]
+  const bare = run(children, env);
+  assert.equal(bare.status, 0, `the children did not run: ${bare.stderr}`);
+  assert.deepEqual(bare.guardian?.slice(0, 4), ['e', 'nocasematch', 'declare -fx hostile,', 'yes'],
+    `a child started without the script's beginning did not take the bash startup state, so the probe shows nothing: ${JSON.stringify(bare.guardian)}`);
+  const said = run(`${beginning}${self}${children}`, env);
+  assert.equal(said.status, 0, `the script's beginning did not run through: ${said.stdout} ${said.stderr}`);
+  // [SHELLOPTS, BASHOPTS, functions, IFS] of the script's own shell
+  const [options, shopts = '', functions, ifs] = said.script ?? [];
+  assert.equal(options, SCRIPT_SHELLOPTS, `the script's own shell kept options it inherited: ${JSON.stringify(said.script)}`);
+  assert.deepEqual(inherited.filter((name) => shopts.split(':').includes(name)), [], `the script's own shell kept shell options it inherited: ${shopts}`);
+  assert.deepEqual([functions, ifs], ['', 'unset'], `the script's own shell kept a function, or IFS: ${JSON.stringify(said.script)}`);
+  const [gErr, gCase, gFunctions, gStartup, gNames] = said.guardian ?? [];
+  assert.deepEqual([gErr, gCase, gFunctions, gStartup], ['', '', '', ''], `what the script starts took the script's bash startup state: ${JSON.stringify(said.guardian)}`);
+  const guardianNames = gNames.split(',').filter(Boolean);
+  for (const name of ['SHELLOPTS', 'BASHOPTS', 'BASH_ENV', 'ENV', 'BASH_FUNC_hostile%%']) assert.ok(!guardianNames.includes(name), `what the script starts was given ${name}`);
+  for (const name of ['NODE_OPTIONS', 'LAB_RUN_VALUE', ...KEEPER_ALLOWED]) assert.ok(guardianNames.includes(name), `the run's own ${name} did not stay the run's`);
+  const [kErr, kCase, kFunctions, kStartup, kNames] = said.keeper ?? [];
+  assert.deepEqual([kErr, kCase, kFunctions, kStartup], ['', '', '', ''], `the keeper took the run's bash startup state: ${JSON.stringify(said.keeper)}`);
+  assert.deepEqual(kNames.split(',').filter(Boolean), [...KEEPER_ALLOWED].sort(), 'the keeper was started with something of the run\'s environment beyond its allow-list');
+  // A plain, sparse environment: the beginning runs through, and only the names that are set go to the
+  // keeper (a name the script does not have is not given to the keeper empty).
+  const sparse = run(`${beginning}${self}${children}`, {PATH: process.env.PATH, HOME: '/home/proof', NODE_OPTIONS: '--max-old-space-size=64'});
+  assert.deepEqual([sparse.status, sparse.script?.[0]], [0, SCRIPT_SHELLOPTS], `the script's beginning in a sparse environment: ${JSON.stringify(sparse)}`);
+  assert.equal(sparse.keeper?.[4], 'HOME,PATH,', `the keeper of a script with only PATH and HOME: ${JSON.stringify(sparse)}`);
+}));
+
+// The review of f06d2a3 and c035d81 (P2): a startup file that sets IFS=:, with the two exported
+// functions of lab case L5c. Split on that IFS, the names `compgen` writes one to a line would be one
+// word, and neither function would be removed: both would reach --start, --verify and the guardian.
+test('[RE2] a startup file that sets IFS=:, with two exported functions in the run\'s environment: the script still removes each by its name, and nothing it starts takes either or the startup file', () => withStartupProbe(({beginning, self, children, run, dir}) => {
+  const startup = join(dir, 'startup.sh');
+  writeFileSync(startup, 'IFS=:\nRAN_STARTUP=yes\n');
+  const env = {PATH: process.env.PATH, HOME: '/home/proof', BASH_ENV: startup,
+    'BASH_FUNC_read%%': '() { builtin read "$@"; }', 'BASH_FUNC_cat%%': '() { command cat "$@"; }'};
+  const bare = run(`${self}${children}`, env);
+  assert.equal(bare.status, 0, `the children did not run: ${bare.stderr}`);
+  assert.deepEqual(bare.script?.slice(2), ['declare -fx cat,declare -fx read,', ':'],
+    `the script's own shell, without its beginning, did not take both functions and the startup file's IFS: ${JSON.stringify(bare.script)}`);
+  assert.deepEqual(bare.guardian?.slice(2, 4), ['declare -fx cat,declare -fx read,', 'yes'],
+    `a child started without the script's beginning did not take both functions and the startup file: ${JSON.stringify(bare.guardian)}`);
+  const said = run(`${beginning}${self}${children}`, env);
+  assert.equal(said.status, 0, `the script's beginning did not run through: ${said.stdout} ${said.stderr}`);
+  for (const [who, child] of [['what the script starts', said.guardian], ['the keeper', said.keeper]]) {
+    assert.deepEqual(child?.slice(2, 4), ['', ''], `${who} took the run's exported functions or its startup file: ${JSON.stringify(child)}`);
+  }
+  assert.deepEqual(said.script?.slice(2), ['', 'unset'], `the script's own shell kept a function, or the startup file's IFS: ${JSON.stringify(said.script)}`);
+}));
+
+// Startup state the script cannot remove: a function its startup file made read-only. The script
+// refuses the run (70) before its first line of work, and so before it takes a lock.
+test('[RE3] a function the script cannot remove (made read-only by its startup file): the script refuses the run before its first line of work, and so before it takes a lock', () => withStartupProbe(({beginning, run, shell, dir, out}) => {
+  const startup = join(dir, 'startup.sh');
+  writeFileSync(startup, 'readonly -f kept\n');
+  const env = {PATH: process.env.PATH, HOME: '/home/proof', BASH_ENV: startup, 'BASH_FUNC_kept%%': '() { :; }'};
+  const plain = shell('unset -f kept 2>/dev/null; declare -F', env);
+  assert.match(plain.stdout, /^declare -frx kept$/m, `the startup file did not keep the function from being removed: ${JSON.stringify(plain.stdout)}`);
+  const said = run(`${beginning}printf 'went on\\n' > '${out('after')}'\n`, env);
+  assert.equal(said.after, null, 'the script went on with a function it could not remove');
+  assert.equal(said.status, 70, `the script's exit: ${said.status}; ${said.stderr}`);
+  assert.equal(said.stdout, 'LAB {"t":"error","reason":"cannot clear the bash startup state it inherited"}\n');
+}));
 
 // The keeper's comparisons on what a record says (meh4 keeps nocasematch from reaching the keeper; these
 // stay byte for byte all the same): the live and the post-death release readings and the go reading,

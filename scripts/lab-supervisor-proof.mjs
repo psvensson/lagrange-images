@@ -40,9 +40,13 @@
 // The proof judges a scope by its own reading: systemd's answer for the unit and the cgroup's
 // `cgroup.events`. A cgroup it cannot read counts as populated. Every process that carries the
 // case's token in its environment must be gone, whatever the scopes say, and so must every process of
-// the keeper's scope and the keeper its readiness record names: the keeper starts with nothing of the
-// run's environment but its allow-list, the token not among it (meh4). Every case that started the tree
-// ends by checking the keeper's environment, as it was while the keeper ran, against that allow-list.
+// the keeper's scope, every launch of a keeper one of the proof's stand-ins recorded, and the keeper
+// its readiness record names: the keeper starts with nothing of the run's environment but its
+// allow-list, the token not among it (meh4). The proof's cleanup signals only what it established as
+// the case's own, never a process for a record alone, which may name any process (gm2a; C1, and C2 its
+// control). Each case that read the keeper's environment while the keeper ran (those that start the
+// tree through startedTree, and L1 and L1f) ends by checking it against that allow-list; the cases that
+// start a tree otherwise (L3go, A4, A5) do not read it.
 //
 // The holder cases (G, K, H1, D) kill a holder of the locks, the remote script or the keeper, or the
 // guardian, and check with two independent contenders, one blocked in flock on each lock from before
@@ -80,11 +84,17 @@
 // record reader or its gate, and no bash the script starts takes the bash startup state the script
 // inherited (L5a-L5d); nocasematch in the run's environment (L2h, L4d, L4e, and through BASH_ENV
 // L4f) and QUOTING_STYLE (L2f) therefore no longer reach the keeper, and the comparisons it makes are
-// judged on their own by the unit cases (RC7).
+// judged on their own by the unit cases (RC7). The script sets its own shell options before anything
+// else (the review of f06d2a3 and c035d81): with SHELLOPTS=errexit in the run's environment, a script
+// whose guardian leaves with 77 still waits for its own gate and releases the run (S16e, the keeper
+// alive), or reports the keeper lost with 79 (K1e, the keeper killed), and one whose keeper dies as it
+// starts still refuses the run through its gate (K0i). The unit cases RE1-RE3 judge its removal of the
+// bash startup state, by name and whatever IFS was, and its refusal when it cannot prove that removal.
 //
 // The registration cases (R) make one record of the holders' fail to be written or renamed into
-// place, or the script's own start time unreadable: the run is refused before anything of it starts,
-// no go is ever written, and the locks go only as the gate allows.
+// place, the script's own start time unreadable, or the bash startup state it inherited impossible to
+// remove (R9: refused before it takes a lock): the run is refused before anything of it starts, no go
+// is ever written, and the locks go only as the gate allows.
 //
 // Run ids: random, or taken in order from LAB_PROOF_RUN_IDS (comma-separated, 12 hex digits each)
 // when a containment wrapper must register each unit before it is launched.
@@ -132,6 +142,45 @@ function nextRunId() {
 const NO_GATE = {
   script: [['    "$NODE" .lab/supervisor.mjs --settle', '    true || "$NODE" .lab/supervisor.mjs --settle']],
   guardian: [['    "$NODE" .lab/supervisor.mjs --settle --gate keeper', '    true || "$NODE" .lab/supervisor.mjs --settle --gate keeper']],
+};
+
+// meh4: the parts of the remote script's beginning that its mutants change, as the rendered script has
+// them (`script`, which the lab cases judge) and as its template in lab-suite.mjs has them (`template`,
+// which the unit cases judge, through the selftest's fixture). Each mutant changes both alike.
+const SCRIPT_SHOPT_PATTERN = '*:dotglob:*|*:expand_aliases:*|*:extdebug:*|*:extglob:*|*:failglob:*|*:globstar:*|*:inherit_errexit:*|*:lastpipe:*|*:nocaseglob:*|*:nocasematch:*|*:nullglob:*|*:xpg_echo:*';
+const PROLOGUE = {
+  // The script's own options.
+  options: {
+    script: 'set +o allexport +o emacs +o errexit +o errtrace +o functrace +o histexpand +o history +o ignoreeof +o keyword +o monitor +o noclobber +o noglob +o nolog +o notify +o onecmd +o physical +o pipefail +o posix +o privileged +o verbose +o vi +o xtrace -o braceexpand -o hashall -o interactive-comments -o nounset\n' +
+      'shopt -u dotglob expand_aliases extdebug extglob failglob globstar inherit_errexit lastpipe nocaseglob nocasematch nullglob xpg_echo\n',
+    template: "set ${scriptOptions}\nshopt -u ${SCRIPT_SHOPT_OFF.join(' ')}\n",
+  },
+  // The removal of each function by its name, as a whole line, without globbing.
+  removal: {
+    script: "set -f\nIFS=$'\\n'\nfor _f in $(compgen -A function); do unset -f -- \"$_f\"; done\nset +f\nunset IFS _f\n",
+    template: "set -f\nIFS=$'\\\\n'\nfor _f in $(compgen -A function); do unset -f -- \"$_f\"; done\nset +f\nunset IFS _f\n",
+  },
+  exports: 'export -n SHELLOPTS BASHOPTS\nunset BASH_ENV ENV\n',
+  // The proof that no function, none of the startup state in the environment and no IFS is left.
+  state: {
+    script: '[ -z "$(declare -F)" ] && [ -z "${BASH_ENV+x}${ENV+x}${IFS+x}" ] && [ "${SHELLOPTS@a}${BASHOPTS@a}" = rr ] ',
+    template: '[ -z "$(declare -F)" ] && [ -z "\\${BASH_ENV+x}\\${ENV+x}\\${IFS+x}" ] && [ "\\${SHELLOPTS@a}\\${BASHOPTS@a}" = rr ] ',
+  },
+  // Of it, the proof that no function and no IFS is left.
+  names: {
+    script: ['[ -z "$(declare -F)" ] && [ -z "${BASH_ENV+x}${ENV+x}${IFS+x}" ]', '[ -z "${BASH_ENV+x}${ENV+x}" ]'],
+    template: ['[ -z "$(declare -F)" ] && [ -z "\\${BASH_ENV+x}\\${ENV+x}\\${IFS+x}" ]', '[ -z "\\${BASH_ENV+x}\\${ENV+x}" ]'],
+  },
+  // The proof of the script's own options.
+  inForce: {
+    script: `&&\n  [ "$SHELLOPTS" = braceexpand:hashall:interactive-comments:nounset ] && case :$BASHOPTS: in ${SCRIPT_SHOPT_PATTERN}) false ;; esac `,
+    template: "&&\n  [ \"$SHELLOPTS\" = ${SCRIPT_OPTIONS_ON.join(':')} ] && case :$BASHOPTS: in ${scriptShoptPattern}) false ;; esac ",
+  },
+  // The refusal when it cannot prove them.
+  refusal: {
+    script: '||\n  { printf \'LAB %s\\n\' \'{"t":"error","reason":"cannot clear the bash startup state it inherited"}\'; exit 70; }\n',
+    template: '||\n  { printf \'LAB %s\\\\n\' \'{"t":"error","reason":"cannot clear the bash startup state it inherited"}\'; exit 70; }\n',
+  },
 };
 
 // Broken supervisors, each of which some case must catch. A mutant names exact text, which must
@@ -353,10 +402,33 @@ const MUTANTS = {
   },
   // meh4. The keeper is started with the whole of the run's environment, not its allow-list alone.
   'keeper-inherits-environment': {supervisor: [], script: [[' -- env -i ', ' -- env ']], guardian: []},
-  // meh4. What the script starts takes the bash startup state the script inherited.
+  // meh4. What the script starts takes the bash startup state the script inherited: none of it is
+  // removed, and its absence is not proven.
   'script-keeps-startup-state': {
     supervisor: [], guardian: [],
-    script: [['export -n SHELLOPTS BASHOPTS\nunset BASH_ENV ENV\nfor _f in $(compgen -A function); do unset -f "$_f"; done\nunset _f\n', '']],
+    script: [[PROLOGUE.removal.script + PROLOGUE.exports, ''], [`${PROLOGUE.state.script}&&\n  `, '']],
+    template: [[PROLOGUE.removal.template + PROLOGUE.exports, ''], [`${PROLOGUE.state.template}&&\n  `, '']],
+  },
+  // meh4 (the review of f06d2a3 and c035d81, P1). The script's own shell keeps the options it inherited:
+  // it sets nounset alone, as f06d2a3 did, and proves none of its options.
+  'script-keeps-own-options': {
+    supervisor: [], guardian: [],
+    script: [[PROLOGUE.options.script, 'set -u\n'], [PROLOGUE.inForce.script, '']],
+    template: [[PROLOGUE.options.template, 'set -u\n'], [PROLOGUE.inForce.template, '']],
+  },
+  // meh4 (the review, P2). Functions are removed by the words of compgen's answer, split on the IFS the
+  // script took and globbed, as f06d2a3 did (IFS is unset after, as now), and no function left is
+  // proven absent.
+  'startup-removal-by-words': {
+    supervisor: [], guardian: [],
+    script: [[PROLOGUE.removal.script, 'for _f in $(compgen -A function); do unset -f "$_f"; done\nunset IFS _f\n'], PROLOGUE.names.script],
+    template: [[PROLOGUE.removal.template, 'for _f in $(compgen -A function); do unset -f "$_f"; done\nunset IFS _f\n'], PROLOGUE.names.template],
+  },
+  // meh4 (the review, P2). Nothing is proven: the script goes on with whatever it could not remove.
+  'startup-removal-unchecked': {
+    supervisor: [], guardian: [],
+    script: [[PROLOGUE.state.script + PROLOGUE.inForce.script + PROLOGUE.refusal.script, '']],
+    template: [[PROLOGUE.state.template + PROLOGUE.inForce.template + PROLOGUE.refusal.template, '']],
   },
   // Readiness asks nothing of the in-flight lock.
   'no-inflight-verify': {
@@ -474,16 +546,37 @@ function startTimeOf(pid) {
   const fields = safeRead(`/proc/${pid}/stat`).replace(/^.*\) /s, '').split(' ');
   return fields.length > 19 ? fields[19] : null;
 }
-// Every live process of the run: each that carries the token, and each of the keeper's scope with the
-// keeper its readiness record names, which start with nothing of the run's environment but the
-// keeper's allow-list (meh4).
-function runProcesses(run) {
+// The live processes the proof may signal for a case: only those whose membership of the case the
+// proof established itself (bead lagrange-images-gm2a). Each that carries the case's token; each in the
+// keeper's scope, by a cgroup that systemd or the keeper's record names, when that path can be the
+// keeper unit's own (the gate's rule), the unit's name carrying the case's run id; and each whose launch
+// one of the proof's own stand-ins recorded (<root>/launches: pid and start time), while it still has
+// that start time. The keeper starts with nothing of the run's environment but its allow-list, the
+// token not among it (meh4). A readiness record's pid alone makes no process a target: a record may
+// name any process. (The selftest's proof mutant cleanup-by-record adds that pid back, as f06d2a3 had
+// it: C1 must go red.)
+function cleanupTargets(run) {
   const found = new Set(tokenProcesses(run.token));
   const unit = keeperUnitName(run.runId);
-  const keeper = keeperOf(run);
-  for (const path of [unitState(unit).controlGroup, keeper?.cgroup].filter((path) => path && cgroupPathOf(unit, path))) {
+  for (const path of [unitState(unit).controlGroup, keeperOf(run)?.cgroup].filter((path) => path && cgroupPathOf(unit, path))) {
     for (const pid of safeRead(join(CGROUP_ROOT, path, 'cgroup.procs')).trim().split('\n').filter(Boolean).map(Number)) if (alive(pid)) found.add(pid);
   }
+  for (const line of safeRead(join(run.root, 'launches')).split('\n')) {
+    const [pid, start] = line.split(' ');
+    if (/^\d+$/.test(pid ?? '') && start && alive(Number(pid)) && startTimeOf(Number(pid)) === start) found.add(Number(pid));
+  }
+  return [...found].sort((a, b) => a - b);
+}
+// Signals each of the case's targets, through `signal`: the cleanup's SIGKILL, or a case's spy.
+function signalTargets(run, signal = (pid) => { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }) {
+  for (const pid of cleanupTargets(run)) signal(pid);
+}
+// Every live process of the run that a case must find gone: each target, and also the process the
+// keeper's readiness record names, while it has the start time recorded, so that a keeper that
+// survives is seen wherever it runs. Seen, not signalled.
+function runProcesses(run) {
+  const found = new Set(cleanupTargets(run));
+  const keeper = keeperOf(run);
   if (keeper && alive(keeper.pid) && startTimeOf(keeper.pid) === keeper.start) found.add(keeper.pid);
   return [...found].sort((a, b) => a - b);
 }
@@ -576,8 +669,11 @@ function unitStandIn(unit, body) {
 function guardianSetsid(body) {
   return `#!/bin/bash\nif [ "$2" = .lab/guardian.sh ] && [ "$3" != --keep ]; then\n${body}\nfi\nexec '${REAL.setsid}' "$@"\n`;
 }
+// The keeper's stand-in first records its launch, its pid and start time, which the keeper keeps
+// through each exec: the proof's own evidence that the process is the case's (gm2a).
+const recordLaunch = (root) => `printf '%s %s\\n' "$$" "$(cut -d' ' -f22 /proc/$$/stat)" >> '${root}/launches'`;
 function keeperSetsid(body) {
-  return `#!/bin/bash\nif [ "$2" = .lab/guardian.sh ] && [ "$3" = --keep ]; then\n${body}\nfi\nexec '${REAL.setsid}' "$@"\n`;
+  return (runId, root) => `#!/bin/bash\nif [ "$2" = .lab/guardian.sh ] && [ "$3" = --keep ]; then\n${recordLaunch(root)}\n${body}\nfi\nexec '${REAL.setsid}' "$@"\n`;
 }
 // A stand-in for cat that fails every read by lab-guardian.sh --start: the remote script cannot read
 // its own start time. Every other cat is the real one.
@@ -875,7 +971,7 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
         try { writeFileSync(join(CGROUP_ROOT, path, 'cgroup.kill'), '1'); } catch { /* gone */ }
       }
     }
-    for (const pid of runProcesses(run)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    signalTargets(run);
     if (!exitedYet) await within(exited, 10_000, 'the remote script\'s exit after cleanup').catch(() => bash.kill('SIGKILL'));
     // A scope that missed its empty event stays loaded: these are the case's own units.
     spawnSync(REAL.systemctl, ['--user', 'stop', '--', ...runUnitsWithGuardian(runId), sessionUnitName(runId), keeperUnitName(runId)], {timeout: 10_000});
@@ -986,13 +1082,16 @@ async function bothHeld(run, timeoutMs = 10_000) {
 }
 
 // One independent contender on each lock, started now, while both are held. Neither may have its
-// lock yet.
+// lock yet; if both have, the failure says whether the script had exited by then (within 2 s), and how.
 async function contendBoth(run, paths = knownCgroups(run)) {
   await bothHeld(run);
   const both = [contend(run.machineLock, paths), contend(run.checkoutLock, paths)];
   run.contenders.push(...both);
   const early = await Promise.race([Promise.all(both.map((each) => each.got)), sleep(300).then(() => null)]);
-  assert.equal(early, null, 'a contender got its lock at once');
+  if (early !== null) {
+    const exit = await Promise.race([run.exited, sleep(2000).then(() => null)]);
+    assert.fail(`a contender got its lock at once; the script ${exit ? `had exited (${JSON.stringify(exit)})` : 'had not exited'}; stderr: ${run.stderr}`);
+  }
   return both;
 }
 
@@ -1386,6 +1485,44 @@ test('[S16] a run scope whose events cannot be read keeps both locks held, and r
   }
 });
 
+// meh4 (the review of f06d2a3 and c035d81, P1): S16 with errexit in the run's environment, the keeper
+// alive, and two contenders. The guardian leaves with the supervisor's 77; a script that kept errexit
+// would end at its wait for the guardian, before its gate and its release, and leave the run to the
+// keeper. The script must stay, the holder its record names, with both contenders waiting, until its
+// own gate settles, and then release the run itself and exit 77. K1e is this case with the keeper gone.
+test('[S16e] a run scope whose events cannot be read, with SHELLOPTS=errexit in the run\'s environment and the keeper alive: the script stays, holding both locks and the holder record, until its own gate settles, then releases the run and exits 77', CASE, async () => {
+  const run = await startedTree({env: {SHELLOPTS: 'errexit'}});
+  const events = join(CGROUP_ROOT, run.scope.cgroup, 'cgroup.events');
+  try {
+    const contenders = await contendBoth(run);
+    chmodSync(events, 0o000);
+    run.bash.stdin.end();
+    const finished = await run.fact((fact) => fact.t === 'supervision' && fact.phase === 'finished', 30_000);
+    assert.deepEqual([finished.empty, finished.scopes[run.unit].state], [false, 'unknown'], 'the supervisor took an unreadable scope as emptied');
+    const done = await run.fact((fact) => fact.t === 'guardian' && fact.phase === 'done', 15_000);
+    assert.equal(done.code, SUPERVISOR_EXIT.NOT_EMPTY, JSON.stringify(done));
+    await run.fact((fact) => fact.t === 'unsettled' && fact.gate === 'script', 20_000);
+    await assertSurvivorHolds(run, contenders, {holder: run.bash.pid, waitMs: 3000});
+    assert.equal(run.exitedYet, null, 'the remote script ended before its gate settled');
+    assert.ok(alive(run.keeper.pid), 'the keeper is gone');
+    assert.equal(factOf(run, isHandOver), null, 'the keeper took the run over from a live script');
+    chmodSync(events, 0o444);
+    const exit = await run.within(run.exited, 15_000, 'the release once the scope can be read');
+    assert.equal(exit.code, SUPERVISOR_EXIT.NOT_EMPTY, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+    assert.equal(safeRead(runRecord(run, 'released')), 'released=script\n', 'the script did not release the run');
+    assert.equal((await laterFact(run, (fact) => fact.t === 'keeper' && fact.phase === 'left', 15_000)).reason, 'the run was released');
+    await assertContendersAfterSettle(run, contenders, {gate: 'script'});
+    await assertSettlement(run, {lifecycle: 'normal', gate: 'script'});
+    for (const [name, pid] of Object.entries(run.tree.pids)) assert.equal(alive(pid), false, `${name} survived the stop`);
+    assert.equal(alive(run.sibling.pid), true, 'the unrelated sibling with the same command line and cwd was killed');
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    try { chmodSync(events, 0o444); } catch { /* gone */ }
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
 test('[S17] a memory limit in force that is not the one asked for refuses the run before it gets any input', CASE, async () => {
   const run = await startRun({memoryInForce: '1G'});
   try {
@@ -1555,6 +1692,10 @@ for (const [id, label, options, reason, check = async () => {}] of [
 // the refusal's gate is held until the case lets it settle: the contenders are blocked meanwhile.
 for (const [id, label, options, reason, check = async () => {}] of [
   ['K0a', 'a keeper that dies as it starts', {standIns: {setsid: keeperSetsid('kill -KILL $$')}}, /^the release keeper was not ready: no readiness record yet$/],
+  // meh4 (the review of f06d2a3 and c035d81, P1): K0a with errexit in the run's environment. A script
+  // that kept errexit would end at its fence of a keeper already gone, with no refusal and no gate.
+  ['K0i', 'a keeper that dies as it starts, with SHELLOPTS=errexit in the run\'s environment',
+    {standIns: {setsid: keeperSetsid('kill -KILL $$')}, env: {SHELLOPTS: 'errexit'}}, /^the release keeper was not ready: no readiness record yet$/],
   ['K0b', 'a keeper launcher too slow to start its scope', {standIns: {'systemd-run': (runId) => unitStandIn(keeperUnitName(runId), slowLaunch(25))}},
     /^the release keeper was not ready: no readiness record yet$/],
   ['K0c', 'a keeper scope that cannot be started',
@@ -1565,7 +1706,7 @@ for (const [id, label, options, reason, check = async () => {}] of [
   ['K0e', 'a keeper left in the script\'s session', {standIns: {setsid: keeperSetsid('exec "$@"')}},
     /^the release keeper was not ready: the keeper does not lead a session of its own/],
   ['K0f', 'a keeper outside its own scope',
-    {standIns: {'systemd-run': (runId) => unitStandIn(keeperUnitName(runId), 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')}},
+    {standIns: {'systemd-run': (runId, root) => unitStandIn(keeperUnitName(runId), `${recordLaunch(root)}\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"`)}},
     /^the release keeper was not ready: the keeper is not in lab-images-[a-f0-9]{12}-keeper\.scope/],
   // It watches itself, alive, as the process it was told is the script.
   ['K0g', 'a keeper that watches a process other than the script',
@@ -1610,6 +1751,18 @@ for (const [id, label, options, reason, check = async () => {}] of [
 
 // The script's own registration fails before the keeper or the guardian exists: the run is refused
 // (exit 70) with nothing of it started, and the holder record is left as it was before.
+// R9's startup file, made once: it makes the function `kept` read-only, so that no shell that took
+// the function can remove it.
+let readonlyFunctionStartupFile = null;
+function readonlyFunctionStartup() {
+  if (!readonlyFunctionStartupFile) {
+    const dir = mkdtempSync(join(tmpdir(), 'lab-readonly-'));
+    process.on('exit', () => rmSync(dir, {recursive: true, force: true}));
+    readonlyFunctionStartupFile = join(dir, 'startup.sh');
+    writeFileSync(readonlyFunctionStartupFile, 'readonly -f kept\n');
+  }
+  return readonlyFunctionStartupFile;
+}
 const MACHINE_RECORD_DIR_ENTRY = 'left by someone else';
 for (const [id, label, options, reason, check] of [
   ['R1', 'the machine\'s holder record cannot be renamed into place', {failingRename: {target: () => 'machine.holder.json', from: 'start'}},
@@ -1633,13 +1786,23 @@ for (const [id, label, options, reason, check] of [
     assert.equal(existsSync(runRecord(run, 'keeper')), false, 'a keeper was started for a script it could not know');
     assert.equal(lockFree(run.checkoutLock), true, 'the checkout lock is held after the run');
   }],
+  // meh4 (the review of f06d2a3 and c035d81, P2): bash startup state the script cannot remove, a
+  // function its startup file made read-only. The run is refused before the script takes a lock.
+  ['R9', 'the script cannot remove a function it inherited (made read-only by its startup file)',
+    () => ({env: {BASH_ENV: readonlyFunctionStartup(), 'BASH_FUNC_kept%%': '() { :; }'}}), 'cannot clear the bash startup state it inherited', (run, {lockOpened}) => {
+      assert.equal(lockOpened, false, 'the script opened the machine lock');
+      assert.equal(existsSync(join(run.lockDir, 'machine.holder.json')), false, 'a holder record is in place');
+      assert.equal(existsSync(run.dir), false, 'the checkout was touched');
+    }],
 ]) {
   test(`[${id}] ${label}: the run is refused before the keeper, the guardian or anything else of it starts`, GCASE, async () => {
-    const run = await startRun(options);
+    const run = await startRun(typeof options === 'function' ? options() : options);
     try {
       const error = await run.fact((fact) => fact.t === 'error', 15_000);
       assert.equal(error.reason, reason);
       const exit = await run.within(run.exited, 15_000, 'the remote script\'s exit');
+      // Before the proof's own readings of the lock below, which open it.
+      const lockOpened = existsSync(run.machineLock);
       assert.equal(exit.code, 70, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
       for (const unit of [...runUnitsWithGuardian(run.runId), keeperUnitName(run.runId)]) assert.equal(unitState(unit).loadState, 'not-found', `${unit} was started`);
       assert.equal(existsSync(runRecord(run, 'go')), false, 'the run was told to go');
@@ -1648,7 +1811,7 @@ for (const [id, label, options, reason, check] of [
       assert.deepEqual(runProcesses(run), [], 'a process of the refused run is alive');
       assert.equal(lockFree(run.machineLock), true, 'the machine lock is held after the run');
       assert.deepEqual(readdirSync(run.lockDir).filter((name) => name.endsWith('.tmp')), [], 'a temporary holder record was left behind');
-      check(run);
+      check(run, {lockOpened});
     } finally {
       await run.cleanup();
     }
@@ -2018,6 +2181,49 @@ test('[K1] the keeper killed while the run runs: the script alone keeps both loc
   }
 });
 
+// meh4 (the review of f06d2a3 and c035d81, P1): K1's keeper loss and S16's unreadable run scope, with
+// errexit in the run's environment. With the keeper gone the script is the one holder left: one that
+// kept errexit would end at its wait for the guardian (77) and free both locks with no gate's answer,
+// no keeper-lost and no 79. S16e is the control with the keeper alive.
+test('[K1e] the keeper killed and the run scope unreadable, with SHELLOPTS=errexit in the run\'s environment: the script alone keeps both locks and the holder record until its gate settles, then reports the keeper lost (79) and writes no release record', GCASE, async () => {
+  const run = await startedTree({env: {SHELLOPTS: 'errexit'}});
+  const events = join(CGROUP_ROOT, run.scope.cgroup, 'cgroup.events');
+  try {
+    const contenders = await contendBoth(run);
+    process.kill(run.keeper.pid, 'SIGKILL');
+    await gone(run.keeper.pid, 'the keeper');
+    chmodSync(events, 0o000);
+    run.bash.stdin.end();
+    const done = await run.fact((fact) => fact.t === 'guardian' && fact.phase === 'done', 30_000);
+    assert.equal(done.code, SUPERVISOR_EXIT.NOT_EMPTY, JSON.stringify(done));
+    await run.fact((fact) => fact.t === 'unsettled' && fact.gate === 'script', 20_000);
+    await assertSurvivorHolds(run, contenders, {holder: run.bash.pid});
+    assert.equal(run.exitedYet, null, 'the remote script ended before its gate settled');
+    for (const lock of [run.machineLock, run.checkoutLock]) {
+      const reading = holdersOutside(lock, run.bash.pid);
+      assert.ok(reading, `no complete reading of ${lock}'s holders`);
+      assert.deepEqual(reading.outside, [], `${lock} is held by a process other than the script or its children:\n${described(reading.outside)}`);
+    }
+    chmodSync(events, 0o444);
+    const exit = await run.within(run.exited, 30_000, 'the remote script\'s exit');
+    assert.equal(exit.code, GUARDIAN_EXIT.KEEPER_LOST, `exit ${JSON.stringify(exit)}; stderr: ${run.stderr}`);
+    const lost = run.facts.find((fact) => fact.t === 'keeper-lost');
+    assert.equal(lost?.pid, run.keeper.pid, JSON.stringify(lost));
+    assert.equal(existsSync(runRecord(run, 'released')), false, 'a release record with no keeper proven to hold the locks');
+    await assertContendersAfterSettle(run, contenders, {gate: 'script'});
+    await assertSettlement(run, {lifecycle: 'normal', gate: 'script'});
+    const judged = suite.aggregate([{name: 'w', facts: run.facts, dispatched: [], sshCode: exit.code}], {runId: run.runId}).supervision.workers.w;
+    assert.equal(judged.state, 'failed', JSON.stringify(judged));
+    assert.ok(judged.reasons.some((reason) => /^the keeper could not be proven to hold both locks/.test(reason)), JSON.stringify(judged.reasons));
+    for (const [name, pid] of Object.entries(run.tree.pids)) assert.equal(alive(pid), false, `${name} survived the stop`);
+    await assertNothingLeft(run, {except: [run.sibling.pid]});
+  } finally {
+    try { chmodSync(events, 0o444); } catch { /* gone */ }
+    run.sibling?.kill('SIGKILL');
+    await run.cleanup();
+  }
+});
+
 // Source finding 2 in the other lifecycle: the done record the guardian cannot write while the script
 // lives. The script reports the guardian lost and stops and settles the run; the worker fails.
 test('[D2] the guardian cannot write its done record while the script lives: the script reports it lost, settles the run, and the worker fails at any exit of the transport', GCASE, async () => {
@@ -2285,11 +2491,11 @@ async function pausedAt(run, name, timeoutMs = 20_000) {
   }
 }
 const goOn = (run, name) => writeFileSync(join(run.root, `${name}-continue`), '');
-// Ends a process a stand-in still holds paused, if it is the run's (it carries the case's token), so
-// that the teardown never waits on a keeper that waits on it (bead lagrange-images-6q4t).
+// Ends a process a stand-in still holds paused, if it is one of the case's targets (gm2a), so that the
+// teardown never waits on a keeper that waits on it (bead lagrange-images-6q4t).
 function endPaused(run, name) {
   const pid = Number(safeRead(join(run.root, `${name}-paused`)));
-  if (pid > 0 && runProcesses(run).includes(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  if (pid > 0 && cleanupTargets(run).includes(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
 }
 // A stand-in for mv that pauses the remote script's own rename onto the run's `<name>` record (never
 // one of the holders' renames), once, while <root>/rename-pauses exists: at `rename`.
@@ -2741,3 +2947,75 @@ for (const [id, label, make] of HOSTILE) {
     }
   });
 }
+
+// ---- Cleanup (bead lagrange-images-gm2a): what the proof may signal (C1, C2) ----
+// The keeper starts with nothing of the run's environment, the case's token not among it (meh4), so the
+// proof finds it by its scope, or by a launch one of its own stand-ins recorded. A readiness record may
+// name any process. C1 writes one that names a live process outside every scope of the case, with that
+// process's own start time, and runs the cleanup's selection with a spy in place of the signal: a case
+// still sees the process as left, and nothing is signalled for it. It runs no remote script. C2 is the
+// control: a case left running, cleaned up as any case is, its keeper without the token in its own scope.
+test('[C1] a keeper readiness record that names a live process outside every scope of the case makes it no target of the proof\'s cleanup, though a case still sees it as left', CASE, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lab-gm2a-'));
+  const token = randomBytes(8).toString('hex');
+  const started = [];
+  const sleeper = (env) => {
+    const child = spawn('sleep', ['300'], {stdio: 'ignore', env: {PATH: process.env.PATH, ...env}});
+    started.push(child);
+    return child;
+  };
+  try {
+    const unrelated = sleeper({});
+    const tokened = sleeper({LAB_PROOF_TOKEN: token});
+    const launched = sleeper({});
+    for (const child of started) for (let tries = 0; tries < 100 && !startTimeOf(child.pid); tries += 1) await sleep(10);
+    // A run id of the case's own that no unit has: C1 starts nothing that a containment wrapper registers.
+    const run = {runId: randomBytes(6).toString('hex'), token, root, dir: join(root, 'w', 'lagrange-images')};
+    mkdirSync(join(run.dir, '.lab', 'runs'), {recursive: true});
+    const keeperUnit = keeperUnitName(run.runId);
+    assert.equal(unitState(keeperUnit).loadState, 'not-found', `${keeperUnit} exists`);
+    const ownCgroup = safeRead(`/proc/${unrelated.pid}/cgroup`).split('\n').find((line) => line.startsWith('0::'))?.slice(3);
+    assert.ok(ownCgroup, `the cgroup of ${unrelated.pid}`);
+    // As the keeper's cgroup, the record names the unrelated process's own, which is no path of the
+    // keeper's unit, and then a path that can be the keeper unit's own, of a unit that does not exist.
+    for (const cgroup of [ownCgroup, `${dirname(ownCgroup)}/${keeperUnit}`]) {
+      writeFileSync(runRecord(run, 'keeper'), `pid=${unrelated.pid}\nstart=${startTimeOf(unrelated.pid)}\ncgroup=${cgroup}\n`);
+      assert.ok(runProcesses(run).includes(unrelated.pid), `a case no longer sees the process the keeper's record names (cgroup ${cgroup})`);
+      const signalled = [];
+      signalTargets(run, (pid) => signalled.push(pid));
+      assert.ok(!signalled.includes(unrelated.pid), `the keeper's record alone made ${unrelated.pid} a target (cgroup ${cgroup}): ${JSON.stringify(signalled)}`);
+      assert.deepEqual(signalled, [tokened.pid], `signalled ${JSON.stringify(signalled)}, not the process with the case's token alone`);
+    }
+    // A launch one of the proof's stand-ins recorded, as it recorded it: a target. With another start
+    // time, as a pid used again would have: none.
+    writeFileSync(join(root, 'launches'), `${launched.pid} ${startTimeOf(launched.pid)}\n`);
+    assert.ok(cleanupTargets(run).includes(launched.pid), 'a launch the proof recorded is no target');
+    writeFileSync(join(root, 'launches'), `${launched.pid} 1\n`);
+    assert.equal(cleanupTargets(run).includes(launched.pid), false, 'a recorded launch with another start time is a target');
+    assert.ok(alive(unrelated.pid), 'the unrelated process is gone');
+  } finally {
+    for (const child of started) child.kill('SIGKILL');
+    rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('[C2] a case left running, cleaned up as any case is: its keeper, which carries no token, goes with its scope, and so does every other process of the run', GCASE, async () => {
+  const run = await startedTree();
+  let cleaned = false;
+  try {
+    const {keeper, guardian, tree, sibling} = run;
+    assert.equal(environOf(keeper.pid).LAB_PROOF_TOKEN, undefined, 'the keeper carries the case\'s token');
+    assert.ok(cleanupTargets(run).includes(keeper.pid), 'the keeper in its own scope is no target');
+    const pids = [run.bash.pid, keeper.pid, guardian.pid, sibling.pid, ...Object.values(tree.pids)];
+    cleaned = true;
+    await run.cleanup();
+    await sleep(500);
+    const left = pids.filter(alive);
+    assert.deepEqual(left, [], `the cleanup left processes of the case:\n${described(left)}`);
+    for (const unit of [...runUnitsWithGuardian(run.runId), keeperUnitName(run.runId)]) {
+      assert.notEqual(unitState(unit).activeState, 'active', `${unit} is still active after the cleanup`);
+    }
+  } finally {
+    if (!cleaned) await run.cleanup();
+  }
+});

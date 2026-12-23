@@ -55,9 +55,10 @@
 //   session script's death cannot release them before the run is settled: the keeper then runs the
 //   same release gate itself, once the script's work still in flight (marked by the run's in-flight
 //   lock, .lab/runs/<run id>.inflight) has ended (beads lagrange-images-1abv, lagrange-images-idhw).
-//   The keeper starts with nothing of the run's environment but KEEPER_ENVIRONMENT, and nothing the
-//   script starts takes the bash startup state the script inherited (bead lagrange-images-meh4). The
-//   guardian that launches the run holds neither lock;
+//   The keeper starts with nothing of the run's environment but KEEPER_ENVIRONMENT. The script sets
+//   its own shell options before anything else, and nothing it starts takes the bash startup state it
+//   inherited; when it cannot prove both, it refuses the run before it takes a lock (bead
+//   lagrange-images-meh4). The guardian that launches the run holds neither lock;
 // - is admitted only when Lagrange's thermal owner answers headroom-ok, every source it reported
 //   during admission still answering from that source;
 // - runs in its own transient systemd scope, `lab-images-<run id>.scope`, whose CPU, memory and
@@ -362,6 +363,22 @@ function packSource(source) {
 const KEEPER_ENVIRONMENT = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
 const keeperEnvironment = KEEPER_ENVIRONMENT.map((name) => `\${${name}+"${name}=$${name}"}`).join(' ');
 
+// The remote script's own shell options, set before it does anything else, whatever it took from its
+// environment (SHELLOPTS, BASHOPTS) or a startup file (bead lagrange-images-meh4). On: those of a plain
+// non-interactive bash, and nounset, in bash's own order. Off: every other `set -o` option, except
+// noexec, which a shell cannot turn off from inside (a shell under it runs nothing, this script
+// included). Turning posix off also unsets POSIXLY_CORRECT (bash couples the two), and turning
+// ignoreeof off unsets IGNOREEOF. Off as well: each `shopt` option that changes what the script's own
+// words mean (its globbing, matching, aliases, pipelines, echo and errexit). The script then proves
+// these in force from SHELLOPTS and BASHOPTS, or refuses the run before it takes a lock.
+const SCRIPT_OPTIONS_ON = Object.freeze(['braceexpand', 'hashall', 'interactive-comments', 'nounset']);
+const SCRIPT_OPTIONS_OFF = Object.freeze(['allexport', 'emacs', 'errexit', 'errtrace', 'functrace', 'histexpand', 'history', 'ignoreeof', 'keyword',
+  'monitor', 'noclobber', 'noglob', 'nolog', 'notify', 'onecmd', 'physical', 'pipefail', 'posix', 'privileged', 'verbose', 'vi', 'xtrace']);
+const SCRIPT_SHOPT_OFF = Object.freeze(['dotglob', 'expand_aliases', 'extdebug', 'extglob', 'failglob', 'globstar', 'inherit_errexit', 'lastpipe',
+  'nocaseglob', 'nocasematch', 'nullglob', 'xpg_echo']);
+const scriptOptions = [...SCRIPT_OPTIONS_OFF.map((name) => `+o ${name}`), ...SCRIPT_OPTIONS_ON.map((name) => `-o ${name}`)].join(' ');
+const scriptShoptPattern = SCRIPT_SHOPT_OFF.map((name) => `*:${name}:*`).join('|');
+
 // The program a worker runs for one session (see the header: SAFETY ON THE WORKER). It holds the
 // machine's lock and then the checkout's. It installs the driver, its session framing, the
 // supervisor, the holders' program (scripts/lab-guardian.sh) and the thermal owner. Two processes hold
@@ -417,14 +434,27 @@ export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource
   if (thermalSimulation !== null && !SAFE_PATH.test(thermalSimulation?.sysRoot ?? '')) throw new TypeError('unusable simulated sysfs root');
   const expandedDir = dir.startsWith('~/') ? `"$HOME"/${shellQuote(dir.slice(2))}` : shellQuote(dir);
   const simulation = thermalSimulation ? ` --sys-root ${shellQuote(thermalSimulation.sysRoot)}` : '';
-  return `set -u
-# Nothing this script starts takes the bash startup state this script inherited (bead
-# lagrange-images-meh4): no option of its environment (SHELLOPTS, BASHOPTS), no startup file (BASH_ENV,
-# ENV) and no function. The rest of the run's environment stays the run's. This shell keeps what it took.
+  return `# This shell's own options, before anything here can depend on them, whatever it took from its
+# environment or a startup file (bead lagrange-images-meh4): errexit, for one, would end it at a wait or
+# a kill that answers non-zero, with the run's gate unsettled.
+set ${scriptOptions}
+shopt -u ${SCRIPT_SHOPT_OFF.join(' ')}
+# Nothing this script starts takes the bash startup state this script inherited: no option of its
+# environment (SHELLOPTS, BASHOPTS), no startup file (BASH_ENV, ENV) and no function. Each function is
+# removed by its name, read as a whole line, without globbing, whatever IFS was. The rest of the run's
+# environment stays the run's.
+set -f
+IFS=$'\\n'
+for _f in $(compgen -A function); do unset -f -- "$_f"; done
+set +f
+unset IFS _f
 export -n SHELLOPTS BASHOPTS
 unset BASH_ENV ENV
-for _f in $(compgen -A function); do unset -f "$_f"; done
-unset _f
+# Proven, or the run is refused before this script takes a lock (70): no function left, none of that
+# state left in the environment, IFS unset, and this shell's options as set above.
+[ -z "$(declare -F)" ] && [ -z "\${BASH_ENV+x}\${ENV+x}\${IFS+x}" ] && [ "\${SHELLOPTS@a}\${BASHOPTS@a}" = rr ] &&
+  [ "$SHELLOPTS" = ${SCRIPT_OPTIONS_ON.join(':')} ] && case :$BASHOPTS: in ${scriptShoptPattern}) false ;; esac ||
+  { printf 'LAB %s\\n' '{"t":"error","reason":"cannot clear the bash startup state it inherited"}'; exit 70; }
 DIR=${expandedDir}
 RUN=${runId}
 # A write to a closed session must not kill this script before the run's scope is empty.
