@@ -4,10 +4,12 @@
 # (scripts/lab-supervisor.mjs).
 #
 # The remote script (renderRemoteScript in scripts/lab-suite.mjs) takes the machine's lock on fd 8 and
-# the checkout's on fd 9. Two processes hold those same open file descriptions from before anything of
-# the run starts until the run's release gate has proven all four of its scopes settled: the script,
-# and the release keeper this file runs with `--keep`. Nothing re-opens or re-acquires a lock. The
-# guardian, which launches the run, holds neither.
+# the checkout's on fd 9. Two processes hold those same open file descriptions before anything of the
+# run starts: the script, and the release keeper this file runs with `--keep`. Whichever of them
+# survives keeps both locks until the run's one release gate has proven all four of its scopes
+# settled: the keeper alone once the script is dead, the script alone once the keeper is lost (and
+# then the release fails). Nothing re-opens or re-acquires a lock. The guardian, which launches the
+# run, holds neither.
 #
 # The script also takes the run's in-flight lock (.lab/runs/<run id>.inflight) on fd 7, before the
 # keeper exists, and everything it starts from then on holds it with it, but the keeper: each record's

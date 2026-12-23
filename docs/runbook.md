@@ -289,16 +289,22 @@ it cannot rewrite still names the script, and the keeper says so. A script it ca
 gone, at any read: the keeper takes nothing over, leaves the record alone and says so (`unknown`).
 After a handoff, it reads the go record the same way: one it cannot read, or that does not begin with
 `go=` byte for byte and name a guardian, keeps the gate waiting (`unknown`). If it names the guardian, the keeper waits until the guardian is
-gone: the
-script's death alone does not stop the run while the session's input stays open, since sshd, not
-the script, holds the input's writing end. The run goes on until the controller's end command, the
-input's close, the wall limit or another stop. Without a go record nothing of the run started (the
+gone. The script's death alone does not stop the run while the session's input stays open: the run
+goes on until the controller's end command, the input's close, the wall limit or another stop. G8
+proves that case with an input whose writer outlives the script; it does not establish what sshd
+does. In the one real ssh witness of a killed script (E4b1, on 9f39633), the supervisor recorded the
+session's input closed before its end command just after the kill, and stopped the run
+(`controller-lost`): the driver's and the reader's scopes were emptied and the supervisor finished
+before the handoff, while the guardian was still pending. The keeper's gate then settled all four
+scopes, and its release still reached the controller over the session's output. Which process closed
+the input was not established, and other sessions may differ. Without a go record nothing of the run started (the
 guardian's launch has ended, since the keeper holds the in-flight lock), and the gate fences the
 guardian's scope at once. Then the keeper runs the same four-scope gate until it settles,
 writes the release record, removes the holder record and leaves. A guardian gone without a whole done
-record was lost. So the locks are never held by one
-holder alone from the go to the release, and the script's death after the guardian's ordinary exit
-(H1, E3c) leaves them with the keeper until the four scopes are proven. If the guardian dies, or
+record was lost. So both holders are in place before the go, and whichever of them survives keeps
+both locks until the one gate settles: once the script is dead, that is the keeper alone (E4b1), also
+when the script dies after the guardian's ordinary exit (H1, E3c); once the keeper is lost, the script
+alone keeps them until its gate settles, and then fails the release (`keeper-lost`, K1). If the guardian dies, or
 leaves without its done record, the gate owner reports it lost (`guardian-lost`, with who saw it),
 and its gate stops and settles the run before the locks go (exit 78 from the script, and the
 worker's supervision fails). The script and the keeper both lost is not covered; before the keeper is

@@ -22,8 +22,8 @@
 // - a record that cannot be written is a read-only file in the place where it is first written, and
 //   a holder record that cannot be renamed into place may also be a directory of that name;
 // - one case gives the script its input from a FIFO whose writer is the proof alone, so that the
-//   writer outlives the script, as sshd does. Elsewhere the proof's own pipe is the input, and Node
-//   closes it when the script exits.
+//   writer outlives the script: a session whose input stays open. It models that condition, not what
+//   sshd does. Elsewhere the proof's own pipe is the input, and Node closes it when the script exits.
 // Nothing heats the machine. The machine lock the cases take lives in a temporary LAB_LOCK_DIR, so
 // the proof itself runs under the host's real lock, taken by whoever starts it.
 //
@@ -887,7 +887,7 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
   }
   const env = {...process.env, ...extraEnv, LAB_LOCK_DIR: lockDir, LAB_PROOF_TOKEN: token, PATH: `${stand}:${process.env.PATH}`};
   // The script's input: this process's pipe, which Node closes when the script exits, or a FIFO whose
-  // one writer is this process, which outlives the script as sshd's end of the session does. The FIFO
+  // one writer is this process, which outlives the script: an input that stays open. The FIFO
   // is opened for reading and writing first, so that neither of the two ends blocks as it opens; the
   // script gets the reading end alone, and this process keeps the writing end alone.
   let stdin = 'pipe';
@@ -2002,7 +2002,7 @@ test('[R7] the keeper cannot rename its holder record into place as it takes the
   }
 });
 
-test('[G8] the remote script killed while its input\'s writer lives on, as sshd does: the run goes on, takes the controller\'s end command, and the keeper\'s gate settles it once the guardian is done, before either lock is free', GCASE, async (t) => {
+test('[G8] the remote script killed while its input\'s writer lives on (an input that stays open): the run goes on, takes the controller\'s end command, and the keeper\'s gate settles it once the guardian is done, before either lock is free', GCASE, async (t) => {
   const run = await startedTree({input: 'independent'});
   try {
     const contenders = await contendBoth(run);

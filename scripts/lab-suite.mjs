@@ -382,8 +382,9 @@ const scriptShoptPattern = SCRIPT_SHOPT_OFF.map((name) => `*:${name}:*`).join('|
 // The program a worker runs for one session (see the header: SAFETY ON THE WORKER). It holds the
 // machine's lock and then the checkout's. It installs the driver, its session framing, the
 // supervisor, the holders' program (scripts/lab-guardian.sh) and the thermal owner. Two processes hold
-// both locks, on the same open file descriptions, until the run's release gate has proven all four
-// of its scopes settled: this script, and the release keeper (`guardian.sh --keep`), which it starts
+// both locks, on the same open file descriptions, before anything of the run starts, and whichever of
+// them survives keeps them until the run's release gate has proven all four of its scopes settled:
+// this script, and the release keeper (`guardian.sh --keep`), which it starts
 // first, in the keeper's own scope and session, with its own pid and start time (read in full, or the
 // run is refused: 70). Before it starts the keeper it takes the run's in-flight lock on fd 7
 // (.lab/runs/<run id>.inflight, or the run is refused: 70); everything it starts after that holds the
