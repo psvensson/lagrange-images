@@ -220,7 +220,14 @@ The session script holds them, and so does its release keeper, `scripts/lab-guar
 scope of its own, `lab-images-<run id>-keeper.scope`, outside the four the gate proves, and in its own
 session. The keeper inherits the same two open locks; nothing re-opens or re-acquires either. It
 launches nothing, reads no input, and runs with the thermal reader's limits (50% of a CPU, 256M, 32
-tasks). The guardian, `scripts/lab-guardian.sh`, in `lab-images-<run id>-guardian.scope` and its own
+tasks). It starts with nothing of the run's environment but `PATH`, `HOME`, `USER`, `LOGNAME`,
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, those of them the script has (`env -i`; bead
+`lagrange-images-meh4`): no shell option, startup file, exported function or node option of the run
+reaches it, its record reader or its gate. The script itself begins by removing from what it starts
+the bash startup state it inherited: `SHELLOPTS` and `BASHOPTS` are no longer exported, `BASH_ENV`
+and `ENV` are unset, and every function it inherited is removed. The rest of the run's environment
+(`NODE_OPTIONS` among it) stays the run's. The script's own shell keeps the options it took; if they
+end it early, the keeper covers that as it covers any death of the script. The guardian, `scripts/lab-guardian.sh`, in `lab-images-<run id>-guardian.scope` and its own
 session, only launches: it is started with both locks closed, so neither it nor the supervisor nor the
 tree holds one. The script first reads its own start time (a read it cannot complete refuses the run,
 exit 70), then takes the run's in-flight lock, `.lab/runs/<run id>.inflight`, on its descriptor 7
@@ -267,9 +274,8 @@ found before the open, is the same directory after it: the lookup reached that d
 such name. Any other failure of the open, of a look at the directory or of a read, and anything else
 in the record, is unknown. The keeper counts the reader's answer only when it is exactly one of its
 three, with status 0, read whole; a reader that cannot start, fails or is killed is unknown. What a
-record says is compared byte for byte, never through a pattern: the keeper's shell takes its options
-from the run's environment, and `nocasematch` (in `BASHOPTS`) would make `case`, `==` and `=~` blind
-to case. A release record of the script's lets it leave; one it cannot
+record says is compared byte for byte, never through a pattern, which `nocasematch` would make blind
+to case; since meh4 the keeper's shell takes no option from the run's environment either. A release record of the script's lets it leave; one it cannot
 read, or that is not the script's, keeps it waiting with both locks (`unknown`, said once); only an
 absent one lets it take the run over: it says so (`handoff`), and
 renames its own holder record onto the script's if that is still the script's exact text. A record

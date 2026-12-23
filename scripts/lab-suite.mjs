@@ -55,7 +55,9 @@
 //   session script's death cannot release them before the run is settled: the keeper then runs the
 //   same release gate itself, once the script's work still in flight (marked by the run's in-flight
 //   lock, .lab/runs/<run id>.inflight) has ended (beads lagrange-images-1abv, lagrange-images-idhw).
-//   The guardian that launches the run holds neither lock;
+//   The keeper starts with nothing of the run's environment but KEEPER_ENVIRONMENT, and nothing the
+//   script starts takes the bash startup state the script inherited (bead lagrange-images-meh4). The
+//   guardian that launches the run holds neither lock;
 // - is admitted only when Lagrange's thermal owner answers headroom-ok, every source it reported
 //   during admission still answering from that source;
 // - runs in its own transient systemd scope, `lab-images-<run id>.scope`, whose CPU, memory and
@@ -352,6 +354,14 @@ function packSource(source) {
   return gzipSync(Buffer.from(source, 'utf8')).toString('base64');
 }
 
+// What the release keeper is started with, and nothing else (bead lagrange-images-meh4): `env -i` with
+// each of these names that the remote script has set, as the script has it. The keeper starts nothing
+// of the run; it needs a PATH, and its gate needs to reach the user's systemd (XDG_RUNTIME_DIR, or
+// DBUS_SESSION_BUS_ADDRESS). No option, startup file, function or node option of the run reaches the
+// keeper, its record reader or its gate.
+const KEEPER_ENVIRONMENT = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
+const keeperEnvironment = KEEPER_ENVIRONMENT.map((name) => `\${${name}+"${name}=$${name}"}`).join(' ');
+
 // The program a worker runs for one session (see the header: SAFETY ON THE WORKER). It holds the
 // machine's lock and then the checkout's. It installs the driver, its session framing, the
 // supervisor, the holders' program (scripts/lab-guardian.sh) and the thermal owner. Two processes hold
@@ -408,6 +418,13 @@ export function renderRemoteScript({dir, nodeBinDir, driverSource, sessionSource
   const expandedDir = dir.startsWith('~/') ? `"$HOME"/${shellQuote(dir.slice(2))}` : shellQuote(dir);
   const simulation = thermalSimulation ? ` --sys-root ${shellQuote(thermalSimulation.sysRoot)}` : '';
   return `set -u
+# Nothing this script starts takes the bash startup state this script inherited (bead
+# lagrange-images-meh4): no option of its environment (SHELLOPTS, BASHOPTS), no startup file (BASH_ENV,
+# ENV) and no function. The rest of the run's environment stays the run's. This shell keeps what it took.
+export -n SHELLOPTS BASHOPTS
+unset BASH_ENV ENV
+for _f in $(compgen -A function); do unset -f "$_f"; done
+unset _f
 DIR=${expandedDir}
 RUN=${runId}
 # A write to a closed session must not kill this script before the run's scope is empty.
@@ -507,8 +524,9 @@ refuse() {
 # scope the gate proves, and without the in-flight lock. It starts nothing; it leaves once this script
 # has released the run, or runs the gate itself if this script is gone before that and its work in
 # flight has ended. Nothing of the run starts until it is proven ready: one that is not is fenced, the
-# gate settles, and the run is refused.
-systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-keeper.scope" -p CPUQuota=${KEEPER_LIMITS.cpuQuotaPercent}% -p MemoryMax=${KEEPER_LIMITS.memoryMax} -p TasksMax=${KEEPER_LIMITS.tasksMax} -- setsid bash .lab/guardian.sh --keep "$RUN" $$ "$SSTART" "$NODE" </dev/null 7>&- &
+# gate settles, and the run is refused. It starts with nothing of the run's environment but the names
+# of KEEPER_ENVIRONMENT (env -i).
+systemd-run --user --scope --quiet --collect --unit="lab-images-$RUN-keeper.scope" -p CPUQuota=${KEEPER_LIMITS.cpuQuotaPercent}% -p MemoryMax=${KEEPER_LIMITS.memoryMax} -p TasksMax=${KEEPER_LIMITS.tasksMax} -- env -i ${keeperEnvironment} setsid bash .lab/guardian.sh --keep "$RUN" $$ "$SSTART" "$NODE" </dev/null 7>&- &
 KPID=$!
 READY_BY=$((SECONDS + 10))
 until keeper_ready; do

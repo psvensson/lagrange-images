@@ -39,7 +39,10 @@
 //
 // The proof judges a scope by its own reading: systemd's answer for the unit and the cgroup's
 // `cgroup.events`. A cgroup it cannot read counts as populated. Every process that carries the
-// case's token in its environment must be gone, whatever the scopes say.
+// case's token in its environment must be gone, whatever the scopes say, and so must every process of
+// the keeper's scope and the keeper its readiness record names: the keeper starts with nothing of the
+// run's environment but its allow-list, the token not among it (meh4). Every case that started the tree
+// ends by checking the keeper's environment, as it was while the keeper ran, against that allow-list.
 //
 // The holder cases (G, K, H1, D) kill a holder of the locks, the remote script or the keeper, or the
 // guardian, and check with two independent contenders, one blocked in flock on each lock from before
@@ -69,10 +72,15 @@
 // record only through the run's record reader (the supervisor run with `--record`), which decides on
 // the system's own error codes, and compares what it says byte for byte, never through a pattern. L2i
 // makes the lookup of a go record that is there fail with EIO, a fault at the lookup boundary (a
-// library preloaded into the run, LAB_FAULT_*), which the shell's own reader took for absence; L1f is
-// its control, a go record that never comes, absent through the same fault. With BASHOPTS=nocasematch
-// in the run's environment, a release record in other capitals lets no keeper go (L4d), the script's
-// exact release still does (L4e), and a go record in other capitals names no guardian (L2h).
+// library preloaded into the run's node, LAB_FAULT_*), which the shell's own reader took for absence;
+// L1f is its control, a go record that never comes, absent through the same fault. With
+// BASHOPTS=nocasematch in the run's environment, a release record in other capitals lets no keeper go
+// (L4d), the script's exact release still does (L4e), and a go record in other capitals names no
+// guardian (L2h). meh4: none of the run's bash startup state or node options reaches the keeper, its
+// record reader or its gate, and no bash the script starts takes the bash startup state the script
+// inherited (L5a-L5d); nocasematch in the run's environment (L2h, L4d, L4e, and through BASH_ENV
+// L4f) and QUOTING_STYLE (L2f) therefore no longer reach the keeper, and the comparisons it makes are
+// judged on their own by the unit cases (RC7).
 //
 // The registration cases (R) make one record of the holders' fail to be written or renamed into
 // place, or the script's own start time unreadable: the run is refused before anything of it starts,
@@ -209,7 +217,7 @@ const MUTANTS = {
   // The keeper stays in the script's session, and readiness does not ask for its own.
   'keeper-in-script-session': {
     supervisor: [],
-    script: [['-- setsid bash .lab/guardian.sh --keep', '-- bash .lab/guardian.sh --keep']],
+    script: [[' setsid bash .lab/guardian.sh --keep', ' bash .lab/guardian.sh --keep']],
     guardian: [['  [ "$SID" = "$PID" ] || no', '  :'], ['  [ "$SID" != "$(proc_field "$SHELL_PID" 6)" ] || no', '  :']],
   },
   // The script takes the keeper's readiness, and its overlap at the release, on trust.
@@ -283,7 +291,9 @@ const MUTANTS = {
       '    if put "$LOCKDIR/.machine.holder.$ME.tmp" "$LOCKDIR/machine.holder.json" "$mine" || :; then']],
   },
   // E3h. The reviewed E3g reader restored: the shell's own reading, and absence from its own lookups,
-  // none of which tells ENOENT from another failure.
+  // none of which tells ENOENT from another failure. meh4: the lookup fault now reaches the run's node
+  // alone, and nocasematch no longer reaches the keeper, so this mutant, release-by-case and
+  // go-by-pattern are judged by the unit cases (RC1, RC6, RC7), not in the lab.
   'record-by-shell': {supervisor: [], script: [], guardian: [["record() {\n  local LC_ALL=C answer= code=\n  REC=\n  { IFS= read -r -d '' -n 300 answer; IFS= read -r -d '' -n 8 code; } 2>/dev/null < <(\"$NODE\" .lab/supervisor.mjs --record \"$1\" </dev/null 2>/dev/null; printf '\\0%s\\0' \"$?\")\n  [ \"$code\" = 0 ] || return 2\n  [ \"$answer\" = $'absent\\n' ] && return 1\n  REC=${answer#whole }\n  REC=${REC%$'\\n'}\n  [ \"whole $REC\"$'\\n' = \"$answer\" ] && [[ $REC =~ ^[!-~]+$ ]] && return 0\n  REC=\n  return 2\n}\n",
     "record() {\n  local LC_ALL=C text= line opened= status=\n  REC=\n  { opened=1; IFS= read -r -d '' -n 256 text; status=$?; } 2>/dev/null < \"$1\"\n  if [ -n \"$opened\" ]; then\n    line=${text%$'\\n'}\n    [ \"$status\" = 1 ] && [ \"$line\"$'\\n' = \"$text\" ] && [[ $line =~ ^[!-~]+$ ]] && { REC=$line; return 0; }\n  elif [[ ! -e $1 && ! -L $1 && -d ${1%/*} && -x ${1%/*} ]]; then\n    return 1\n  fi\n  return 2\n}\n"]]},
   // E3h. The reader takes any open that failed for a lookup that found nothing.
@@ -340,6 +350,13 @@ const MUTANTS = {
     supervisor: [],
     script: [[' </dev/null 7>&- &\n', ' </dev/null &\n']],
     guardian: [['      ! holds_lock "$PID" "${fd##*/}" "$INFLIGHT" || no "the keeper holds the run\'s in-flight lock on fd ${fd##*/}"\n', '      :\n']],
+  },
+  // meh4. The keeper is started with the whole of the run's environment, not its allow-list alone.
+  'keeper-inherits-environment': {supervisor: [], script: [[' -- env -i ', ' -- env ']], guardian: []},
+  // meh4. What the script starts takes the bash startup state the script inherited.
+  'script-keeps-startup-state': {
+    supervisor: [], guardian: [],
+    script: [['export -n SHELLOPTS BASHOPTS\nunset BASH_ENV ENV\nfor _f in $(compgen -A function); do unset -f "$_f"; done\nunset _f\n', '']],
   },
   // Readiness asks nothing of the in-flight lock.
   'no-inflight-verify': {
@@ -450,6 +467,40 @@ function tokenProcesses(token) {
     if (environ.split('\0').includes(`LAB_PROOF_TOKEN=${token}`) && alive(Number(entry))) found.push(Number(entry));
   }
   return found;
+}
+
+// The start time of a live process, the 22nd field of its stat, or null.
+function startTimeOf(pid) {
+  const fields = safeRead(`/proc/${pid}/stat`).replace(/^.*\) /s, '').split(' ');
+  return fields.length > 19 ? fields[19] : null;
+}
+// Every live process of the run: each that carries the token, and each of the keeper's scope with the
+// keeper its readiness record names, which start with nothing of the run's environment but the
+// keeper's allow-list (meh4).
+function runProcesses(run) {
+  const found = new Set(tokenProcesses(run.token));
+  const unit = keeperUnitName(run.runId);
+  const keeper = keeperOf(run);
+  for (const path of [unitState(unit).controlGroup, keeper?.cgroup].filter((path) => path && cgroupPathOf(unit, path))) {
+    for (const pid of safeRead(join(CGROUP_ROOT, path, 'cgroup.procs')).trim().split('\n').filter(Boolean).map(Number)) if (alive(pid)) found.add(pid);
+  }
+  if (keeper && alive(keeper.pid) && startTimeOf(keeper.pid) === keeper.start) found.add(keeper.pid);
+  return [...found].sort((a, b) => a - b);
+}
+
+// What the release keeper starts with, and nothing else: each of these names the remote script has, as
+// it has it (meh4). The script's PATH begins with the node directory it was given.
+const KEEPER_ENVIRONMENT = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
+function environOf(pid) {
+  return Object.fromEntries(readFileSync(`/proc/${pid}/environ`, 'latin1').split('\0').filter(Boolean)
+    .map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]));
+}
+function assertKeeperAllowList(run) {
+  const expected = Object.fromEntries(KEEPER_ENVIRONMENT.filter((name) => Object.hasOwn(run.env, name))
+    .map((name) => [name, name === 'PATH' ? `${run.nodeBinDir}:${run.env.PATH}` : run.env[name]]));
+  const beyond = Object.keys(run.keeperEnviron).filter((name) => !KEEPER_ENVIRONMENT.includes(name));
+  assert.deepEqual(beyond, [], 'the keeper started with something of the run\'s environment beyond its allow-list');
+  assert.deepEqual(run.keeperEnviron, expected, 'the keeper did not start with its allow-list as the script has it');
 }
 
 // What systemd answers for a unit, through the real systemctl.
@@ -685,9 +736,10 @@ function lockFds(pid, file) {
 // makes `mv` fail to rename onto that file from the start, or while `run.renameFails` exists.
 // `prepare` gets {root, dir, lockDir, runId} before the script starts. `input: 'independent'` gives
 // the script a FIFO as its input, whose writer is this process alone. `env` adds to the script's
-// environment, which everything of the run inherits.
+// environment, which everything of the run inherits but the keeper (meh4). `nodeBinDir` is the node
+// directory the script puts first on its PATH: this process's node, or a stand-in for it.
 async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limits = LIMITS, failingSystemctl = false, memoryInForce = null,
-  standIns = {}, launch = 'plain', failingRename = null, prepare = null, input = 'pipe', env: extraEnv = {}} = {}) {
+  standIns = {}, launch = 'plain', failingRename = null, prepare = null, input = 'pipe', env: extraEnv = {}, nodeBinDir = dirname(process.execPath)} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'lab-idhw-proof-'));
   const lockDir = join(root, 'lock');
   const sysRoot = join(root, 'sys');
@@ -724,7 +776,7 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
   const supervisorSource = mutate(readFileSync(join(HERE, 'lab-supervisor.mjs'), 'utf8'), mutant?.supervisor ?? []);
   const guardianSource = mutate(readFileSync(join(HERE, 'lab-guardian.sh'), 'utf8'), mutant?.guardian ?? []);
   const script = mutate(suite.renderRemoteScript({
-    dir, nodeBinDir: dirname(process.execPath), driverSource: FAKE_DRIVER,
+    dir, nodeBinDir, driverSource: FAKE_DRIVER,
     sessionSource: readFileSync(join(HERE, 'lab-session.mjs'), 'utf8'), supervisorSource, guardianSource,
     thermalOwnerSource: readFileSync(OWNER_PATH, 'utf8'), runId, limits, wallSeconds,
     holder: {agent: 'claude:idhw-proof', controller: 'proof', purpose: 'proof:supervisor', sha: 'proof', expectedMinutes: 1},
@@ -805,7 +857,7 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
   let stopWatching = null;
   const contenders = [];
   const run = {root, lockDir, sysRoot, dir, runId, unit: unitName(runId), token, bash, facts, fact, exited, within, systemctlFails, renameFails,
-    contenders, machineLock, checkoutLock: join(dir, '.lab', 'lock'), write,
+    contenders, machineLock, checkoutLock: join(dir, '.lab', 'lock'), write, env, nodeBinDir, keeperEnviron: null,
     get stderr() { return stderr; }, get exitedYet() { return exitedYet; },
     set stopWatching(stop) { stopWatching = stop; }};
   run.cleanup = async () => {
@@ -823,7 +875,7 @@ async function startRun({wallSeconds = 120, sys = {}, holdMachine = false, limit
         try { writeFileSync(join(CGROUP_ROOT, path, 'cgroup.kill'), '1'); } catch { /* gone */ }
       }
     }
-    for (const pid of tokenProcesses(token)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    for (const pid of runProcesses(run)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
     if (!exitedYet) await within(exited, 10_000, 'the remote script\'s exit after cleanup').catch(() => bash.kill('SIGKILL'));
     // A scope that missed its empty event stays loaded: these are the case's own units.
     spawnSync(REAL.systemctl, ['--user', 'stop', '--', ...runUnitsWithGuardian(runId), sessionUnitName(runId), keeperUnitName(runId)], {timeout: 10_000});
@@ -850,6 +902,8 @@ async function startedTree(options = {}) {
     const keeper = keeperOf(run);
     assert.ok(keeper && alive(keeper.pid), `the keeper runs: ${JSON.stringify(keeper)}`);
     assert.ok(keeper.cgroup.endsWith(`/${keeperUnitName(run.runId)}`), `the keeper is not in its own scope: ${keeper.cgroup}`);
+    // Read now, while the keeper runs; every case that started the tree checks it as it ends.
+    run.keeperEnviron = environOf(keeper.pid);
     const sidOf = (pid) => safeRead(`/proc/${pid}/stat`).replace(/^.*\) /s, '').split(' ')[3];
     assert.notEqual(sidOf(keeper.pid), sidOf(run.bash.pid), 'the keeper is in the script\'s session');
     const inScopes = runUnitsWithGuardian(run.runId).flatMap((unit) => safeRead(join(CGROUP_ROOT, recorded[unit] ?? '/none', 'cgroup.procs')).trim().split('\n').filter(Boolean).map(Number));
@@ -1041,11 +1095,12 @@ async function keeperGone(run, timeoutMs = 15_000) {
 async function assertNothingLeft(run, {except = []} = {}) {
   await keeperGone(run);
   await sleep(1000);
-  const left = tokenProcesses(run.token).filter((pid) => !except.includes(pid));
+  const left = runProcesses(run).filter((pid) => !except.includes(pid));
   assert.deepEqual(left, [], `a process of the run survived or started again:\n${described(left)}`);
   assert.equal(runSettled(run), true, 'every scope of the run is empty or gone');
   assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [true, true], 'both locks are free after the run');
   assert.equal(holderRecord(run), null, 'the last holder removed the holder record');
+  if (run.keeperEnviron) assertKeeperAllowList(run);
 }
 
 // After a stop: the tree, the reader and anything they started are gone and stay gone, the sibling
@@ -1056,7 +1111,7 @@ async function assertStoppedClean(run, {samples, exit, code}) {
   for (const [name, pid] of Object.entries(run.tree.pids)) assert.equal(alive(pid), false, `${name} survived the stop`);
   await keeperGone(run);
   await sleep(2000);
-  const left = tokenProcesses(run.token).filter((pid) => pid !== run.sibling.pid);
+  const left = runProcesses(run).filter((pid) => pid !== run.sibling.pid);
   assert.deepEqual(left, [], `a process of the run survived or started again:\n${described(left)}`);
   assert.equal(alive(run.sibling.pid), true, 'the unrelated sibling with the same command line and cwd was killed');
   assert.equal(runSettled(run), true, 'every scope of the run is empty or gone');
@@ -1064,6 +1119,7 @@ async function assertStoppedClean(run, {samples, exit, code}) {
   assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [true, true], 'both locks are free after the run');
   assert.equal(alive(run.guardian.pid), false, 'the guardian outlived the run');
   assert.equal(holderRecord(run), null, 'the holder record outlived the run');
+  if (run.keeperEnviron) assertKeeperAllowList(run);
   run.sibling.kill('SIGKILL');
 }
 
@@ -1232,7 +1288,7 @@ test('[S11] a supervisor killed while the owner waits out a hold: the gate kills
     // The keeper leaves at its next poll once the run is released.
     await keeperGone(run);
     await sleep(2000);
-    const left = tokenProcesses(run.token);
+    const left = runProcesses(run);
     assert.deepEqual(left, [], `the waiting reader or another process survived:\n${described(left)}`);
     assert.equal(runSettled(run), true);
     assert.ok(run.facts.some((fact) => fact.t === 'settled'));
@@ -1258,7 +1314,7 @@ for (const [label, sys, outcome] of [
       // The keeper leaves at its next poll once the run is released.
       await keeperGone(run);
       await sleep(1000);
-      const left = tokenProcesses(run.token);
+      const left = runProcesses(run);
       assert.deepEqual(left, [], `processes of the refused run are still alive:\n${described(left)}`);
       assert.equal(runSettled(run), true);
       assert.ok(run.facts.some((fact) => fact.t === 'settled'));
@@ -1342,7 +1398,7 @@ test('[S17] a memory limit in force that is not the one asked for refuses the ru
     // The keeper leaves at its next poll once the run is released.
     await keeperGone(run);
     await sleep(1000);
-    const left = tokenProcesses(run.token);
+    const left = runProcesses(run);
     assert.deepEqual(left, [], `processes of the refused run are still alive:\n${described(left)}`);
     assert.equal(runSettled(run), true);
     assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [true, true]);
@@ -1589,7 +1645,7 @@ for (const [id, label, options, reason, check] of [
       assert.equal(existsSync(runRecord(run, 'go')), false, 'the run was told to go');
       assert.equal(run.facts.some((fact) => typeof fact.runId === 'string'), false, 'something of the run reported');
       await sleep(1000);
-      assert.deepEqual(tokenProcesses(run.token), [], 'a process of the refused run is alive');
+      assert.deepEqual(runProcesses(run), [], 'a process of the refused run is alive');
       assert.equal(lockFree(run.machineLock), true, 'the machine lock is held after the run');
       assert.deepEqual(readdirSync(run.lockDir).filter((name) => name.endsWith('.tmp')), [], 'a temporary holder record was left behind');
       check(run);
@@ -2125,11 +2181,13 @@ test('[D1] the remote script killed, then the guardian cannot write its done rec
 // of a record while such work is in flight. And a reading of the go record by the keeper that failed or
 // came back cut short is no reading (L2e-L2g, as E3g reads it): it never decides that no guardian went.
 
-// E3h: a fault at the lookup boundary (L1f, L2i). A library preloaded into everything of the run
-// (LD_PRELOAD in the run's environment, which the keeper and its reader inherit) makes every open, stat
-// and access of a path that is there and whose name ends with LAB_FAULT_SUFFIX fail with EIO, while
-// the file LAB_FAULT_FLAG exists. A path that is not there goes on to the system, which answers ENOENT.
-// It is built once per proof, with the host's C compiler.
+// E3h: a fault at the lookup boundary (L1f, L2i). A library preloaded into every node of the run makes
+// every open, stat and access of a path that is there and whose name ends with LAB_FAULT_SUFFIX fail
+// with EIO, while the file LAB_FAULT_FLAG exists. A path that is not there goes on to the system, which
+// answers ENOENT. It is built once per proof, with the host's C compiler. meh4: the keeper starts with
+// nothing of the run's environment, so the fault reaches its record reader through the node the script
+// gives it: a stand-in for node, first on the script's PATH, that sets the fault and becomes the real
+// node.
 const LOOKUP_FAULT_SOURCE = String.raw`#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -2175,7 +2233,7 @@ int eaccess(const char *p, int m) { if (faulted(p)) return -1; NEXT(eaccess); re
 int faccessat(int d, const char *p, int m, int f) { if (faulted(p)) return -1; NEXT(faccessat); return next(d, p, m, f); }
 `;
 let lookupFaultDir = null;
-// The fault for one case: its flag (absent until the case creates it) and the run's environment for it.
+// The fault for one case: its flag (absent until the case creates it) and the node directory for the run.
 function lookupFault(name) {
   if (!lookupFaultDir) {
     const dir = mkdtempSync(join(tmpdir(), 'lab-lookup-fault-'));
@@ -2186,23 +2244,32 @@ function lookupFault(name) {
     lookupFaultDir = dir;
   }
   const library = join(lookupFaultDir, 'fault.so');
-  const flag = join(lookupFaultDir, `${name}-${randomBytes(4).toString('hex')}.flag`);
-  return {library, flag, env: {LD_PRELOAD: library, LAB_FAULT_SUFFIX: '.go', LAB_FAULT_FLAG: flag}};
+  const tag = `${name}-${randomBytes(4).toString('hex')}`;
+  const flag = join(lookupFaultDir, `${tag}.flag`);
+  const nodeDir = join(lookupFaultDir, `${tag}-node`);
+  const node = join(nodeDir, 'node');
+  mkdirSync(nodeDir);
+  writeFileSync(node, `#!/bin/sh\nLD_PRELOAD='${library}' LAB_FAULT_SUFFIX=.go LAB_FAULT_FLAG='${flag}'\nexport LD_PRELOAD LAB_FAULT_SUFFIX LAB_FAULT_FLAG\nexec '${process.execPath}' "$@"\n`);
+  chmodSync(node, 0o755);
+  return {library, flag, nodeDir, node};
 }
-// That the run's environment reached the keeper: each variable as given, and BASHOPTS with the option
-// given among the ones it lists (a shell that took BASHOPTS from its environment exports it again with
-// every option it has set).
-function assertKeeperEnvironment(pid, env) {
-  const environ = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
-  for (const [name, value] of Object.entries(env)) {
-    const found = environ.find((entry) => entry.startsWith(`${name}=`))?.slice(name.length + 1);
-    assert.ok(name === 'BASHOPTS' ? (found ?? '').split(':').includes(value) : found === value, `the keeper does not run with ${name}=${value} (${name}=${found})`);
+// That the fault is in force where the keeper reads records: the keeper was given the fault's node, and
+// that node, while the flag exists, reads a go record that is there as unknown and one that is not
+// there as absent, where this process's own node reads the same record whole.
+function assertFaultInForce(keeperPid, fault) {
+  const argv = readFileSync(`/proc/${keeperPid}/cmdline`, 'utf8').split('\0');
+  const at = argv.indexOf('--keep');
+  assert.equal(at === -1 ? null : argv[at + 4], fault.node, `the keeper was not given the fault's node: ${JSON.stringify(argv)}`);
+  assert.ok(existsSync(fault.flag), 'the fault is not in force');
+  const probe = join(dirname(fault.flag), `probe-${randomBytes(4).toString('hex')}.go`);
+  writeFileSync(probe, 'go=1:2\n');
+  try {
+    const read = (node, path) => spawnSync(node, [join(HERE, 'lab-supervisor.mjs'), '--record', path], {encoding: 'latin1', env: {PATH: process.env.PATH}}).stdout;
+    assert.deepEqual([read(fault.node, probe), read(fault.node, `${probe}.not-there.go`), read(process.execPath, probe)], ['unknown\n', 'absent\n', 'whole go=1:2\n'],
+      'the fault does not act through the fault\'s node as it should');
+  } finally {
+    rmSync(probe, {force: true});
   }
-}
-// That the fault is in force in the keeper: in its environment, and loaded.
-function assertFaultLoaded(pid, fault) {
-  assertKeeperEnvironment(pid, fault.env);
-  assert.ok(readFileSync(`/proc/${pid}/maps`, 'utf8').includes(fault.library), 'the lookup fault is not loaded in the keeper');
 }
 
 // A stand-in's body that pauses the process running it until <root>/<name>-continue exists, after it
@@ -2222,7 +2289,7 @@ const goOn = (run, name) => writeFileSync(join(run.root, `${name}-continue`), ''
 // that the teardown never waits on a keeper that waits on it (bead lagrange-images-6q4t).
 function endPaused(run, name) {
   const pid = Number(safeRead(join(run.root, `${name}-paused`)));
-  if (pid > 0 && tokenProcesses(run.token).includes(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  if (pid > 0 && runProcesses(run).includes(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
 }
 // A stand-in for mv that pauses the remote script's own rename onto the run's `<name>` record (never
 // one of the holders' renames), once, while <root>/rename-pauses exists: at `rename`.
@@ -2242,12 +2309,14 @@ for (const [id, faulted] of [['L1', false], ['L1f', true]]) {
   test(`[${id}] the remote script killed while its guardian's launcher has not yet started the guardian's scope${faulted ? ', with every lookup of a go record that is there failing (E3h: the control of L2i, a go record that never comes and is absent through the same fault)' : ''}: the keeper takes no step until that launch has ended, nothing of the run outlives the release, and both locks go only after the four-scope gate settles`, GCASE, async (t) => {
     const fault = faulted ? lookupFault(id) : null;
     if (fault) writeFileSync(fault.flag, '');
-    const run = await startRun({standIns: {'systemd-run': (runId, root) => unitStandIn(guardianUnitName(runId), pauseThen(root, 'launcher'))}, env: fault?.env ?? {}});
+    const run = await startRun({standIns: {'systemd-run': (runId, root) => unitStandIn(guardianUnitName(runId), pauseThen(root, 'launcher'))},
+      ...(fault ? {nodeBinDir: fault.nodeDir} : {})});
     try {
       const launcher = await pausedAt(run, 'launcher');
       const keeper = keeperOf(run);
       assert.ok(keeper && alive(keeper.pid), `no keeper: ${JSON.stringify(keeper)}`);
-      if (fault) assertFaultLoaded(keeper.pid, fault);
+      run.keeperEnviron = environOf(keeper.pid);
+      if (fault) assertFaultInForce(keeper.pid, fault);
       assert.equal(unitState(guardianUnitName(run.runId)).loadState, 'not-found', 'the guardian\'s scope was started before its launcher went on');
       const contenders = await contendBoth(run, []);
       const killedAt = Date.now();
@@ -2302,7 +2371,8 @@ for (const [id, faulted] of [['L1', false], ['L1f', true]]) {
 // with GO= and names the script, gone by then, with BASHOPTS=nocasematch in the run's environment
 // (L2h); or it is there and whole, and every lookup of it fails with EIO (L2i, the lookup fault).
 // Until the keeper can read a go record whole, the run goes on with both locks held; then it waits for
-// the guardian the record names.
+// the guardian the record names. meh4: neither QUOTING_STYLE nor BASHOPTS reaches the keeper (its
+// allow-list, checked as every such case ends), and the fault reaches it through the run's node.
 const goUnreadable = {spoil: ({go}) => chmodSync(go, 0o000)};
 const goCut = {spoil: ({go, text}) => { writeFileSync(`${go}.cut`, text.slice(0, -1)); renameSync(`${go}.cut`, go); }};
 const goOtherCase = {
@@ -2311,7 +2381,7 @@ const goOtherCase = {
 };
 const goLookupFails = (id) => {
   const fault = lookupFault(id);
-  return {env: fault.env, fault, there: true, spoil: () => writeFileSync(fault.flag, ''), mend: () => rmSync(fault.flag, {force: true})};
+  return {fault, there: true, spoil: () => writeFileSync(fault.flag, ''), mend: () => rmSync(fault.flag, {force: true})};
 };
 for (const [id, label, make] of [
   ['L2e', 'cannot be read (its mode is 000)', () => goUnreadable],
@@ -2322,16 +2392,15 @@ for (const [id, label, make] of [
 ]) {
   test(`[${id}] the remote script killed while its input's writer lives on, and the go record ${label}: the run goes on with both locks held, and once the record is whole again it takes the controller's end command and the keeper's gate settles it once the guardian is done`, GCASE, async (t) => {
     const {env = {}, spoil, mend = null, fault = null, there = false} = make(id);
-    const run = await startedTree({input: 'independent', env});
+    const run = await startedTree({input: 'independent', env, ...(fault ? {nodeBinDir: fault.nodeDir} : {})});
     const go = runRecord(run, 'go');
     try {
       assert.notEqual(process.getuid(), 0, 'a mode of 000 keeps nothing from root');
       const text = readFileSync(go, 'utf8');
       assert.match(text, /^go=\d+:\d+\n$/, 'the go record was not whole before the case spoiled it');
-      assertKeeperEnvironment(run.keeper.pid, env);
-      if (fault) assertFaultLoaded(run.keeper.pid, fault);
       const contenders = await contendBoth(run);
       spoil({go, text, run});
+      if (fault) assertFaultInForce(run.keeper.pid, fault);
       process.kill(run.bash.pid, 'SIGKILL');
       await run.within(run.exited, 10_000, 'the remote script\'s death');
       // The handoff comes before the keeper's reading of the go record; then past several of its polls.
@@ -2463,6 +2532,17 @@ test('[L3rel] the remote script killed while the rename of its release record is
 // line's end) appears while the script lives. It lets the keeper go neither then nor once the script is
 // gone: both locks stay held while the run's tree runs and after it has ended, until the record is
 // absent; then the keeper takes the run over and its four-scope gate settles it.
+// A startup file that turns nocasematch on, made once per proof (L4f).
+let caselessStartupFile = null;
+function caselessStartup() {
+  if (!caselessStartupFile) {
+    const dir = mkdtempSync(join(tmpdir(), 'lab-caseless-'));
+    process.on('exit', () => rmSync(dir, {recursive: true, force: true}));
+    caselessStartupFile = join(dir, 'startup.sh');
+    writeFileSync(caselessStartupFile, 'shopt -s nocasematch\n');
+  }
+  return caselessStartupFile;
+}
 for (const [id, marker, label, env = {}] of [
   ['L4a', 'released=early\n', 'a whole release record that is not the script\'s'],
   ['L4b', 'released=script', 'a release record without its line\'s end'],
@@ -2470,13 +2550,15 @@ for (const [id, marker, label, env = {}] of [
   // drops.
   ['L4c', 'released=scr\0ipt\n', 'a release record of the script\'s own text with a NUL byte inside'],
   // E3h: the script's own text in other capitals, which a pattern takes for it once nocasematch, in
-  // the run's environment, reaches the keeper's shell.
+  // the run's environment, reaches the keeper's shell. meh4: it no longer does (the allow-list).
   ['L4d', 'released=SCRIPT\n', 'a whole release record of the script\'s text in other capitals, with BASHOPTS=nocasematch in the run\'s environment,', {BASHOPTS: 'nocasematch'}],
+  // meh4: the same, with BASH_ENV turning nocasematch on in the run's environment instead (the bead's
+  // falsification). The startup file runs in the script's own shell alone.
+  ['L4f', 'released=SCRIPT\n', 'a whole release record of the script\'s text in other capitals, with BASH_ENV turning nocasematch on in the run\'s environment,', () => ({BASH_ENV: caselessStartup()})],
 ]) {
   test(`[${id}] ${label} appears while the remote script lives: the keeper keeps custody, also once the script is killed and the run has ended, and settles the run only once that record is gone`, GCASE, async (t) => {
-    const run = await startedTree({input: 'independent', env});
+    const run = await startedTree({input: 'independent', env: typeof env === 'function' ? env() : env});
     try {
-      assertKeeperEnvironment(run.keeper.pid, env);
       const contenders = await contendBoth(run);
       writeFileSync(runRecord(run, 'released'), marker);
       // Past two of the keeper's polls, then the script killed while the run's tree goes on.
@@ -2521,12 +2603,12 @@ for (const [id, marker, label, env = {}] of [
 }
 
 // E3h: the control of L4d. With BASHOPTS=nocasematch in the run's environment, a run that ends on its
-// own: the script's own release, exact, lets the keeper go, and the script's gate settles the run.
+// own: the script's own release, exact, lets the keeper go, and the script's gate settles the run. The
+// script's own shell takes nocasematch; meh4: the keeper does not.
 test('[L4e] a run that ends on its own with BASHOPTS=nocasematch in the run\'s environment: the script\'s exact release lets the keeper go, with no handoff and no word of the keeper\'s that it could not read the release, and the locks go after the script\'s gate settles the run', GCASE, async (t) => {
   const env = {BASHOPTS: 'nocasematch'};
   const run = await startedTree({env});
   try {
-    assertKeeperEnvironment(run.keeper.pid, env);
     const contenders = await contendBoth(run);
     run.bash.stdin.write('{"end":true}\n');
     run.bash.stdin.end();
@@ -2547,3 +2629,115 @@ test('[L4e] a run that ends on its own with BASHOPTS=nocasematch in the run\'s e
     await run.cleanup();
   }
 });
+
+// meh4: the run's environment carries bash startup state or a node option. L5a: SHELLOPTS=errexit,
+// which would end the keeper at its first command that answers non-zero. L5b: BASH_ENV, a file that
+// turns nocasematch on and logs each bash that runs it. L5c: exported functions `read` and `cat` that
+// log each call and go on as the builtin and the program: `read` takes the keeper's reader's answer,
+// and every holder reads with `cat`. L5d: NODE_OPTIONS requiring a hook that answers `absent` to any
+// reading of a go record and logs every reading. Each is first shown to work on a plain child. Then the
+// script is killed while its input's writer lives on: the keeper hands off with both locks held and
+// reads the go record whole, the tree runs on, and once the controller's end command has ended the
+// run the keeper's gate settles it. No bash but the script's own shell, which took the startup file
+// and the functions before its first line, runs them, and no reading of a record takes the hook. The
+// keeper's environment is its allow-list (as every such case ends).
+const logLine = (log) => `printf '%s %s\\n' "$$" "$(tr '\\0\\n' '  ' < /proc/$$/cmdline | cut -c1-160)" >> '${log}'`;
+const HOSTILE = [
+  ['L5a', 'SHELLOPTS=errexit', () => ({
+    env: {SHELLOPTS: 'errexit'},
+    control: (env) => {
+      const plain = spawnSync('bash', ['-c', 'false; echo went-on'], {encoding: 'utf8', env: {...process.env, ...env}});
+      assert.deepEqual([plain.status, plain.stdout], [1, ''], 'errexit from the environment did not end a plain bash at its first failing command');
+    },
+  })],
+  ['L5b', 'BASH_ENV, a startup file that turns nocasematch on', (dir, log) => {
+    const startup = join(dir, 'startup.sh');
+    writeFileSync(startup, `shopt -s nocasematch\n${logLine(log)}\n`);
+    return {
+      env: {BASH_ENV: startup},
+      what: 'the run\'s startup file',
+      control: (env) => {
+        const plain = spawnSync('bash', ['-c', 'shopt -q nocasematch && echo caseless'], {encoding: 'utf8', env: {...process.env, ...env}});
+        assert.equal(plain.stdout, 'caseless\n', 'a plain bash did not run the startup file');
+        return 1;
+      },
+    };
+  }],
+  ['L5c', 'exported functions read and cat', (dir, log) => ({
+    env: {'BASH_FUNC_read%%': `() { ${logLine(log)}; builtin read "$@"; }`, 'BASH_FUNC_cat%%': `() { ${logLine(log)}; command cat "$@"; }`},
+    what: 'the run\'s exported functions',
+    control: (env) => {
+      const plain = spawnSync('bash', ['-c', 'IFS= read -r x <<< hi; cat /dev/null; echo "$x"'], {encoding: 'utf8', env: {...process.env, ...env}});
+      assert.equal(plain.stdout, 'hi\n', 'the exported read did not go on as the builtin');
+      return 2;
+    },
+  })],
+  ['L5d', 'NODE_OPTIONS requiring a hook that answers absent for a go record', (dir, log) => {
+    const hook = join(dir, 'hook.cjs');
+    writeFileSync(hook, `const at = process.argv.indexOf('--record');
+if (at !== -1) {
+  require('node:fs').appendFileSync(${JSON.stringify(log)}, process.pid + ' ' + process.argv.slice(1).join(' ') + '\\n');
+  if (String(process.argv[at + 1]).endsWith('.go')) { process.stdout.write('absent\\n'); process.exit(0); }
+}
+`);
+    return {
+      env: {NODE_OPTIONS: `--require=${hook}`},
+      what: 'the run\'s node option',
+      control: (env) => {
+        const go = join(dir, 'there.go');
+        writeFileSync(go, 'go=1:2\n');
+        const hooked = spawnSync(process.execPath, [join(HERE, 'lab-supervisor.mjs'), '--record', go], {encoding: 'utf8', env: {...process.env, ...env}});
+        assert.equal(hooked.stdout, 'absent\n', 'the hook did not answer for a go record that is there');
+        return 1;
+      },
+    };
+  }],
+];
+for (const [id, label, make] of HOSTILE) {
+  test(`[${id}] the remote script killed while its input's writer lives on, with ${label} in the run's environment: none of it reaches the keeper, its record reader or its gate, and no bash the script starts runs it; the keeper keeps custody and its gate settles the run once the guardian is done`, GCASE, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), `lab-${id}-`));
+    const log = join(dir, 'log');
+    writeFileSync(log, '');
+    const lines = () => safeRead(log).split('\n').filter(Boolean);
+    const {env, what = null, control} = make(dir, log);
+    const logged = control(env) ?? 0;
+    assert.equal(lines().length, logged, `the fixture's plain child logged ${JSON.stringify(lines())}`);
+    writeFileSync(log, '');
+    let run = null;
+    try {
+      run = await startedTree({input: 'independent', env});
+      const contenders = await contendBoth(run);
+      process.kill(run.bash.pid, 'SIGKILL');
+      await run.within(run.exited, 10_000, 'the remote script\'s death');
+      await laterFact(run, isHandOver, 15_000);
+      await sleep(3000);
+      const tree = Object.fromEntries(Object.entries(run.tree.pids).map(([name, pid]) => [name, alive(pid)]));
+      t.diagnostic(`3 s after the handoff: tree alive ${JSON.stringify(tree)}; keeper ${JSON.stringify(evidenceOf(run).filter((fact) => fact.t === 'keeper' || fact.t === 'guardian-lost' || fact.t === 'stopped'))}; log ${JSON.stringify(lines())}`);
+      assert.ok(Object.values(tree).every(Boolean), 'the tree did not outlive the handoff');
+      assert.equal(factOf(run, (fact) => fact.t === 'stopped'), null, 'the run stopped although its input is still open');
+      assert.equal(factOf(run, (fact) => fact.t === 'guardian-lost'), null, 'a live guardian was reported lost');
+      assert.equal(factOf(run, (fact) => fact.t === 'settled' || fact.t === 'released'), null, 'a gate settled or released the run while it goes on');
+      assert.deepEqual([lockFree(run.machineLock), lockFree(run.checkoutLock)], [false, false], 'a lock is free while the run goes on');
+      assert.equal(holderRecord(run)?.pid, run.keeper.pid, 'the holder record does not name the keeper');
+      assert.ok(alive(run.guardian.pid), 'the guardian is gone while the run goes on');
+      for (const each of contenders) assert.equal(await gotYet(each), 'waiting', 'a contender got its lock while the run goes on');
+      assert.equal(factOf(run, (fact) => fact.t === 'keeper' && fact.phase === 'unknown'), null, 'the keeper could not read a record of the run, or tell whether the script lives');
+      run.write('{"end":true}\n');
+      const finished = await laterFact(run, (fact) => fact.t === 'supervision' && fact.phase === 'finished', 30_000);
+      assert.deepEqual([finished.driverCode, finished.stop, finished.empty], [0, null, true], JSON.stringify(finished));
+      await holdersGone(run, run.guardian);
+      assert.equal((await laterFact(run, (fact) => fact.t === 'guardian' && fact.phase === 'done')).code, 0);
+      await assertContendersAfterSettle(run, contenders, {gate: 'keeper'});
+      await assertSettlement(run, {lifecycle: 'handoff', gate: 'keeper'});
+      if (what) {
+        const others = lines().filter((line) => Number(line.slice(0, line.indexOf(' '))) !== run.bash.pid);
+        assert.deepEqual(others, [], `a bash other than the script's own shell ran ${what}, or a reading of a record took it`);
+      }
+      await assertNothingLeft(run, {except: [run.sibling.pid]});
+    } finally {
+      run?.sibling?.kill('SIGKILL');
+      await run?.cleanup();
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+}

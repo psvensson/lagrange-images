@@ -243,8 +243,13 @@ test('the worker program is valid bash, holds the machine and then the checkout,
     '.lab/guardian.sh': REMOTE.guardianSource, '.lab/thermal-owner.mjs': REMOTE.thermalOwnerSource,
   });
   // The keeper: its own scope, under limits, and session; it holds both locks, is told this script's
-  // pid and start time, gets no input, and does not hold the in-flight lock.
-  assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-keeper\.scope" -p CPUQuota=50% -p MemoryMax=256M -p TasksMax=32 -- setsid bash \.lab\/guardian\.sh --keep "\$RUN" \$\$ "\$SSTART" "\$NODE" <\/dev\/null 7>&- &\nKPID=\$!\n/);
+  // pid and start time, gets no input, and does not hold the in-flight lock. It starts with nothing of
+  // the run's environment but its allow-list (bead lagrange-images-meh4).
+  assert.match(script, /\nsystemd-run --user --scope --quiet --collect --unit="lab-images-\$RUN-keeper\.scope" -p CPUQuota=50% -p MemoryMax=256M -p TasksMax=32 -- env -i \$\{PATH\+"PATH=\$PATH"\} \$\{HOME\+"HOME=\$HOME"\} \$\{USER\+"USER=\$USER"\} \$\{LOGNAME\+"LOGNAME=\$LOGNAME"\} \$\{XDG_RUNTIME_DIR\+"XDG_RUNTIME_DIR=\$XDG_RUNTIME_DIR"\} \$\{DBUS_SESSION_BUS_ADDRESS\+"DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS"\} setsid bash \.lab\/guardian\.sh --keep "\$RUN" \$\$ "\$SSTART" "\$NODE" <\/dev\/null 7>&- &\nKPID=\$!\n/);
+  assert.equal((script.match(/ -- env -i /g) ?? []).length, 1, 'only the keeper is started with env -i');
+  // Before anything else: nothing the script starts takes the bash startup state it inherited.
+  assert.ok(script.startsWith('set -u\n') && script.indexOf('\nexport -n SHELLOPTS BASHOPTS\nunset BASH_ENV ENV\nfor _f in $(compgen -A function); do unset -f "$_f"; done\nunset _f\nDIR=') > 0,
+    'the script begins by removing the bash startup state it inherited from what it starts');
   assert.equal((script.match(/7>&-/g) ?? []).length, 1, 'only the keeper is started without the in-flight lock');
   assert.deepEqual({...KEEPER_LIMITS}, {cpuQuotaPercent: 50, memoryMax: '256M', tasksMax: 32});
   assert.match(script, /\nkeeper_ready\(\) \{ KPROOF=\$\(bash \.lab\/guardian\.sh --verify keeper "\$RUN" "\$KPID" "\$LAB_LOCK_DIR\/machine\.lock" "\$DIR\/\.lab\/lock" \$\$ "\$SSTART" <\/dev\/null 2>&1\); \}\n/);
@@ -629,6 +634,94 @@ test('[RC6] the keeper takes the reader\'s answer only when it is exactly `whole
     }
     assert.deepEqual(keeper(path, envOf(false), join(dir, 'no-node')), {code: 0, out: 'unknown\n'}, 'a reader that cannot start');
   });
+});
+
+// meh4: what the remote script starts, as it starts it, from an environment that carries bash startup
+// state and a node option. The script's own beginning, up to its first line of work, then two children:
+// one started as the script starts the guardian and the holders' checks, and one started as it starts
+// the keeper (the rendered launch up to `setsid`). Each child says what it took: errexit, nocasematch,
+// its functions, whether the startup file ran, and the names in its environment as it was started.
+test('[RE1] nothing the remote script starts takes the bash startup state it inherited, and the release keeper starts with nothing of the run\'s environment but its allow-list: no option, startup file, function or node option of the run reaches it', () => {
+  const script = renderRemoteScript(REMOTE);
+  const beginning = script.slice(0, script.indexOf('\nDIR=') + 1);
+  const keeperLine = script.split('\n').find((line) => line.includes('--unit="lab-images-$RUN-keeper.scope"'));
+  const from = keeperLine.indexOf(' -- ') + 4;
+  const to = keeperLine.indexOf('setsid bash .lab/guardian.sh --keep ');
+  const launch = to > from ? keeperLine.slice(from, to) : '';
+  const dir = mkdtempSync(join(tmpdir(), 'lab-startup-'));
+  try {
+    const startup = join(dir, 'startup.sh');
+    writeFileSync(startup, 'RAN_STARTUP=yes\n');
+    // The child's errexit, nocasematch, functions, whether the startup file ran, and the names of the
+    // environment it was started with (an exported function's body may span lines: its first is a name).
+    const probe = join(dir, 'probe.sh');
+    writeFileSync(probe, `printf '%s|%s|%s|%s|%s\\n' "\${-//[^e]/}" "$(shopt -q nocasematch && echo nocasematch)" "$(declare -F | tr '\\n' ,)" "\${RAN_STARTUP:-}" "$(tr '\\0' '\\n' < /proc/$$/environ | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_%]*\\)=.*/\\1/p' | sort | tr '\\n' ,)"\n`);
+    const text = `${beginning}printf 'guardian %s\\n' "$(bash '${probe}')"
+printf 'keeper %s\\n' "$(${launch} bash '${probe}')"
+`;
+    const allowed = ['PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'];
+    const env = {PATH: process.env.PATH, HOME: '/home/proof', USER: 'proof', LOGNAME: 'proof', XDG_RUNTIME_DIR: '/run/user/proof', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/proof/bus',
+      SHELLOPTS: 'errexit', BASHOPTS: 'nocasematch', BASH_ENV: startup, ENV: startup, 'BASH_FUNC_hostile%%': '() { :; }', NODE_OPTIONS: '--max-old-space-size=64', LAB_RUN_VALUE: 'kept'};
+    const result = spawnSync('bash', ['-c', text], {encoding: 'utf8', env});
+    const said = Object.fromEntries(result.stdout.trim().split('\n').map((line) => [line.slice(0, line.indexOf(' ')), line.slice(line.indexOf(' ') + 1).split('|')]));
+    assert.equal(result.status, 0, `the script's beginning did not run through: ${result.stderr}`);
+    // [errexit, nocasematch, functions, startup file, environment names]
+    const [gErr, gCase, gFunctions, gStartup, gNames] = said.guardian ?? [];
+    assert.deepEqual([gErr, gCase, gFunctions, gStartup], ['', '', '', ''], `what the script starts took the script's bash startup state: ${JSON.stringify(said.guardian)}`);
+    const guardianNames = gNames.split(',').filter(Boolean);
+    for (const name of ['SHELLOPTS', 'BASHOPTS', 'BASH_ENV', 'ENV', 'BASH_FUNC_hostile%%']) assert.ok(!guardianNames.includes(name), `what the script starts was given ${name}`);
+    for (const name of ['NODE_OPTIONS', 'LAB_RUN_VALUE', ...allowed]) assert.ok(guardianNames.includes(name), `the run's own ${name} did not stay the run's`);
+    const [kErr, kCase, kFunctions, kStartup, kNames] = said.keeper ?? [];
+    assert.deepEqual([kErr, kCase, kFunctions, kStartup], ['', '', '', ''], `the keeper took the run's bash startup state: ${JSON.stringify(said.keeper)}`);
+    assert.deepEqual(kNames.split(',').filter(Boolean), [...allowed].sort(), 'the keeper was started with something of the run\'s environment beyond its allow-list');
+    // Only the names that are set: a name the script does not have is not given to the keeper empty.
+    const sparse = spawnSync('bash', ['-c', text], {encoding: 'utf8', env: {PATH: process.env.PATH, HOME: '/home/proof', NODE_OPTIONS: '--max-old-space-size=64'}});
+    const keeperSparse = sparse.stdout.split('\n').find((line) => line.startsWith('keeper '))?.split('|')[4];
+    assert.equal(keeperSparse, 'HOME,PATH,', `the keeper of a script with only PATH and HOME: ${sparse.stdout} ${sparse.stderr}`);
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+// The keeper's comparisons on what a record says (meh4 keeps nocasematch from reaching the keeper; these
+// stay byte for byte all the same): the live and the post-death release readings and the go reading,
+// each as the holders' program has it, run with `record` standing in for the reader and answering a
+// whole record, with and without BASHOPTS=nocasematch.
+test('[RC7] the keeper compares what a record says byte for byte, also with BASHOPTS=nocasematch: both release readings take only released=script, and the go reading only a record that begins with go=', () => {
+  const holders = readFileSync(HOLDERS, 'utf8');
+  const keeper = holders.slice(holders.indexOf('\nif [ "$ROLE" = keeper ]; then\n'), holders.indexOf('\n# The guardian.\n'));
+  const blocks = (anchor) => {
+    const found = [];
+    for (let at = keeper.indexOf(anchor); at !== -1; at = keeper.indexOf(anchor, at + 1)) {
+      const end = keeper.indexOf('\n    esac\n', at);
+      found.push(keeper.slice(at, end + '\n    esac\n'.length));
+    }
+    return found;
+  };
+  const releases = blocks('\n    record "$RELEASED"\n');
+  const goes = blocks('\n    record "$RUNS/$RUN.go"\n');
+  assert.equal(releases.length, 2, 'the live and the post-death release readings');
+  assert.equal(goes.length, 1, 'the go reading');
+  const run = (block, line, caseless) => spawnSync('bash', ['-c', `record() { REC=$LINE; return 0; }
+leave_released() { echo leaves; exit 0; }
+fact() { :; }
+MARKED=0 GPID=
+while :; do${block}  break
+done
+echo "stays pid=$GPID"
+`], {encoding: 'utf8', env: {PATH: process.env.PATH, LINE: line, ...(caseless ? {BASHOPTS: 'nocasematch'} : {})}}).stdout.trim();
+  for (const caseless of [false, true]) {
+    const how = caseless ? ' (BASHOPTS=nocasematch)' : '';
+    for (const [index, block] of releases.entries()) {
+      const which = index === 0 ? 'the live' : 'the post-death';
+      assert.equal(run(block, 'released=script', caseless), 'leaves', `${which} release reading of the script's release${how}`);
+      for (const other of ['released=SCRIPT', 'Released=script', 'released=scripT', 'RELEASED=SCRIPT']) {
+        assert.equal(run(block, other, caseless), 'stays pid=', `${which} release reading of ${other}${how}`);
+      }
+    }
+    assert.equal(run(goes[0], 'go=12:34', caseless), 'stays pid=12', `the go reading of a go record${how}`);
+    for (const other of ['GO=12:34', 'Go=12:34', 'gO=12:34']) assert.equal(run(goes[0], other, caseless), 'stays pid=', `the go reading of ${other}${how}`);
+  }
 });
 
 test('the worker program refuses a directory, limit, identity or holder value it could misuse', () => {

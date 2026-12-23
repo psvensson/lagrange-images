@@ -25,7 +25,10 @@
 #   bash .lab/guardian.sh --record <path> <node>
 #
 # The keeper runs in its own scope, lab-images-<run id>-keeper.scope, outside the four the gate proves,
-# and its own session. It inherits fds 8 and 9 and starts nothing of the run. It:
+# and its own session. It inherits fds 8 and 9 and starts nothing of the run. The remote script starts
+# it with nothing of the run's environment but PATH, HOME, USER, LOGNAME, XDG_RUNTIME_DIR and
+# DBUS_SESSION_BUS_ADDRESS (env -i; bead lagrange-images-meh4), and the guardian and every other
+# holder the script starts without the bash startup state the script inherited. It:
 #  1. writes its readiness record (.lab/runs/<run id>.keeper), which the script proves from outside
 #     (`--verify keeper`: alive as recorded, fds 8 and 9 holding the two flocks, its own session and
 #     scope, watching the script's own pid and start time) before anything of the run starts;
@@ -65,8 +68,8 @@
 # Every record goes in whole or not at all (`put`): written beside its place, then renamed onto it. A
 # record the keeper decides on is read by the run's record reader (`record`): whole, absent, or unknown.
 # What it says is compared byte for byte (`[ = ]`), never through a pattern: `case`, `==` and `=~` follow
-# the shell's options, and the keeper's shell takes them from the run's environment (nocasematch in
-# BASHOPTS).
+# the shell's options. The keeper's shell takes none from the run's environment (bead
+# lagrange-images-meh4); the comparisons stay byte for byte all the same.
 set -u
 
 # The fields of /proc/<pid>/stat from the third on, in STAT (STAT[0] is field 3, STAT[19] field 22),
