@@ -209,6 +209,220 @@ same time at 4 slots as at 11 while its longest file ran 25% faster. The run end
 receipt under `~/.cache/lagrange-images/lab-receipts/` naming the exact tree it tested and every
 file's measured time.
 
+**Every run on a worker is supervised** (bead `lagrange-images-idhw`). The session first takes the
+machine's lock, `${LAB_LOCK_DIR:-$HOME/.lab}/machine.lock`, with a wait of 600 s, and writes its
+holder record, as the Lagrange repository's `docs/development/home-lab.md` sets out. A machine held
+for the whole wait refuses the run (exit 98), and its files go to the other workers. Inside that
+lock it takes the checkout's own lock.
+
+Two processes hold the two locks, and a third launches the run (bead `lagrange-images-1abv`, E3d).
+The session script holds them, and so does its release keeper, `scripts/lab-guardian.sh --keep`, in a
+scope of its own, `lab-images-<run id>-keeper.scope`, outside the four the gate proves, and in its own
+session. The keeper inherits the same two open locks; nothing re-opens or re-acquires either. It
+launches nothing, reads no input, and runs with the thermal reader's limits (50% of a CPU, 256M, 32
+tasks). It starts with nothing of the run's environment but `PATH`, `HOME`, `USER`, `LOGNAME`,
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, those of them the script has (`env -i`; bead
+`lagrange-images-meh4`): no shell option, startup file, exported function or node option of the run
+reaches it, its record reader or its gate. The script itself begins by setting its own shell
+options, whatever it took from its environment or a startup file: those of a plain non-interactive
+bash and `nounset` on, every other `set -o` option off (`errexit` among them, which would end it at a
+wait or a kill that answers non-zero, with its gate unsettled), and each `shopt` option that changes
+what its own words mean off. Turning `posix` off also unsets `POSIXLY_CORRECT`. It then removes from
+what it starts the bash startup state it inherited: `SHELLOPTS` and `BASHOPTS` are no longer
+exported, `BASH_ENV` and `ENV` are unset, and every function it inherited is removed by its name, read
+as a whole line without globbing, whatever `IFS` was. It proves all of this (no function left, none of
+that state in its environment, `IFS` unset, its options as set) or refuses the run before it takes a
+lock (exit 70). The rest of the run's environment (`NODE_OPTIONS` among it) stays the run's. Code that
+a startup file runs in the script's own shell before its first line is outside what this guards. The guardian, `scripts/lab-guardian.sh`, in `lab-images-<run id>-guardian.scope` and its own
+session, only launches: it is started with both locks closed, so neither it nor the supervisor nor the
+tree holds one. The script first reads its own start time (a read it cannot complete refuses the run,
+exit 70), then takes the run's in-flight lock, `.lab/runs/<run id>.inflight`, on its descriptor 7
+(one it cannot take refuses the run, exit 70; bead `lagrange-images-1abv`, E3e). Everything it starts
+from then on holds that lock with it, except the keeper: each record's rename, each gate pass, each
+check, and the guardian's launcher, until the guardian has its go and lets go of it. It is no lock on
+the machine: it only marks the script's work in flight. Then the script starts the keeper with its pid
+and start time, and proves the keeper ready from outside before anything else: the process it
+launched is alive as recorded, its descriptors 8 and 9 hold the machine's and the checkout's flock,
+it leads its own session in its own scope, it watches this script, and it has the in-flight lock open
+on its own descriptor 6 without holding it. A keeper not proven ready within 10 s is killed, the gate
+settles, and the run is refused (exit 72) before the guardian starts. The script then proves the
+guardian ready the same way, except that it must hold neither lock, and must hold the in-flight lock
+on its descriptor 7. A guardian not proven ready within 10 s is killed with its launcher,
+the gate runs, and the run is refused (exit 72). Every record the holders keep is written whole or not
+at all, beside its place and then renamed onto it, and every write is checked. A holder record that
+cannot be written refuses the run before anything starts (exit 70). A keeper or guardian that cannot
+write its readiness record leaves at once, and the run is refused (exit 72). If the script cannot
+write the gate's record of the guardian's scope, or the go itself, the guardian is killed, the gate
+settles, and the run is refused (exit 72). Only once both records are in place does the script write
+the go, and only then does the guardian start the supervisor; when the supervisor has exited, the
+guardian writes its done record with the supervisor's code and leaves.
+
+The run is released once, by its gate owner: the script while it lives, the keeper once it has taken
+the run over. The script releases it after its gate has settled, and only after proving the keeper
+still alive as recorded and still holding both locks: then it writes `.lab/runs/<run id>.released`
+and exits, and the keeper, seeing that record, removes the holder record if it is still this run's
+and leaves. A keeper not proven at that moment is reported lost (`keeper-lost`, exit 79, and no
+release record): the script has held both locks until its gate settled, but the run had no second
+holder. The keeper reads the release record once a second, in the checked way described below, and
+observes the script. Only the script's own release record, whole as the script writes it and the
+same byte for byte (`released=script`, the one line both of the keeper's loops ask for), lets it
+leave; anything else there (another content, other capitals, a record cut short or unreadable) is no
+release: it says so once (`unknown`) and stays (bead `lagrange-images-1abv`, E3f, E3h). Once the script is known to be gone (no process of its pid, another process under it, or a zombie), the keeper decides
+nothing until it can take the in-flight lock on its descriptor 6 (it says once that it is `waiting`):
+until then a rename of the script's, a gate pass or the guardian's launch may still be in flight, and
+could still write a record or start something of the run. Once it holds the lock, every record the
+script left is final, and the keeper reads each it decides on through the run's record reader, the
+supervisor run with `--record`, which decides on the error codes the system itself returns (bead
+`lagrange-images-1abv`, E3h). The record is whole when it opens without following a link, is read
+through to its end in fewer than 256 bytes with no read failing, and is one line of printable ASCII
+without a space, with its end. It is absent only when its open fails with `ENOENT` and its directory,
+found before the open, is the same directory after it: the lookup reached that directory and found no
+such name. Any other failure of the open, of a look at the directory or of a read, and anything else
+in the record, is unknown. The keeper counts the reader's answer only when it is exactly one of its
+three, with status 0, read whole; a reader that cannot start, fails or is killed is unknown. What a
+record says is compared byte for byte, never through a pattern, which `nocasematch` would make blind
+to case; since meh4 the keeper's shell takes no option from the run's environment either. A release record of the script's lets it leave; one it cannot
+read, or that is not the script's, keeps it waiting with both locks (`unknown`, said once); only an
+absent one lets it take the run over: it says so (`handoff`), and
+renames its own holder record onto the script's if that is still the script's exact text. A record
+it cannot rewrite still names the script, and the keeper says so. A script it cannot read is not
+gone, at any read: the keeper takes nothing over, leaves the record alone and says so (`unknown`).
+After a handoff, it reads the go record the same way: one it cannot read, or that does not begin with
+`go=` byte for byte and name a guardian, keeps the gate waiting (`unknown`). If it names the guardian, the keeper waits until the guardian is
+gone. The script's death alone does not stop the run while the session's input stays open: the run
+goes on until the controller's end command, the input's close, the wall limit or another stop. G8
+proves that case with an input whose writer outlives the script; it does not establish what sshd
+does. In the one real ssh witness of a killed script (E4b1, on 9f39633), the supervisor recorded the
+session's input closed before its end command just after the kill, and stopped the run
+(`controller-lost`): the driver's and the reader's scopes were emptied and the supervisor finished
+before the handoff, while the guardian was still pending. The keeper's gate then settled all four
+scopes, and its release still reached the controller over the session's output. Which process closed
+the input was not established, and other sessions may differ. Without a go record nothing of the run started (the
+guardian's launch has ended, since the keeper holds the in-flight lock), and the gate fences the
+guardian's scope at once. Then the keeper runs the same four-scope gate until it settles,
+writes the release record, removes the holder record and leaves. A guardian gone without a whole done
+record was lost. So both holders are in place before the go, and whichever of them survives keeps
+both locks until the one gate settles: once the script is dead, that is the keeper alone (E4b1), also
+when the script dies after the guardian's ordinary exit (H1, E3c); once the keeper is lost, the script
+alone keeps them until its gate settles, and then fails the release (`keeper-lost`, K1). If the guardian dies, or
+leaves without its done record, the gate owner reports it lost (`guardian-lost`, with who saw it),
+and its gate stops and settles the run before the locks go (exit 78 from the script, and the
+worker's supervision fails). The script and the keeper both lost is not covered; before the keeper is
+proven ready, the script's death leaves only a stale record, and nothing of the run has started.
+
+The guardian starts `scripts/lab-supervisor.mjs` in the run's first scope,
+`lab-images-<run id>-supervisor.scope`. The supervisor:
+
+- starts a thermal reader in its own scope, `lab-images-<run id>-thermal.scope`. Every read of the
+  thermal owner happens there, never on the supervisor's own thread, so a read that never returns
+  cannot keep the supervisor from stopping the run;
+- asks Lagrange's thermal owner (`scripts/checks/wait-for-thermal-headroom.js`), through the reader,
+  for headroom. It refuses the run unless the owner answers `headroom-ok`. An unmeasurable host is
+  refused too, and so is a skip. So is a read that does not answer within 5 s, or a wait of the
+  owner's that overruns its announced length by more than that. Every sensor source the owner
+  reports on any of its reads during admission, the final one included, must keep answering from
+  that source: a source that is lost, or replaced by another, refuses the run at once
+  (`telemetry-changed`). The sources seen are the run's expected sensors. Only the source names the
+  owner reports are compared; the thresholds stay the owner's;
+- runs the driver in its own transient systemd user scope, `lab-images-<run id>.scope`, with limits
+  for the whole tree. Before the driver gets any input, it compares the kernel's values with the
+  ones asked for, memory to the byte. By default the limits are CPU at one core per slot, memory at
+  half the machine's, and 4096 tasks. They can be set per node with `cpuQuota` (percent), `memoryMax`
+  (bytes, `K`, `M`, `G`, `T`, or a whole percentage) and `tasksMax`;
+- reads the owner once a second through the reader and records every reading. It stops the run at
+  the first of:
+  - the owner's hold (CPU package at 75 °C, NVMe at 78 °C: the owner's policy, not this
+    repository's);
+  - a reading in which an expected sensor is missing, invalid, or answered by another source;
+  - a read that does not answer within 5 s;
+  - the wall limit, which is the controller's timeout plus 120 s;
+  - the controller's loss: its input closed before the end command, or its output gone;
+  - a signal;
+- stops by writing each scope's `cgroup.kill`. This kills every process in it, whatever its
+  session, working directory or parent. A run that ends on its own is emptied the same way.
+
+When the guardian is done, however the run ended, the gate owner runs its release gate
+(`lab-supervisor.mjs --settle --gate script`, or `--gate keeper` after a handoff) until it proves all
+four scopes empty or gone, the guardian's first, and only then is the run released. Both gates prove
+the same four units in the same order; each answer names its gate. The gate asks systemd
+for each unit's cgroup and also reads the cgroups recorded in `.lab/runs/<run id>.scopes` (the
+supervisor's) and `.lab/runs/<run id>.guardian-scope` (the guardian's, as the script verified it).
+The guardian's scope comes first, then the supervisor's: everything of the run starts in the one
+before, so once a scope is settled nothing can join the next, and a start the guardian left in
+flight is killed with its scope. A lookup that fails, or a cgroup that cannot be read, is unknown,
+and an unknown scope keeps both locks held. The gate reports what holds them after a second and
+then twice a minute. A stopped worker's files go back on the queue once, as a dropped worker's do.
+
+The verdict has two parts. **Coverage**: every file ran to completion somewhere. **Supervision**:
+every worker's cleanup is confirmed, which needs the answer that counts (`settlementOf` in
+`scripts/lab-suite.mjs`): the last gate owner's `settled` answer over all four scopes, followed by
+that owner's `released`. The owner is the script before a `handoff` and the keeper after it. Which
+answer came first or last decides nothing, an answer of three scopes never counts, and an answer
+that does not prove every scope of its gate, unit by unit (the same number of units, each the
+expected one at its place, each settled), does not count. A script's answer after a handoff (a pass
+the script started before it died, whose output arrived late) is recorded but neither counted nor a
+conflict. Each session is judged against the run id the controller issued, never one read from its
+facts. A fact that names another run id fails the worker, and so does contradictory evidence: two
+handoffs; an answer, release or loss report of the keeper's without a handoff before it; a release,
+`keeper-lost` or `guardian-lost` of the script's after one; or any fact of the run after the release
+that counts but the keeper's own leaving (`left`, and the `waiting` or `unknown` it may say before
+it): something of the run outlived its release. A worker is `clean` when the
+answer that counts came, the guardian's done record came before it (when anything of the run
+started), and the supervisor, if it admitted the run, finished and emptied its scopes itself, with
+none of `unrecorded`, `unreleased`, `guardian-lost` or `keeper-lost`. It is `failed` when the
+supervisor could not empty them, left no finished record, a gate reported scopes it could not settle
+and never settled, a gate said settled without proving every scope it owns, the guardian was lost or
+could not write its done record (whatever the transport's exit, even when the gate settled), the
+keeper was lost, or the release record could not be written. It is `unconfirmed` when the session
+ended without that answer and its release: the worker may still hold the run. Its reasons say which,
+and `.lab/runs/<run id>.jsonl` says how it ended.
+The run is ok only when both parts are. A clean stop does not fail it: the stopped worker's files
+run elsewhere, and the receipt keeps the stop's first cause.
+
+The receipt's `supervision` names, for each worker:
+- the run id the controller issued;
+- the owner's path, digest and Lagrange revision;
+- the admission reading;
+- the scope, and the limits the kernel applied;
+- the first stop;
+- how the scopes emptied, the run's lifecycle (normal, handed off to the keeper, guardian lost, or
+  contradictory, with the conflict), the settlement that counts (none when contradictory), and every
+  answer of either gate, in order, with the run id each names, an orphaned script answer marked;
+- the record outcomes (the guardian's done, the release, the handoff, any guardian or keeper lost),
+  kept apart from what the stream showed (the transport's exit code, how many facts, the last);
+- its supervision verdict.
+
+Every reading is in the `.thermal.jsonl` file beside the receipt, and on the worker in
+`.lab/runs/<run id>.jsonl`. The owner comes from a Lagrange checkout named in `lab.json`. It is never
+copied into this repository, and a run refuses to start without it:
+
+```json
+{"thermalOwner": "/path/to/lagrange/scripts/checks/wait-for-thermal-headroom.js"}
+```
+
+The supervisor's and the gate's decisions are proved in CI by `test/lab-supervisor.test.js`, and
+the verdict, the script's shape and the holders' reading of a process by `test/lab-suite.test.js`.
+The real scopes, the kill, the locks, the keeper, the guardian, the gate and the owner's reader are
+proved on a lab host by `scripts/lab-supervisor-proof.mjs`. That proof uses a harmless tree of
+sleeping processes, readings from a simulated sysfs tree (a FIFO for a read that never returns),
+stand-ins for a failing `systemctl` or one that cannot look up the guardian's unit, a `cat` that
+fails or cuts short a read of the script's start time, a wrong memory limit, a keeper or guardian
+that is slow, starts only once the script is gone, fails, lacks its scope or session, or holds the
+wrong locks, a guardian's launcher that pauses before the guardian's scope, a go record the keeper
+cannot read (also with `QUOTING_STYLE=shell-always` in the run's environment), that is cut short, or
+that is in other capitals (with `BASHOPTS=nocasematch`), a library preloaded into the run (built with
+the host's C compiler) that makes every lookup of a go record that is there fail with `EIO`, release
+records that are not the script's (one with a NUL byte inside its text, and one in other capitals with
+`BASHOPTS=nocasematch`, among them), a run environment that carries bash startup state
+(`SHELLOPTS=errexit`, also with a keeper that dies or is killed and a run scope it cannot read, a
+`BASH_ENV` file, exported functions, a function a startup file made read-only) or a `NODE_OPTIONS`
+hook, an `mv`
+that pauses one rename of the script's records
+until the script is dead, and an `mv` that cannot rename a record into place,
+read-only files where a record is first written, a FIFO as the session's input whose writer outlives
+the script, and two independent contenders, one blocked on each lock, to show that neither lock is
+free before the gate whose answer counts has settled. Its mutants must fail it (see the file).
+
 Workers are the inventory's Linux nodes with the `runner` role that answer SSH at the start of the
 run. The controller's own machine is never used (a node whose probed boot id equals the
 controller's is the same box under another name). Settings that belong to this repository live in
