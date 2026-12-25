@@ -1,28 +1,11 @@
 import {assertGraphBundleV1, contentIdentityForBundle} from './bundle.js';
+import {canonicalClone, canonicalJson, compareText} from './canonical-clone.js';
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 
 const IMAGE_RECORD_DIFF_V1 = 'lagrange-image-record-diff/v1';
 const GRAPH_BUNDLE_DIFF_V1 = 'lagrange-graph-bundle-diff/v1';
 
 const TRANSIENT_RECORD_KEYS = new Set(['_version', 'createdAt', 'updatedAt']);
-
-function compareText(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function canonicalClone(value) {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    return Object.freeze(value.map((item) => canonicalClone(item)));
-  }
-  const result = {};
-  for (const key of Object.keys(value).sort(compareText)) {
-    if (value[key] !== undefined) {
-      result[key] = canonicalClone(value[key]);
-    }
-  }
-  return Object.freeze(result);
-}
 
 function normalizeRecordForDiff(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) {
@@ -40,10 +23,6 @@ function normalizeRecordForDiff(record) {
     stripped[key] = canonicalClone(record[key]);
   }
   return Object.freeze(stripped);
-}
-
-function canonicalJson(value) {
-  return JSON.stringify(canonicalClone(value));
 }
 
 function computeSlotChanges(beforeSlots = {}, afterSlots = {}) {

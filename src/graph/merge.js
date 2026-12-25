@@ -1,5 +1,6 @@
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 import {normalizeRecordForDiff, reconstructImageRecordsAtFrontier} from './diff.js';
+import {canonicalClone, canonicalJson, compareText} from './canonical-clone.js';
 import {createBlockRecord, createCodeArtifactRecord, createLexicalEnvironmentRecord} from '../execution/model.js';
 import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {isObjectRef, objectRef} from '../value/index.js';
@@ -23,28 +24,6 @@ class MergeConflictError extends Error {
     this.name = 'MergeConflictError';
     this.conflicts = Object.freeze([...conflicts]);
   }
-}
-
-function compareText(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function canonicalClone(value) {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    return Object.freeze(value.map((item) => canonicalClone(item)));
-  }
-  const result = {};
-  for (const key of Object.keys(value).sort(compareText)) {
-    if (value[key] !== undefined) {
-      result[key] = canonicalClone(value[key]);
-    }
-  }
-  return Object.freeze(result);
-}
-
-function canonicalJson(value) {
-  return JSON.stringify(canonicalClone(value));
 }
 
 function rehomeValueToImage(value, fromImageId, targetImageId) {
