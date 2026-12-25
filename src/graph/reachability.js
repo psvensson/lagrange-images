@@ -2,6 +2,7 @@ import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 import {reconstructImageRecordsAtFrontier} from './diff.js';
 import {referencesOfRecord} from './references.js';
 import {isObjectRef} from '../value/scalars.js';
+import {TupleMap} from '../support/tuple-map.js';
 
 const IMAGE_GRAPH_INDEX_V1 = 'lagrange-image-graph-index/v1';
 const IMAGE_REACHABILITY_CLOSURE_V1 = 'lagrange-image-reachability-closure/v1';
@@ -30,16 +31,18 @@ function dedupeSortedStrings(values) {
   return Object.freeze([...new Set(values)].sort(compareText));
 }
 
+// Deduplicated by the identity tuple [imageId, objectId], never a joined string (bead
+// lagrange-images-najk). The tuple map iterates grouped by Image, so the result is sorted, as before.
 function dedupeSortedObjectRefs(refs) {
-  const byKey = new Map();
+  const byIdentity = new TupleMap(2);
   for (const ref of refs) {
     if (!isObjectRef(ref)) continue;
-    const key = `${ref.imageId}\0${ref.objectId}`;
-    if (!byKey.has(key)) {
-      byKey.set(key, Object.freeze({kind: 'ref', imageId: ref.imageId, objectId: ref.objectId}));
+    const identity = [ref.imageId, ref.objectId];
+    if (!byIdentity.has(identity)) {
+      byIdentity.set(identity, Object.freeze({kind: 'ref', imageId: ref.imageId, objectId: ref.objectId}));
     }
   }
-  return Object.freeze([...byKey.values()].sort(compareObjectRef));
+  return Object.freeze([...byIdentity.values()].sort(compareObjectRef));
 }
 
 function isIntrinsicRootRecord(record, {imageRootObjectId = null, preserveSystemShapes = true} = {}) {
