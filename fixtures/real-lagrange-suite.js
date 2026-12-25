@@ -12,6 +12,25 @@ export const REAL_LAGRANGE_BUDGETS = Object.freeze({
   child: 500_000,
   parent: 520_000,
 });
+// The application witness (fixtures/real-lagrange-application-scenario.js), fixed before its first
+// real run. Setup, transaction and cleanup keep the bounds above. Each new phase reuses an existing
+// allowance. target-image installs the standard image in about 1,900 backend transactions, so it
+// gets the 340 s that M6's Life phase gave a comparable install of about 1,700. Every other phase
+// gets the transaction phase's 160 s. The lane's own CI kernel phase bounds Core at about 116 ms
+// per transaction; with the workload counted on the SQLite stand-in, that predicts about 240 s for
+// target-image and 15-85 s for each other phase (runbook). The 900 s child ceiling is about twice
+// the expected total with release authoring. Like the lane's, it can preempt a phase before its
+// own allowance, and a preemption is inconclusive.
+export const REAL_LAGRANGE_APPLICATION_BUDGETS = Object.freeze({
+  transaction: REAL_LAGRANGE_BUDGETS.transaction,
+  'target-image': REAL_LAGRANGE_BUDGETS.kernel,
+  'release-publication': REAL_LAGRANGE_BUDGETS.transaction,
+  execution: REAL_LAGRANGE_BUDGETS.transaction,
+  'project-test': REAL_LAGRANGE_BUDGETS.transaction,
+  recovery: REAL_LAGRANGE_BUDGETS.transaction,
+  child: 900_000,
+  parent: 920_000,
+});
 export const REAL_LAGRANGE_REPORT_PREFIX = 'IMAGES_REAL_LAGRANGE_REPORT ';
 
 function abortTimedOutChild(record) {
