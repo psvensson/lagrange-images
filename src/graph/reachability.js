@@ -1,5 +1,6 @@
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 import {reconstructImageRecordsAtFrontier} from './diff.js';
+import {isIntrinsicRootRecord} from './root-policy.js';
 import {referencesOfRecord} from './references.js';
 import {isObjectRef} from '../value/scalars.js';
 
@@ -40,102 +41,6 @@ function dedupeSortedObjectRefs(refs) {
     }
   }
   return Object.freeze([...byKey.values()].sort(compareObjectRef));
-}
-
-function isIntrinsicRootRecord(record, {imageRootObjectId = null, preserveSystemShapes = true} = {}) {
-  if (!record || typeof record !== 'object') return false;
-  const id = record.id;
-  if (typeof id !== 'string' || id.length === 0) return false;
-  if (imageRootObjectId && id === imageRootObjectId) return true;
-
-  // Intrinsic versioned system/protocol shapes (e.g. `<domain>/<name>/v1`).
-  if (
-    preserveSystemShapes &&
-    record.kind === 'shape' &&
-    (id.startsWith('smalltalk/') ||
-      id.startsWith('lagrange-project/') ||
-      id.startsWith('lagrange-project-installation/') ||
-      (id.includes('/') && /\/v\d+$/.test(id)))
-  ) {
-    return true;
-  }
-
-  // Kernel, global namespace, interned symbols/characters, and behaviors.
-  if (
-    id === 'smalltalk-kernel/v1' ||
-    id === 'smalltalk/kernel' ||
-    id === 'smalltalk-global-namespace/v1' ||
-    id === 'smalltalk/globals' ||
-    id === 'smalltalk-block-protocol/v1' ||
-    id === 'smalltalk/block-protocol' ||
-    id === 'smalltalk-block-unwind/v1' ||
-    id === 'smalltalk/block-unwind' ||
-    id === 'smalltalk/symbol-table' ||
-    id === 'smalltalk/subclasses' ||
-    id.startsWith('smalltalk/symbol/') ||
-    id.startsWith('smalltalk/char/') ||
-    id.endsWith('/namespace/v1')
-  ) {
-    return true;
-  }
-  const stMeta = record.metadata?.smalltalk;
-  if (
-    stMeta === 'behavior' ||
-    stMeta === 'singleton' ||
-    stMeta === 'class-state' ||
-    stMeta === 'subclass-registry' ||
-    stMeta === 'kernel-primitive'
-  ) {
-    return true;
-  }
-  const protocolMeta = record.metadata?.protocol;
-  if (
-    protocolMeta === 'smalltalk-kernel/v1' ||
-    protocolMeta === 'smalltalk-kernel-protocol/v1' ||
-    protocolMeta === 'smalltalk-global-namespace/v1' ||
-    protocolMeta === 'smalltalk-block-protocol/v1' ||
-    protocolMeta === 'smalltalk-block-unwind/v1' ||
-    protocolMeta === 'smalltalk-block-unwind-protocol/v1'
-  ) {
-    return true;
-  }
-
-  // Generic namespace objects, sentinels, and system descriptors.
-  if (
-    record.kind === 'object' &&
-    (record.shape?.objectId === 'smalltalk/global-namespace-shape/v2' ||
-      record.shape?.objectId === 'smalltalk/global-namespace-shape/v1')
-  ) {
-    return true;
-  }
-  if (
-    record.metadata &&
-    typeof record.metadata === 'object' &&
-    Object.values(record.metadata).some((val) => val === 'sentinel' || val === 'defsystem')
-  ) {
-    return true;
-  }
-
-  // Project working-state roots, sentinel, installation heads, and named branch heads.
-  if (
-    id === 'lagrange-project/none/v1' ||
-    id.startsWith('lagrange-branch/head/') ||
-    (id.startsWith('lagrange-project-installation/') && id.endsWith('/head'))
-  ) {
-    return true;
-  }
-  if (
-    record.kind === 'object' &&
-    (record.shape?.objectId === 'lagrange-project/project/v1' ||
-      record.shape?.objectId === 'lagrange-project-installation/head-shape/v1' ||
-      record.shape?.objectId === 'lagrange-branch/head-shape/v1' ||
-      record.metadata?.project === 'working-state' ||
-      record.metadata?.branch === 'head')
-  ) {
-    return true;
-  }
-
-  return false;
 }
 
 function buildImageGraphIndex(records, {imageId = null} = {}) {

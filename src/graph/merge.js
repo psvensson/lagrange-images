@@ -5,6 +5,7 @@ import {createObjectRecord, createShapeRecord} from '../object/model.js';
 import {isObjectRef, objectRef} from '../value/index.js';
 import {TupleSet} from '../support/tuple-map.js';
 import {addedReferencesOfRecord, resolvedReferencesOfRecord} from './references.js';
+import {mergesIndexedAsObjectRefSet} from './merge-policy.js';
 
 const IMAGE_RECORD_MERGE_V1 = 'lagrange-image-record-merge/v1';
 
@@ -283,10 +284,8 @@ function mergeObjectRecordThreeWay(base, left, right) {
     right.behavior ?? null,
   );
   const slotsResult = mergeKeyValueMapThreeWay(base.slots ?? {}, left.slots ?? {}, right.slots ?? {});
-  const isProjectLinkageSet =
-    isObjectRef(base.shape) && base.shape.objectId === 'lagrange-project/project/v1';
   const indexedResult = mergeIndexedArrayThreeWay(base.indexed, left.indexed, right.indexed, {
-    asObjectRefSet: isProjectLinkageSet,
+    asObjectRefSet: mergesIndexedAsObjectRefSet(base),
   });
   const metadataResult = mergeKeyValueMapThreeWay(
     base.metadata ?? {},
