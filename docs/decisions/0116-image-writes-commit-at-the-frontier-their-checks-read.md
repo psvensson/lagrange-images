@@ -472,10 +472,13 @@ open until S3–S5.
 - **K** (Decision 5): its owner.
 - **R** (Decision 4): its owner, and how it learns referrers without an unauthorized scan.
 - **The atomic units** (Decision 6), and the cost of class evolution as one unit.
-- **D3.** Removals on an Image with peer topology (Decision 8). Decided by the owner on
-  2026-12-25: distributed collection is designed now, as its own proposal. Until that exists a
-  removal through the publication refuses peer topology before any effect, and there is no
-  fallback to `sweepRecords`.
+- **D3.** Removals on an Image with peer topology (Decision 8). Settled by the owner on
+  2026-12-25: a removal through the publication refuses peer topology before any effect, and
+  there is no fallback to `sweepRecords`. A design for collecting such an Image was drafted the
+  same day and set aside (bead `lagrange-images-q5m4`). Peer topology here means backends that
+  share no transaction, in effect two separate Lagrange clusters, and the owner asked that no
+  research or implementation go into bridging those for now. An Image on one Lagrange, however
+  many nodes replicate it, is one backend and is not peer topology.
 - **The committed frontier in the receipt** (Decision 3). Decided by the owner on 2026-12-25: the
   field is `committedFrontier`, added to the V1 receipt and part of V1 from step S1 on.
 
@@ -669,5 +672,5 @@ evidence is in `~/.cache/lagrange-images/research/adr0116-baseline-1e518fd-20261
 - No test separates a removal at the plan's version from one at a version read later: under the
   orderings tested, any change to a victim also moves the frontier.
 - A collection that has something to remove now refuses an Image with peer topology, as the
-  publication does. Distributed collection is not designed yet (D3).
+  publication does. Collecting such an Image is not pursued for now (D3).
 - Core's handling of overlap, and read completeness on Core, are as bounded above.
