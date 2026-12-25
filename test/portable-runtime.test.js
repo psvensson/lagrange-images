@@ -75,6 +75,27 @@ test('STRUCTURAL: portable-runtime.js static closure uses no Node-only global', 
   );
 });
 
+test('STRUCTURAL: the composition stages both roots run are portable and never reach a composition root', () => {
+  // Bead lagrange-images-2n9x. The Node root composes its images, compilation, dispatch and
+  // execution stages from the SAME module the portable root does, so that module must be inside
+  // the portable closure, clean on its own, and must never import either root: the Node root would
+  // drag its foreign-runtime/toolchain barrels and the Node crypto provider into every portable host.
+  const {visited: portableClosure} = walkStaticClosure('src/portable-runtime.js');
+  assert.ok(portableClosure.has('src/runtime-composition.js'), 'the portable root composes through the shared stages');
+  assert.ok(!portableClosure.has('src/runtime.js'), 'the portable closure never reaches the Node root');
+
+  const {visited, violations} = walkStaticClosure('src/runtime-composition.js');
+  assert.ok(visited.size > 30, `the stages reach the real owners (${visited.size} modules), so the check is meaningful`);
+  assert.deepEqual(
+    violations.map(({path, specifier, reason}) => `${reason}: ${specifier} <- ${path}`),
+    [],
+    'the shared stages must have no node:*, bare, unresolved or Node-global dependency',
+  );
+  for (const root of ['src/runtime.js', 'src/portable-runtime.js']) {
+    assert.ok(!visited.has(root), `the shared stages must not import ${root}`);
+  }
+});
+
 test('STRUCTURAL is non-vacuous: the walker flags a Node-only global, not only a node:* import', () => {
   // The jco Component runtime decodes with `Buffer.from` and imports no node:* module itself, so
   // only the global rule can catch it; the scanner also has to see through comments, strings and

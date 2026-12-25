@@ -39,11 +39,14 @@ import {getDefaultCryptoProvider, setDefaultCryptoProvider} from './support/defa
 import {createBackend} from './backend/create-backend.js';
 import {PUBLICATION_NON_COMMIT_SETTLEMENT} from './backend/backend-contract.js';
 import {
-  ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
+  RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
 } from './image/graph-image-service.js';
-import {createAuthorityService} from './authority/authority-service.js';
-import {DispatchRegistry, InvocationService} from './dispatch/invocation-service.js';
-import {ActivationExecutor} from './execution/activation-executor.js';
+import {
+  composeCompilation,
+  composeDispatch,
+  composeExecution,
+  composeImages,
+} from './runtime-composition.js';
 import {
   ACTIVATION_STACK_REPORT_V1,
   AUTHORIZED_ACTIVATION_STACK_REPORT_V1,
@@ -100,18 +103,10 @@ import {
   createImageObservationBindingV1Executor,
   installImageObservationBinding,
 } from './callable/image-observation-binding.js';
-import {
-  SMALLTALK_KERNEL_PRIMITIVE_V1,
-  createSmalltalkKernelPrimitiveV1Executor,
-} from './language/smalltalk-primitives.js';
-// The image-native compilation owner and the WASM function lane (bead lagrange-images-hygu). Both
-// are imported from their owner modules, never from the `compilation`/`wasm` barrels: the wasm
-// barrel also re-exports the foreign-callable, Component and jco modules, which need Node.
-import {
-  CompilationService,
-  createDefaultCodeCompilerRegistry,
-  createDefaultCompilationGroupCompilerRegistry,
-} from './compilation/index.js';
+// The WASM function lane (bead lagrange-images-hygu) is imported from its owner modules, never
+// from the `wasm` barrel: that barrel also re-exports the foreign-callable, Component and jco
+// modules, which need Node. The image-native compilation owner is composed by the shared
+// compilation stage.
 import {WASM_FUNCTION_V1, WASM_FUNCTION_V2} from './code/wasm-artifacts.js';
 import {createWasmFunctionV1Executor} from './wasm/function-executor.js';
 import {
@@ -124,7 +119,6 @@ import {
   planIntraModuleDirectCalls,
 } from './wasm/group-optimizations.js';
 import {
-  createSmalltalkTemporaryInitializer,
   findSmalltalkKernel,
   installSmalltalkKernel,
 } from './language/smalltalk-kernel.js';
@@ -185,14 +179,8 @@ import {
   authorizedReplaceSmalltalkMethod,
 } from './language/smalltalk-authorized-method-replacement.js';
 import {authorizedImportCuisPackage} from './language/smalltalk-authorized-import.js';
-import {
-  createDefaultLanguagePlatform,
-  installSymmetricSmalltalkBlock,
-} from './language/index.js';
-import {SYMMETRIC_SMALLTALK_ID} from './language/symmetric-smalltalk.js';
+import {installSymmetricSmalltalkBlock} from './language/index.js';
 import {tokenizeSymmetricSmalltalk} from './language/symmetric-smalltalk-tokenizer.js';
-import {createSymmetricSmalltalkDispatcher} from './language/symmetric-smalltalk-dispatcher.js';
-import {MethodDictionaryValidationCache} from './language/smalltalk-lookup.js';
 import {installCallableInterfaceV2} from './callable/interface-v2-artifacts.js';
 import {packCompositeValue, unpackCompositeValue} from './callable/composite-codec.js';
 import {
@@ -402,58 +390,29 @@ function createPortableCodeExecutorRegistry({
   return registry;
 }
 
-// The shared runtime core: every language-neutral, portable semantic subsystem the
-// Image/authority/dispatch/observation acceptance needs. BOTH composition roots use
-// this single core — the portable root returns it directly; the Node root
-// (`src/runtime.js`) calls it and then layers the Node-only foreign-runtime,
-// toolchain and WASM-component services/executors on top. One implementation of
-// each subsystem; no second Images runtime.
+// The portable runtime core: every language-neutral, portable semantic subsystem the
+// Image/authority/dispatch/observation acceptance needs, over the portable executor registry.
+// The portable root returns it directly.
 //
-// `registerExtraCodeExecutors` is the seam the Node root uses to add host-specific
-// executors (WASM-component, foreign-runtime) that a portable host does not have.
+// The Node root (`src/runtime.js`) does NOT call this function. Both roots compose the SAME
+// stages from `src/runtime-composition.js` (images, compilation, dispatch, execution; bead
+// lagrange-images-2n9x), each in the same order, and each keeps its host-specific parts
+// explicit: this core defaults to the mock backend and builds the portable executor registry;
+// the Node root defaults to backend auto-selection, builds the toolchain and foreign-runtime
+// services and the full default executor registry, and owns their shutdown. One implementation
+// of each stage; no second Images runtime.
+//
+// `registerExtraCodeExecutors(codeExecutors, options)` lets a host composing on this core add
+// host-specific executors after the portable lanes and BEFORE the embedder's overrides and the
+// default Smalltalk kernel primitive. The Node root does not use it.
 async function createRuntimeCore(options = {}, {registerExtraCodeExecutors} = {}) {
   const backend = await createBackend(options.backend ?? {mode: 'mock'});
   await backend.start();
-  const images = new ImageService({
-    backend,
-    clock: options.clock,
-    locator: options.locator,
-    remoteResolution: options.remoteResolution,
-    peers: options.peers,
-  });
-  const languages = createDefaultLanguagePlatform();
-
-  // Image-native compilation: the same default registries and the same embedder options the Node
-  // root honours. The compilation service is what turns semantic code into a `wasm-module/v2`, so
-  // it is what the standard image, Cuis import and the authorized method-replacement seam need.
-  const codeCompilers = createDefaultCodeCompilerRegistry();
-  for (const entry of options.codeCompilers ?? []) {
-    if (!Array.isArray(entry) || entry.length !== 3) {
-      throw new TypeError('codeCompilers entries must be [sourceRepresentation, targetRepresentation, compiler]');
-    }
-    codeCompilers.register(entry[0], entry[1], entry[2]);
-  }
-  const groupCompilers = createDefaultCompilationGroupCompilerRegistry();
-  for (const entry of options.groupCompilers ?? []) {
-    if (!Array.isArray(entry) || entry.length !== 3) {
-      throw new TypeError('groupCompilers entries must be [policyId, targetRepresentation, compiler]');
-    }
-    groupCompilers.register(entry[0], entry[1], entry[2]);
-  }
-  const compilation = new CompilationService({images, compilers: codeCompilers, groupCompilers});
-
-  const smalltalkValidationCache = new MethodDictionaryValidationCache();
-  const dispatchers = new DispatchRegistry();
-  for (const [languageId, dispatcher] of Object.entries(options.dispatchers ?? {})) {
-    dispatchers.register(languageId, dispatcher);
-  }
-  if (!dispatchers.has(SYMMETRIC_SMALLTALK_ID)) {
-    dispatchers.register(
-      SYMMETRIC_SMALLTALK_ID,
-      createSymmetricSmalltalkDispatcher({validationCache: smalltalkValidationCache}),
-    );
-  }
-  const invocations = new InvocationService({images, dispatchers});
+  const {images, languages} = composeImages(backend, options);
+  const {codeCompilers, groupCompilers, compilation} = composeCompilation(images, options);
+  // The dispatch stage result also carries the runtime's one MethodDictionary validation cache
+  // (ADR 0049 decision 5a) on to `composeExecution`; this root never names it.
+  const dispatch = composeDispatch(images, options);
 
   const codeExecutors = createPortableCodeExecutorRegistry({
     creationObjectIds: options.smalltalkObjectIds,
@@ -461,36 +420,10 @@ async function createRuntimeCore(options = {}, {registerExtraCodeExecutors} = {}
     wasmModuleCache: options.wasmModuleCache,
     wasmInstancePool: options.wasmInstancePool,
   });
-  // The Node root registers its WASM-component/foreign-runtime executors here,
-  // BEFORE the embedder's overrides and the default Smalltalk kernel primitive.
   if (typeof registerExtraCodeExecutors === 'function') {
     registerExtraCodeExecutors(codeExecutors, options);
   }
-  for (const [representation, executor] of Object.entries(options.codeExecutors ?? {})) {
-    codeExecutors.register(representation, executor);
-  }
-  if (!codeExecutors.has(SMALLTALK_KERNEL_PRIMITIVE_V1)) {
-    codeExecutors.register(
-      SMALLTALK_KERNEL_PRIMITIVE_V1,
-      createSmalltalkKernelPrimitiveV1Executor({
-        ...(options.smalltalkObjectIds === undefined ? {} : {newObjectId: options.smalltalkObjectIds}),
-        validationCache: smalltalkValidationCache,
-      }),
-    );
-  }
-
-  // The authority service is a control-plane surface: the embedder may issue and
-  // revoke contexts through `runtime.authority`, and executors never see it.
-  const authority = options.authority ?? createAuthorityService();
-  const executor = new ActivationExecutor({
-    images,
-    executors: codeExecutors,
-    invocations,
-    authority,
-    // ADR 0044 decision 8. The policy is the language's; the mechanism is the
-    // execution layer's.
-    temporaryInitializer: createSmalltalkTemporaryInitializer(),
-  });
+  const {authority, executor} = composeExecution({images, dispatch, codeExecutors, options});
 
   return {
     backend,
@@ -499,8 +432,8 @@ async function createRuntimeCore(options = {}, {registerExtraCodeExecutors} = {}
     codeCompilers,
     groupCompilers,
     compilation,
-    dispatchers,
-    invocations,
+    dispatchers: dispatch.dispatchers,
+    invocations: dispatch.invocations,
     codeExecutors,
     authority,
     executor,

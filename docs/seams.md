@@ -644,6 +644,7 @@ src/foreign-runtime/ long-lived foreign runtimes, providers, definitions, callab
 src/toolchain/       external toolchain providers and deterministic reuse
 src/backend/         storage seam: mock and Lagrange backends
 src/runtime.js       composition root and the public export barrel
+src/runtime-composition.js  the composition stages both roots run (internal)
 ```
 
 The real Lagrange lane attaches at the same `src/backend/` seam: its application process
