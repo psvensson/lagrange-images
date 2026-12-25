@@ -1,3 +1,5 @@
+import {StreamRevisionConflictError} from '../backend/backend-contract.js';
+import {history} from '../image/storage-layout.js';
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
 import {reconstructImageRecordsAtFrontier} from './diff.js';
 import {referencesOfRecord} from './references.js';
@@ -603,7 +605,13 @@ function computeReachableImageClosure({
   });
 }
 
-async function planImageGarbageCollection({
+// The plan and, for the collector alone, the version of each record it would remove, both from
+// one view of the Image. The frontier is read BEFORE every read the plan decides from (the root,
+// the records with their branch heads, the history of each pinned frontier) and again after the
+// last of them. A head that moved in between means some read saw a later state than the frontier
+// the plan is labelled with, so that plan is refused as stale: no report is built from a mixture
+// of states, whether or not anything would be removed (proposed ADR 0116, step S1).
+async function planCollection({
   images,
   imageId,
   roots = [],
@@ -631,8 +639,8 @@ async function planImageGarbageCollection({
     throw new TypeError('planImageGarbageCollection pinnedFrontiers must be an array');
   }
 
-  const image = await images.getImage(imageId);
   const currentFrontier = await images.frontier(imageId);
+  const image = await images.getImage(imageId);
   const currentRecords = await images.listRecords(imageId);
   const currentIndex = buildImageGraphIndex(currentRecords, {imageId});
 
@@ -687,7 +695,14 @@ async function planImageGarbageCollection({
     pinnedRecordIds: pinnedByFrontierIds,
   });
 
-  return Object.freeze({
+  const head = await images.frontier(imageId);
+  if (head !== currentFrontier) {
+    throw new StreamRevisionConflictError({
+      stream: history(imageId), expectedRevision: currentFrontier, actualRevision: head,
+    });
+  }
+
+  const plan = Object.freeze({
     format: IMAGE_GC_PLAN_V1,
     imageId,
     frontier: currentFrontier,
@@ -702,8 +717,18 @@ async function planImageGarbageCollection({
     sweptByKind: closure.unreachableByKind,
     externalRefs: closure.externalRefs,
   });
+  return {plan, versionOf: (id) => currentIndex.recordsById[id]?._version};
 }
 
+async function planImageGarbageCollection(options = {}) {
+  return (await planCollection(options)).plan;
+}
+
+// The collector owns its plan and the arrow from plan to removal. It removes what the plan found
+// unreachable in ONE publication at the plan's frontier, each record at the version the plan read
+// (`publishRecordChangesAtFrontier`, ADR 0109), so a change committed after the plan's frontier
+// refuses the whole collection. The publication classifies that refusal; the collector neither
+// catches, converts nor retries any error.
 async function collectUnreachableImageRecords({
   images,
   imageId,
@@ -715,7 +740,7 @@ async function collectUnreachableImageRecords({
   reason = 'unreachable',
   dryRun = false,
 } = {}) {
-  const plan = await planImageGarbageCollection({
+  const {plan, versionOf} = await planCollection({
     images,
     imageId,
     roots,
@@ -726,13 +751,23 @@ async function collectUnreachableImageRecords({
   });
 
   let receipts = Object.freeze([]);
+  let committedFrontier = null;
   if (!dryRun && plan.sweptIds.length > 0) {
-    if (typeof images.sweepRecords !== 'function') {
-      throw new TypeError('collectUnreachableImageRecords requires images.sweepRecords()');
+    if (typeof images.publishRecordChangesAtFrontier !== 'function') {
+      throw new TypeError('collectUnreachableImageRecords requires images.publishRecordChangesAtFrontier()');
     }
-    receipts = await images.sweepRecords(imageId, plan.sweptIds, {reason});
+    const published = await images.publishRecordChangesAtFrontier(
+      imageId,
+      plan.sweptIds.map((id) => ({remove: id, expectedVersion: versionOf(id), reason})),
+      plan.frontier,
+    );
+    receipts = published.records;
+    committedFrontier = published.frontier;
   }
 
+  // `afterFrontier` is an observation, read after the collection: another writer may already have
+  // moved the head past it. `committedFrontier` is the frontier this collection's own publication
+  // left, or null when it committed nothing.
   const afterFrontier = await images.frontier(imageId);
   return Object.freeze({
     format: IMAGE_GC_RECEIPT_V1,
@@ -741,6 +776,7 @@ async function collectUnreachableImageRecords({
     reason,
     beforeFrontier: plan.frontier,
     afterFrontier,
+    committedFrontier,
     sweptCount: plan.sweptIds.length,
     sweptIds: plan.sweptIds,
     retainedCount: plan.retainedIds.length,

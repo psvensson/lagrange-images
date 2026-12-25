@@ -449,7 +449,7 @@ managed installation and publication.
 | Step | State | Depends on | Proof |
 |---|---|---|---|
 | I4 `updateProjectWorkItem` from one observation | implemented; draft PR #429 at `37ef15d`; ordinary lane green on a lab worker; review pending | nothing | red 4/6 before, 6/6 after, red 4/6 with the defect restored, both orders and backends; ordinary suite on a lab worker; exact-head CI |
-| S1 the collector publishes at its plan's frontier | proposed; classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, P3, O and C1, C2, C5, C6, C7 green; P2, the P3 control, P4/P5 (four), C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
+| S1 the collector publishes at its plan's frontier | implemented as a candidate, not reviewed (see "Results of step S1"); classification resolved (Decision 3) | the publication's root check moved behind the comparison | P1, P3, O and C1, C2, C5, C6, C7 green; P2, the P3 control, P4/P5 (four), C3, C4 and R4 stay green; the ft9p collector cases and the inkr collection case; exact refusal, no loser delta, transactions as tabled; mutation; real lane |
 | R removal contract | to decide | Decision 4 | R1–R3 green; R4 stays green |
 | K kind contract | to decide | Decision 5 | K green; K control and ADR 0109's reintroduction stay green |
 | S2 `sweepRecords` at its own frontier | after R | R | `sweepRecords` against `setRoot`; R3 |
@@ -593,3 +593,70 @@ reds are:
 - one finding, P3.
 
 Its receipts are kept beside the others.
+
+## Results of step S1 (candidate, 2026-12-25)
+
+These results are of a candidate on branch `fix/collector-publishes-at-plan-frontier-20261225`,
+over main `5aa54f0`. It is not reviewed, and the ADR stays proposed.
+
+**The baseline first.** The revision above, whose tests had never been run, ran unchanged over
+main `95e5e04`'s code: 169 tests, 110 red, 59 green. Every red is an assertion at the reason its
+name states, no fixture failed, and the two backends agree case for case. Against `d984ce1` that is
+eight more tests (C6 and C7, one more P4/P5 control and one more C1 case, on each backend) and six
+more reds (C6, C7 and the new C1 case).
+
+**The change.**
+- The publication judges only the form of its changes in phase 1. Its root check is held with the
+  other state-dependent refusals until the frontier has been compared.
+- The collector reads the frontier before the root, the records and the pinned history, and again
+  after the last of them. A plan whose head moved is refused as stale, also a dry run and a plan
+  with nothing to remove. `planImageGarbageCollection` shares that planner, so it refuses such a
+  plan too.
+- The collector removes through `publishRecordChangesAtFrontier` at the plan's frontier, each
+  record at the version the plan read, in plan order. The receipt carries `committedFrontier`.
+
+**The counterexamples with the change:** 169 tests, 60 red, 109 green.
+- Green now: P1, P3, the twelve O cases, C1 (eight), C2, C5, C6 and C7, on both backends; the
+  sixteen ft9p cases in which the collector commits second; and the inkr collection case.
+- Still green: every control, including P2, the P3 control, P4/P5, C3, C4, R4 and the K control.
+  C3 and C4 now also require `committedFrontier` to be `null`.
+- Still red, for later steps: the ft9p cases in which a writer commits after the collector
+  (S3 to S5), D1, R1 to R3, K, M1 to M4 and the other inkr cases.
+- Nothing that was green went red.
+
+**One test defect, fixed.** The inkr collection case compared a raw stored integer, which is
+text, with a bigint. The defect was hidden behind the case's earlier failure (`undefined`, the
+record swept), as R3's was. The file now compares as text, in the migration case too.
+
+**Mutations.** Each was applied to the candidate alone, and the candidate was restored after it.
+
+| Mutation | Cases that go red | Other changes |
+|---|---|---|
+| The root check judged in phase 1 again | P1 and P3, on both backends | none |
+| The plan does not read the head again | C6 and C7, on both backends | none |
+| The frontier read after the Image | the two O cases after `getImage()`, on both backends | none |
+| The collector removes through `sweepRecords` | C1 (eight), the sixteen ft9p collector cases, the inkr collection case (two) | none |
+
+**Existing tests that reach the changed code:** 323 tests in twelve files, all green
+(`record-publication`, `graph-reachability-gc`, `branches-working-frontier`,
+`branch-history-authority`, `branch-merge-atomicity`, `file-projection-import-authority`,
+`lagrange-backend-transaction-retry`, `backend-transaction-reexecution`,
+`managed-upgrade-authority`, `managed-upgrade-edge-authority`, `portable-runtime-collaborative`,
+`synchronous-require-contract`).
+
+**Where it ran.** Lab worker adams-gamla, as one-off commands through Harnessd's native work
+client. Its Lab worker held the machine lock and the thermal policy, and each job ran on one core.
+Each job fetched the exact base commit from the public repository, applied the branch as a patch
+and checked the resulting tree before running anything. Nothing ran on the workstation. The
+evidence is in `~/.cache/lagrange-images/research/adr0116-baseline-1e518fd-20261225/` and
+`~/.cache/lagrange-images/research/adr0116-s1-20261225/`.
+
+**What this does not establish.**
+- The whole ordinary suite, the real lane and exact-head CI have not run on the candidate.
+- No test separates a removal at the plan's version from one at a version read later: under the
+  orderings tested, any change to a victim also moves the frontier.
+- `committedFrontier` is an additive field of the V1 receipt here. Whether that keeps V1 is still
+  open (Decision 3).
+- A collection that has something to remove now refuses an Image with peer topology, as the
+  publication does. That is D3, still open.
+- Core's handling of overlap, and read completeness on Core, are as bounded above.

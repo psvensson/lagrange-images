@@ -402,6 +402,7 @@ for (const [backendName, create] of BACKENDS) {
       const {outcome, before, calls} = await observe(backend, () => collectUnreachableImageRecords({images, imageId: IMAGE}));
       assert.equal(outcome.ok, true, said(outcome));
       assert.deepEqual([outcome.value.sweptCount, outcome.value.beforeFrontier, outcome.value.afterFrontier], [0, head, head]);
+      assert.equal(outcome.value.committedFrontier, null, 'a collection that removed nothing committed at no frontier');
       assert.deepEqual(await rawState(backend, IMAGE), before);
       assert.equal(calls, 0);
     });
@@ -415,6 +416,7 @@ for (const [backendName, create] of BACKENDS) {
       assert.equal(outcome.ok, true, said(outcome));
       assert.deepEqual([outcome.value.dryRun, outcome.value.sweptIds, outcome.value.beforeFrontier, outcome.value.afterFrontier],
         [true, ['a', 's3'], head, head]);
+      assert.equal(outcome.value.committedFrontier, null, 'a dry run committed at no frontier');
       assert.deepEqual(await rawState(backend, IMAGE), before);
       assert.equal(calls, 0);
     });

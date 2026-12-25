@@ -54,7 +54,8 @@ async function assertSecondRefused(outcome, {heldName, otherName, backend}) {
   assert.deepEqual(await rawState(backend, IMAGE), outcome.afterOther, `the refused ${heldName} changed stored state`);
 }
 
-const slotN = async (images, id) => (await images.getRecord(IMAGE, id))?.slots?.n?.value;
+// A raw stored integer is text, so it is compared as text.
+const slotN = async (images, id) => String((await images.getRecord(IMAGE, id))?.slots?.n?.value);
 
 for (const [backendName, create] of BACKENDS) {
   // src/object/migration.js:312. The migration rebuilds `o` on Shape `to` from what its plan read.
@@ -69,7 +70,7 @@ for (const [backendName, create] of BACKENDS) {
       const write = await setN(images, 42);
       const outcome = await interleave(backend, {imageId: IMAGE, held: migrate(images), other: write});
       assert.deepEqual(await historyDifferences(backend, IMAGE), []);
-      assert.equal(await slotN(images, 'o'), 42n, 'the change committed first was replaced');
+      assert.equal(await slotN(images, 'o'), '42', 'the change committed first was replaced');
       await assertSecondRefused(outcome, {heldName: 'migrateImageObjectsToShape', otherName: 'the versioned write of o', backend});
       assert.equal(outcome.transactionCalls, 2);
     });
@@ -100,7 +101,7 @@ for (const [backendName, create] of BACKENDS) {
       const write = await makeRoot(images);
       const outcome = await interleave(backend, {imageId: IMAGE, held: collect(images), other: write});
       assert.deepEqual(await historyDifferences(backend, IMAGE), []);
-      assert.equal(await slotN(images, 'o'), 42n, 'a record that became a root after the plan was swept');
+      assert.equal(await slotN(images, 'o'), '42', 'a record that became a root after the plan was swept');
       await assertSecondRefused(outcome, {heldName: 'collectUnreachableImageRecords', otherName: 'the versioned write that makes o a root', backend});
       assert.deepEqual(await danglingReferences(backend, IMAGE), []);
     });
