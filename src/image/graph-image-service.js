@@ -807,7 +807,12 @@ class ImageService {
     return record?.kind === 'shape' ? record : null;
   }
 
-  async listRecords(imageId) {
+  // A forwarding record is answered by the live record behind it. One that leads to no live
+  // record (its node is not a peer of this service, or the copy there is gone) is left out,
+  // unless the caller states that it decides from the whole Image: `{whole: true}` refuses then,
+  // because a caller that removes what it finds unreferenced would remove what only the missing
+  // record names (bead lagrange-images-ftav).
+  async listRecords(imageId, {whole = false} = {}) {
     await this.getImage(imageId);
     const entries = await this.backend.scan(records(imageId));
     const results = [];
@@ -818,6 +823,11 @@ class ImageService {
       if (value?.kind === RELOCATED_RECORD_KIND) {
         const resolved = await this.getRecord(imageId, value.id);
         if (resolved) results.push(resolved);
+        else if (whole) {
+          throw new TypeError(
+            `cannot read the whole image: no live record behind the forwarding record ${imageId}/${value.id}`,
+          );
+        }
       } else {
         results.push(value);
       }

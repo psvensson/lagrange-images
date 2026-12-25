@@ -633,7 +633,10 @@ async function planImageGarbageCollection({
 
   const image = await images.getImage(imageId);
   const currentFrontier = await images.frontier(imageId);
-  const currentRecords = await images.listRecords(imageId);
+  // A plan decides what nothing names, so it reads the Image whole or not at all: a record that
+  // lives on a node this service cannot reach would otherwise be missing from the plan, and what
+  // only it names would be swept.
+  const currentRecords = await images.listRecords(imageId, {whole: true});
   const currentIndex = buildImageGraphIndex(currentRecords, {imageId});
 
   const rawFronts = pinnedFrontiers.map((f) =>
