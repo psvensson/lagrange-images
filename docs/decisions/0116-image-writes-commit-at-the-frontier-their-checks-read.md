@@ -1,9 +1,11 @@
 # ADR 0116: A write to an Image commits at the frontier its checks read
 
 Status: proposed (revised after the independent reviews of 856da75, e5d2e11 and ff90582)
-Proven by: not yet. The evidence is the red tests listed under Evidence, on branch
-`investigation/ft9p-inkr-check-then-commit-20261221` (based on main `95e5e04`), and step I4 on
-branch `fix/project-work-item-update-one-read-20261221`.
+
+Nothing here is proven yet. The evidence is the red tests listed under Evidence, first written on
+branch `investigation/ft9p-inkr-check-then-commit-20261221` (based on main `95e5e04`), the
+candidate of step S1 (see "Results of step S1") and step I4 on branch
+`fix/project-work-item-update-one-read-20261221`.
 
 This is an investigation and a proposal. It changes no source code, and every step stays open for
 review.
