@@ -21,6 +21,7 @@ import {
   objectRef,
   textValue,
 } from '../value/index.js';
+import {readProjectionFilesFromDirectory, writeProjectionFilesToDirectory} from './file-projection-directory.js';
 import {normalizeProjectDescriptor} from './model.js';
 import {
   OwnerAllocationCollisionError,
@@ -1752,7 +1753,10 @@ async function diffProjectAgainstFileProjection({
   });
 }
 
-// --- Filesystem Directory Adapter (Dynamic node:fs/promises + node:path) ---
+// --- Directory I/O ---
+//
+// The projection side of reading and writing a directory: the caller's input, the manifest, the
+// content identity and the receipt. The filesystem effects belong to `file-projection-directory.js`.
 
 async function writeProjectFileProjectionToDirectory({
   directory,
@@ -1760,53 +1764,21 @@ async function writeProjectFileProjectionToDirectory({
   cleanStaleFiles = false,
 } = {}) {
   requiredText(directory, 'directory');
-  const files = isPlainObject(projection?.files) ? projection.files : projection;
+  const supplied = isPlainObject(projection?.files) ? projection.files : projection;
+  // The caller owns `supplied` and may change it while this call awaits. One frozen own-property
+  // snapshot, taken before the first await, is the map that is validated, written and reported;
+  // nothing the caller adds, removes or changes afterwards reaches the disk or the receipt. Input
+  // that is not a plain object is left as it is, for the parse to refuse.
+  const files = isPlainObject(supplied) ? Object.freeze(Object.fromEntries(Object.entries(supplied))) : supplied;
+  // Validates every file path and content of that snapshot before the first filesystem effect.
   const {manifestPath} = parseManifestFromFiles(files, projection?.manifestPath ?? DEFAULT_PROJECT_MANIFEST_PATH);
 
-  const fs = await import('node:fs/promises');
-  const pathMod = await import('node:path');
-  const rootDir = pathMod.resolve(directory);
-  await fs.mkdir(rootDir, {recursive: true});
-
-  const writtenPaths = [];
-  for (const [relPath, content] of Object.entries(files)) {
-    const normalizedRel = normalizeRelativeProjectionPath(relPath);
-    const targetFullPath = pathMod.resolve(rootDir, normalizedRel);
-    const relativeCheck = pathMod.relative(rootDir, targetFullPath);
-    if (relativeCheck.startsWith('..') || pathMod.isAbsolute(relativeCheck)) {
-      fail(`projection path escapes target directory: ${relPath}`);
-    }
-    // eslint-disable-next-line no-await-in-loop
-    await fs.mkdir(pathMod.dirname(targetFullPath), {recursive: true});
-    // eslint-disable-next-line no-await-in-loop
-    await fs.writeFile(targetFullPath, content, 'utf8');
-    writtenPaths.push(normalizedRel);
-  }
-
-  if (cleanStaleFiles) {
-    const expectedSet = new Set(writtenPaths);
-    async function cleanDir(currentDir, prefix = '') {
-      const entries = await fs.readdir(currentDir, {withFileTypes: true});
-      for (const entry of entries) {
-        if (entry.name === '.git') continue;
-        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        const full = pathMod.join(currentDir, entry.name);
-        if (entry.isDirectory()) {
-          // eslint-disable-next-line no-await-in-loop
-          await cleanDir(full, rel);
-        } else if (entry.isFile() && !expectedSet.has(rel)) {
-          // eslint-disable-next-line no-await-in-loop
-          await fs.unlink(full);
-        }
-      }
-    }
-    await cleanDir(rootDir, '');
-  }
+  const written = await writeProjectionFilesToDirectory({directory, files, cleanStaleFiles, refuse: fail});
 
   return deepFreeze({
-    directory: rootDir,
+    directory: written.directory,
     manifestPath,
-    writtenFiles: writtenPaths.sort(compareText),
+    writtenFiles: written.writtenFiles,
   });
 }
 
@@ -1817,28 +1789,8 @@ async function readProjectFileProjectionFromDirectory({
 } = {}) {
   requiredText(directory, 'directory');
   const normalizedManifestPath = normalizeRelativeProjectionPath(manifestPath, 'manifestPath');
-  const fs = await import('node:fs/promises');
-  const pathMod = await import('node:path');
-  const rootDir = pathMod.resolve(directory);
 
-  const files = {};
-  async function walk(currentDir, prefix = '') {
-    const entries = await fs.readdir(currentDir, {withFileTypes: true});
-    entries.sort((a, b) => compareText(a.name, b.name));
-    for (const entry of entries) {
-      if (entry.name === '.git') continue;
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      const full = pathMod.join(currentDir, entry.name);
-      if (entry.isDirectory()) {
-        // eslint-disable-next-line no-await-in-loop
-        await walk(full, rel);
-      } else if (entry.isFile()) {
-        // eslint-disable-next-line no-await-in-loop
-        files[rel] = await fs.readFile(full, 'utf8');
-      }
-    }
-  }
-  await walk(rootDir, '');
+  const files = await readProjectionFilesFromDirectory({directory});
 
   const parsed = parseManifestFromFiles(files, normalizedManifestPath);
   const contentIdentity = computeFilesContentIdentity(files, {crypto});
