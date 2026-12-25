@@ -7,8 +7,8 @@ branch `investigation/ft9p-inkr-check-then-commit-20261221` (based on main `95e5
 candidate of step S1 (see "Results of step S1") and step I4 on branch
 `fix/project-work-item-update-one-read-20261221`.
 
-This is an investigation and a proposal. It changes no source code, and every step stays open for
-review.
+This is an investigation and a proposal, and every step stays open for review. The proposal
+itself changes no source code; the candidate of step S1 does, on its own branch.
 
 ## Review history
 
@@ -472,9 +472,12 @@ open until S3–S5.
 - **K** (Decision 5): its owner.
 - **R** (Decision 4): its owner, and how it learns referrers without an unauthorized scan.
 - **The atomic units** (Decision 6), and the cost of class evolution as one unit.
-- **D3.** Removals refuse peer topology (Decision 8).
-- **The committed frontier in the receipt** (Decision 3): its name, and whether an additive
-  field keeps the V1 format or needs a new one.
+- **D3.** Removals on an Image with peer topology (Decision 8). Decided by the owner on
+  2026-12-25: distributed collection is designed now, as its own proposal. Until that exists a
+  removal through the publication refuses peer topology before any effect, and there is no
+  fallback to `sweepRecords`.
+- **The committed frontier in the receipt** (Decision 3). Decided by the owner on 2026-12-25: the
+  field is `committedFrontier`, added to the V1 receipt and part of V1 from step S1 on.
 
 ## Costs
 
@@ -617,7 +620,8 @@ more reds (C6, C7 and the new C1 case).
 - The collector removes through `publishRecordChangesAtFrontier` at the plan's frontier, each
   record at the version the plan read, in plan order. The receipt carries `committedFrontier`.
 
-**The counterexamples with the change:** 169 tests, 60 red, 109 green.
+**The counterexamples with the change**, the full set at commit `49225b8`: 169 tests, 60 red,
+109 green.
 - Green now: P1, P3, the twelve O cases, C1 (eight), C2, C5, C6 and C7, on both backends; the
   sixteen ft9p cases in which the collector commits second; and the inkr collection case.
 - Still green: every control, including P2, the P3 control, P4/P5, C3, C4, R4 and the K control.
@@ -625,6 +629,13 @@ more reds (C6, C7 and the new C1 case).
 - Still red, for later steps: the ft9p cases in which a writer commits after the collector
   (S3 to S5), D1, R1 to R3, K, M1 to M4 and the other inkr cases.
 - Nothing that was green went red.
+
+**What the S1 pull request carries** (owner decision, 2026-12-25). Only the cases that hold with
+S1: the 109 green ones. The 60 red cases of later steps are not marked as expected failures.
+They stay with the full set at commit `49225b8` (local branch
+`adr0116-all-counterexamples-at-s1-20261225`), and each lands with the step that makes it green.
+So `test/image-partial-publication-counterexamples.test.js` is not in the pull request, and the
+other four files there hold fewer cases than this document lists.
 
 **One test defect, fixed.** The inkr collection case compared a raw stored integer, which is
 text, with a bigint. The defect was hidden behind the case's earlier failure (`undefined`, the
@@ -657,8 +668,6 @@ evidence is in `~/.cache/lagrange-images/research/adr0116-baseline-1e518fd-20261
 - The whole ordinary suite, the real lane and exact-head CI have not run on the candidate.
 - No test separates a removal at the plan's version from one at a version read later: under the
   orderings tested, any change to a victim also moves the frontier.
-- `committedFrontier` is an additive field of the V1 receipt here. Whether that keeps V1 is still
-  open (Decision 3).
 - A collection that has something to remove now refuses an Image with peer topology, as the
-  publication does. That is D3, still open.
+  publication does. Distributed collection is not designed yet (D3).
 - Core's handling of overlap, and read completeness on Core, are as bounded above.

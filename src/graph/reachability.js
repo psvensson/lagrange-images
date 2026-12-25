@@ -8,6 +8,9 @@ import {isObjectRef} from '../value/scalars.js';
 const IMAGE_GRAPH_INDEX_V1 = 'lagrange-image-graph-index/v1';
 const IMAGE_REACHABILITY_CLOSURE_V1 = 'lagrange-image-reachability-closure/v1';
 const IMAGE_GC_PLAN_V1 = 'lagrange-image-gc-plan/v1';
+// The V1 receipt carries `committedFrontier` from ADR 0116 step S1 on: the frontier the
+// collection's own publication left, or null when it committed nothing. It is part of V1, not a
+// new format (owner decision, 2026-12-25); a receipt written before that step has no such field.
 const IMAGE_GC_RECEIPT_V1 = 'lagrange-image-gc-receipt/v1';
 
 const DURABLE_RECORD_KINDS = Object.freeze([

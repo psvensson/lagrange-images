@@ -27,6 +27,11 @@ import {createSqliteApplicationRuntime} from './support/sqlite-application-runti
 // These run on the mock and on the Lagrange adapter over SQLite. Neither runs two transactions at
 // once, so what they show is the order of commits, not Core's overlap handling.
 
+// This file holds the cases that hold on main. Not here: the writer-side races (a writer
+// committing after a sweep or a collection), sweepRecords' own race and D1.
+// Those cases are red until their own steps of ADR 0116. They are kept with the full set at
+// commit 49225b8, and each lands with the step that makes it green.
+
 const IMAGE = 'race';
 const BACKENDS = [
   ['mock', () => new MockBackend()],
@@ -179,23 +184,6 @@ for (const [backendName, create] of BACKENDS) {
     });
 
     if (CHECKED.has(writerName)) {
-      // The writer's own check: the record it names is live.
-      test(`ft9p ${backendName}: ${writerName}, with ${sweepName} committed between its checks and its commit`, async () => {
-        await withImage(create, async (context) => {
-          const write = await prepare(context);
-          const outcome = await interleave(context.backend, {imageId: IMAGE, held: write, other: () => context.images.sweepRecords(IMAGE, swept)});
-          await assertSafe(outcome, {heldName: writerName, otherName: sweepName})(context.backend);
-        });
-      });
-
-      test(`ft9p ${backendName}: ${writerName}, with collectUnreachableImageRecords committed between its checks and its commit`, async () => {
-        await withImage(create, async (context) => {
-          const write = await prepare(context);
-          const outcome = await interleave(context.backend, {imageId: IMAGE, held: write, other: collect(context.images)});
-          await assertSafe(outcome, {heldName: writerName, otherName: 'collectUnreachableImageRecords'})(context.backend);
-        });
-      });
-
       // Control, which holds on the current code: the sweep first, and the writer's check refuses.
       test(`ft9p control ${backendName}: ${sweepName} and then ${writerName}: the writer refuses`, async () => {
         await withImage(create, async (context) => {
@@ -204,19 +192,6 @@ for (const [backendName, create] of BACKENDS) {
           await assert.rejects(write(), TypeError);
           assert.deepEqual(await danglingReferences(context.backend, IMAGE), []);
           assert.deepEqual(await historyDifferences(context.backend, IMAGE), []);
-        });
-      });
-    } else {
-      // D1, not a race: nothing checks a slot reference, so the writer names a record swept before
-      // it began. No frontier changes this; it is the separate question of which reference
-      // positions a write must check.
-      test(`ft9p D1 ${backendName}: ${sweepName} and then ${writerName}: a slot reference to a swept record is refused`, async () => {
-        await withImage(create, async (context) => {
-          const write = await prepare(context);
-          await context.images.sweepRecords(IMAGE, swept);
-          const outcome = await settleOnce(write);
-          assert.deepEqual(await danglingReferences(context.backend, IMAGE), [],
-            `${writerName} after the sweep: ${outcome.ok ? 'ok' : outcome.error?.name}`);
         });
       });
     }
@@ -245,16 +220,5 @@ for (const [backendName, create] of BACKENDS) {
       });
     });
   }
-
-  // sweepRecords' own check: it refuses to sweep the root, which it reads before its transaction.
-  test(`ft9p ${backendName}: sweepRecords([a, b]), with setRoot to b committed between its checks and its commit`, async () => {
-    await withImage(create, async (context) => {
-      const outcome = await interleave(context.backend, {imageId: IMAGE,
-        held: () => context.images.sweepRecords(IMAGE, ['a', 'b']),
-        other: () => context.images.setRoot(IMAGE, 'b'),
-      });
-      await assertSafe(outcome, {heldName: 'sweepRecords([a, b])', otherName: 'setRoot to b'})(context.backend);
-    });
-  });
 
 }
