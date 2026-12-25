@@ -100,6 +100,16 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
       event: (saved) => putEventForRecord(saved, at),
     });
   }
+  // DIAGNOSTIC PROTOTYPE of ADR 0116 step S4, narrowest window: the frontier is read here, after
+  // the service's checks, and the one put commits at it. Not the step itself. Off unless a load
+  // phase of diagnostic/three-node switches it on.
+  if (typeof service.backend.transaction === 'function' && process.env.S4_PROTOTYPE === 'on') {
+    const frontier = await service.backend.streamHead(history(imageId));
+    const [stored] = await commitRecordChanges(service.backend, imageId, [
+      {value: record, expectedVersion, event: (saved) => putEventForRecord(saved, at)},
+    ], {expectedFrontier: frontier});
+    return stored;
+  }
   return await putWithHistory(service.backend, {
     collection: records(imageId),
     keyIsObjectId: true,

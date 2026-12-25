@@ -1,0 +1,322 @@
+// DIAGNOSTIC, never to merge (ADR 0118 step C0, bead lagrange-images-m0xr).
+//
+// Forms a three-node Lagrange cluster in which EVERY node holds an Images runtime, all on one
+// Image, and drives a write load through all three at once. It answers two questions and no more:
+//
+//   race 1  how often another node's commit lands between the frontier a write could read and
+//           the write's own commit (what ADR 0116's comparison would refuse);
+//   race 2  what a write receives when its transaction overlaps another node's, and how often.
+//
+// It asserts nothing about the product and retries nothing. Exit 0 means the load ran to its end
+// and the report was written; the report is diagnostic evidence, not a proof of any lane.
+//
+// Usage: node diagnostic/three-node/run.mjs --data-dir <fresh dir> --out <report.json>
+//          [--count 30] [--max-seconds 900] [--hosts same|distinct] [--formation core|lane]
+//          [--mode process|docker --image distributed-db:test --cpus 1.0 --memory 1g]
+//
+// Defaults follow Lagrange's own three-node formation (test/distributed/config/local-three-node.json
+// and cluster-class-lifecycle-base.js start()): one container per node at 1.0 CPU and 1 GB, the
+// seed first, both joiners together once the seed answers, and budgets of 60 s for a node start
+// and 90 s for convergence. The budgets are reported against, not enforced.
+import {spawn, spawnSync} from 'node:child_process';
+import {mkdirSync, writeFileSync} from 'node:fs';
+import {createServer} from 'node:net';
+import {hostname} from 'node:os';
+import {dirname, join} from 'node:path';
+import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
+
+const MARK = '@@C0 ';
+const HERE = dirname(fileURLToPath(import.meta.url));
+const NODE_ENTRY = join(HERE, 'node.mjs');
+const NAMESPACE = 'lagrange-images-c0';
+const IMAGE_ID = 'c0-image';
+const NODES = Object.freeze([
+  {name: 'n1', id: '550e8400-e29b-41d4-a716-446655440071'},
+  {name: 'n2', id: '550e8400-e29b-41d4-a716-446655440072'},
+  {name: 'n3', id: '550e8400-e29b-41d4-a716-446655440073'},
+]);
+
+function options(argv) {
+  const out = {count: 30, maxSeconds: 900, hosts: 'same', mode: 'process', image: 'distributed-db:test', cpus: '1.0', memory: '1g',
+    formation: 'core', nodeBin: '/nodejs/bin/node'};
+  for (let index = 0; index < argv.length; index += 2) {
+    const key = argv[index].replace(/^--/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    out[key] = argv[index + 1];
+  }
+  out.count = Number(out.count);
+  out.maxSeconds = Number(out.maxSeconds);
+  if (!out.dataDir || !out.out) throw new TypeError('usage: run.mjs --data-dir <fresh dir> --out <report.json>');
+  if (!['core', 'lane'].includes(out.formation)) throw new TypeError('--formation is core or lane');
+  return out;
+}
+
+async function freePorts(count) {
+  const probes = [];
+  try {
+    for (let index = 0; index < count; index++) {
+      probes.push(await new Promise((resolve, reject) => {
+        const probe = createServer();
+        probe.once('error', reject);
+        probe.listen(0, '127.0.0.1', () => resolve(probe));
+      }));
+    }
+    return probes.map((probe) => probe.address().port);
+  } finally {
+    await Promise.all(probes.map((probe) => new Promise((resolve) => probe.close(resolve))));
+  }
+}
+
+// The lane's own node settings (fixtures/real-lagrange-core-peer.js), with one difference that is
+// the point of this run: with --hosts distinct each node declares a host of its own.
+function nodeConfiguration({id, hostId, dataDir, ports: [restApiPort, wsPort, websocketPort]}) {
+  return {
+    admin: {websocketPort},
+    logging: {level: 'error', prettyPrint: false},
+    messageGroup: {replicaCount: 3},
+    node: {id, address: `localhost:${restApiPort}`, hostId, restApiPort, wsPort},
+    partition: {defaultReplicaCount: 3},
+    storage: {dataDir},
+    worker: {maxThreads: 2, minThreads: 2},
+  };
+}
+
+const live = new Set();
+const runId = `c0-${process.pid}`;
+const REPO = join(HERE, '..', '..');
+const CORE_DEFAULTS = Object.freeze({nodeStartupMs: 60000, convergenceMs: 90000, cpus: '1.0', memory: '1g'});
+
+function launch(opts, node, configuration, seedNodeAddress) {
+  const env = {...process.env};
+  delete env.SEED_NODE_ADDRESS;
+  if (seedNodeAddress) env.SEED_NODE_ADDRESS = seedNodeAddress;
+  const argument = JSON.stringify({configuration, name: node.name});
+  let child;
+  let container = null;
+  if (opts.mode === 'docker') {
+    // Host networking keeps the lane's localhost addresses; the data directory is the same path
+    // inside and outside. The container is capped by Docker itself, because a container does not
+    // live in the cgroup of the job that started it.
+    container = `${runId}-${node.name}`;
+    // Lagrange's own node image supplies the Node runtime; the sources are this checkout, mounted
+    // at its own path. The process runs as the caller, so what it writes can be removed again, and
+    // it ends when its stdin does, so it cannot outlive the coordinator.
+    child = spawn('docker', ['run', '-i', '--rm', '--name', container, '--network', 'host',
+      '--cpus', opts.cpus, '--memory', opts.memory, '--label', `lagrange-images-c0=${runId}`,
+      '--user', `${process.getuid()}:${process.getgid()}`, '-e', `HOME=${configuration.storage.dataDir}`,
+      '-e', `C0_MAX_SECONDS=${opts.maxSeconds + 60}`,
+      ...(seedNodeAddress ? ['-e', `SEED_NODE_ADDRESS=${seedNodeAddress}`] : []),
+      '-v', `${REPO}:${REPO}`, '-v', `${configuration.storage.dataDir}:${configuration.storage.dataDir}`,
+      '-w', REPO, '--entrypoint', opts.nodeBin,
+      opts.image, '--max-old-space-size=1536', NODE_ENTRY, argument], {stdio: ['pipe', 'pipe', 'pipe']});
+  } else {
+    child = spawn(process.execPath, [NODE_ENTRY, argument], {env, stdio: ['pipe', 'pipe', 'pipe']});
+  }
+  const peer = {name: node.name, id: node.id, child, container, tail: '', exited: null, next: 1, pending: new Map()};
+  live.add(peer);
+  const keep = (chunk) => { peer.tail = (peer.tail + chunk).slice(-8192); };
+  child.stderr.setEncoding('utf8').on('data', keep);
+  createInterface({input: child.stdout}).on('line', (line) => {
+    if (!line.startsWith(MARK)) { keep(`${line}\n`); return; }
+    const message = JSON.parse(line.slice(MARK.length));
+    peer.pending.get(message.request)?.(message);
+    peer.pending.delete(message.request);
+  });
+  child.once('close', (code, signal) => {
+    peer.exited = {code, signal};
+    live.delete(peer);
+    for (const settle of peer.pending.values()) settle({error: `node ${peer.name} exited (${code}, ${signal})`});
+    peer.pending.clear();
+  });
+  peer.request = (op, body = {}) => new Promise((resolve, reject) => {
+    if (peer.exited) { reject(new Error(`node ${peer.name} exited; tail:\n${peer.tail}`)); return; }
+    const request = peer.next++;
+    peer.pending.set(request, (message) => (message.error
+      ? reject(new Error(`${peer.name} ${op}: ${message.error}\n${message.detail ?? ''}\ntail:\n${peer.tail}`))
+      : resolve(message.result)));
+    child.stdin.write(`${MARK}${JSON.stringify({...body, op, request})}\n`);
+  });
+  return peer;
+}
+
+function killAll() {
+  for (const peer of live) {
+    if (peer.container) spawnSync('docker', ['rm', '-f', peer.container], {stdio: 'ignore'});
+    peer.child.kill('SIGKILL');
+  }
+}
+
+async function until(peer, fact, nodeIds) {
+  for (;;) {
+    const answer = await peer.request('fact', {fact, nodeIds});
+    if (answer.holds) return answer;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+const quantile = (sorted, q) => (sorted.length === 0 ? null : sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]);
+
+// One phase's records beside the history: where each successful write landed, and how many
+// commits of anyone landed between the frontier it read first and its own.
+function summarize(phase, perNode, landedAt) {
+  const all = perNode.flatMap(({node, result}) => result.records.map((record) => ({...record, node})));
+  const failures = {};
+  let ok = 0; let othersInside = 0; let unknownLanding = 0; let widest = 0;
+  for (const record of all) {
+    if (!record.ok) {
+      const settled = record.error.settlement === null ? 'no-settlement' : `non-commit:${JSON.stringify(record.error.settlement).slice(0, 90)}`;
+      const key = `${record.error.name}|${record.error.code ?? '-'}|${settled}`;
+      failures[key] = (failures[key] ?? 0) + 1;
+      continue;
+    }
+    ok++;
+    const landed = landedAt.get(record.kind === 'update' ? `c0-shared@${record.version}` : `${record.id}@${record.version}`);
+    if (landed === undefined) { unknownLanding++; continue; }
+    const inside = landed - 1 - record.frontierBefore;
+    if (inside > 0) othersInside++;
+    widest = Math.max(widest, inside);
+  }
+  const ms = all.map(({ms: value}) => value).sort((a, b) => a - b);
+  const begin = Math.min(...perNode.map(({result}) => result.startedAt));
+  const end = Math.max(...perNode.map(({result}) => result.endedAt));
+  return {phase: phase.name, kind: phase.kind, guarded: phase.guarded, inFlight: phase.inFlight,
+    nodes: perNode.length, attempts: all.length, ok, failed: all.length - ok, failures,
+    okWithAnotherCommitInside: othersInside, widestWindow: widest, okLandingUnknown: unknownLanding,
+    reruns: perNode.map(({node, result}) => ({node, delta: result.reruns.after.reruns - result.reruns.before.reruns})),
+    msP50: quantile(ms, 0.5), msP95: quantile(ms, 0.95), wallMs: end - begin};
+}
+
+async function main() {
+  const opts = options(process.argv.slice(2));
+  mkdirSync(opts.dataDir, {recursive: true});
+  report = {type: 'IMAGES_C0_THREE_NODE_LOAD', label: 'diagnostic', phaseReached: 'preparation', options: opts,
+    host: hostname(), startedAt: new Date().toISOString(), phases: [], error: null};
+  write = () => writeFileSync(opts.out, `${JSON.stringify(report, null, 1)}\n`);
+  const watchdog = setTimeout(() => {
+    report.error = `wall-time limit of ${opts.maxSeconds} s reached in phase ${report.phaseReached}; result is incomplete`;
+    write();
+    killAll();
+    process.stdout.write(`C0-INTERRUPTED ${report.error}\n`);
+    process.exit(2);
+  }, opts.maxSeconds * 1000);
+  process.on('exit', killAll);
+
+  const ports = await freePorts(9);
+  const configurations = NODES.map((node, index) => {
+    const dataDir = join(opts.dataDir, node.name);
+    mkdirSync(dataDir, {recursive: true});
+    return nodeConfiguration({id: node.id, dataDir, ports: ports.slice(index * 3, index * 3 + 3),
+      hostId: opts.hosts === 'distinct' ? `c0-host-${node.name}` : hostname()});
+  });
+  configurations[0].formation = {declaredHostCount: opts.hosts === 'distinct' ? 3 : 1};
+  report.topology = {nodes: NODES, hosts: opts.hosts, declaredHostCount: configurations[0].formation.declaredHostCount,
+    note: opts.hosts === 'distinct' ? 'host identities are declared, not physical' : 'one truthful host identity'};
+  const seedAddress = configurations[0].node.address;
+  const ids = NODES.map(({id}) => id);
+
+  report.phaseReached = 'formation';
+  const formationStarted = Date.now();
+  const peers = [];
+  report.formation = [];
+  const step = (what) => { report.formation.push({what, ms: Date.now() - formationStarted}); write(); };
+  peers.push(launch(opts, NODES[0], configurations[0], null));
+  await peers[0].request('start');
+  step('n1 started');
+  const seedMs = Date.now() - formationStarted;
+  let joinersMs;
+  if (opts.formation === 'core') {
+    // Lagrange's own harness: both joiners start together once the seed answers.
+    peers.push(launch(opts, NODES[1], configurations[1], seedAddress));
+    peers.push(launch(opts, NODES[2], configurations[2], seedAddress));
+    await Promise.all([
+      peers[1].request('start').then(() => step('n2 started')),
+      peers[2].request('start').then(() => step('n3 started')),
+    ]);
+    joinersMs = Date.now() - formationStarted - seedMs;
+  } else {
+    // The Images lane's composition owner (fixtures/real-lagrange-core-peer.js): one joiner, the
+    // two-node formation facts observed through the seed, and only then the third.
+    peers.push(launch(opts, NODES[1], configurations[1], seedAddress));
+    await peers[1].request('start');
+    step('n2 started');
+    await until(peers[0], 'active', ids.slice(0, 2));
+    await until(peers[0], 'published', ids.slice(0, 2));
+    step('two-node formation facts hold');
+    peers.push(launch(opts, NODES[2], configurations[2], seedAddress));
+    await peers[2].request('start');
+    step('n3 started');
+    joinersMs = Date.now() - formationStarted - seedMs;
+  }
+  const joined = Date.now();
+  await until(peers[0], 'active', ids);
+  await until(peers[0], 'published', ids);
+  step('three-node formation facts hold');
+  const convergenceMs = Date.now() - joined;
+  report.formationAgainstCoreDefaults = {defaults: CORE_DEFAULTS, seedMs, joinersMs, convergenceMs,
+    seedWithinNodeStartup: seedMs <= CORE_DEFAULTS.nodeStartupMs,
+    joinersWithinNodeStartup: joinersMs <= CORE_DEFAULTS.nodeStartupMs,
+    convergenceWithinBudget: convergenceMs <= CORE_DEFAULTS.convergenceMs,
+    note: 'an embedded start() includes the join; Lagrange\'s harness times a container start and a later active gate'};
+  report.formationMs = Date.now() - formationStarted;
+
+  report.phaseReached = 'attach';
+  for (const peer of peers) await peer.request('attach', {namespace: NAMESPACE});
+  report.setup = await peers[0].request('setup', {imageId: IMAGE_ID});
+  write();
+
+  const count = opts.count;
+  const phases = [
+    {name: 'seq', kind: 'create', guarded: false, inFlight: 1, together: false},
+    {name: 'conc1', kind: 'create', guarded: false, inFlight: 1, together: true},
+    {name: 'conc1g', kind: 'create', guarded: true, inFlight: 1, together: true},
+    {name: 'conc3', kind: 'create', guarded: false, inFlight: 3, together: true},
+    {name: 'conc3g', kind: 'create', guarded: true, inFlight: 3, together: true},
+    {name: 'shared', kind: 'update', guarded: false, inFlight: 1, together: true},
+  ];
+  const raw = [];
+  for (const phase of phases) {
+    report.phaseReached = `load:${phase.name}`;
+    const body = {imageId: IMAGE_ID, phase: phase.name, kind: phase.kind, count, inFlight: phase.inFlight, guarded: phase.guarded};
+    let perNode;
+    if (phase.together) {
+      const startAt = Date.now() + 1500;
+      perNode = await Promise.all(peers.map(async (peer) => ({node: peer.name, result: await peer.request('load', {...body, startAt})})));
+    } else {
+      perNode = [];
+      for (const peer of peers) perNode.push({node: peer.name, result: await peer.request('load', {...body, startAt: 0})});
+    }
+    raw.push({phase, perNode});
+    report.raw = raw;
+    write();
+  }
+
+  report.phaseReached = 'collection';
+  const {head, events} = await peers[0].request('history', {imageId: IMAGE_ID});
+  const landedAt = new Map(events.filter(([, type]) => type === 'object.put').map(([revision, , id, version]) => [`${id}@${version}`, revision]));
+  report.historyHead = head;
+  report.phases = raw.map(({phase, perNode}) => summarize(phase, perNode, landedAt));
+  report.raw = raw;
+
+  report.phaseReached = 'stop';
+  const stops = await Promise.allSettled(peers.map((peer) => peer.request('stop')));
+  report.stopped = stops.map(({status}) => status);
+  report.phaseReached = 'collected';
+  report.endedAt = new Date().toISOString();
+  clearTimeout(watchdog);
+  write();
+  for (const phase of report.phases) {
+    const {raw: _raw, ...line} = phase;
+    process.stdout.write(`C0-PHASE ${JSON.stringify(line)}\n`);
+  }
+  process.stdout.write(`C0-DONE formationMs=${report.formationMs} head=${head} out=${opts.out}\n`);
+  process.exit(0);
+}
+
+let report = null;
+let write = () => {};
+main().catch((error) => {
+  if (report) { report.error = String(error?.message ?? error).slice(0, 6000); write(); }
+  process.stdout.write(`C0-ERROR ${String(error?.stack ?? error).slice(0, 4000)}\n`);
+  killAll();
+  process.exit(1);
+});
