@@ -51,6 +51,7 @@ jobs:
       - name: Containers at Lagrange's defaults (1.0 CPU and 1 GB a node)
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-containers" --out c2-report-containers.json \
             --plan headfirst --count 30 --max-seconds 2700 --mode docker --image node:22-slim --node-bin node --formation core
@@ -62,6 +63,7 @@ jobs:
         if: always()
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-processes" --out c2-report-processes.json \
             --plan headfirst --count 30 --max-seconds 2700 --mode process --formation lane
@@ -105,6 +107,7 @@ jobs:
         env:
           LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
         run: |
+          set +e
           set -uo pipefail
           worst=0
           for mode in off head-first head-first-held; do
@@ -163,6 +166,7 @@ jobs:
       - name: The full interleaving set, as the code is and with the switch
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           for mode in off ${{ matrix.mode }}; do
             export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-interleavings-$mode.ndjson"
@@ -179,6 +183,7 @@ jobs:
         if: always()
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-suite.ndjson"
           C1_EXPERIMENT="${{ matrix.mode }}" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:fast > suite.log 2>&1
@@ -190,6 +195,7 @@ jobs:
         if: always()
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-recovery.ndjson"
           C1_EXPERIMENT="${{ matrix.mode }}" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:recovery > recovery.log 2>&1

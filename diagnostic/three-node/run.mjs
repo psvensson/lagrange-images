@@ -817,12 +817,15 @@ const leadersOf = async (peer) => {
     .map((row) => [row.table_name.replace('lagrange_images_', ''), NODES.find(({id}) => id === row.leader_node_id)?.name ?? row.leader_node_id]));
 };
 
-// One node is killed while the other two go on. `victim` either holds the head with its writes
-// staged, or waits for it. Every wait is bounded and every outcome is recorded as it was.
-async function killCase(peers, {imageId, holder, waiter, victim, survivor, implementation}) {
-  const out = {imageId, holder: holder.name, waiter: waiter.name, killed: victim.name, implementation: implementation.guard};
+// One node is killed while the other two go on. `holder` has the head with its writes staged and
+// `waiter` waits for it; `victim` is one of them, or the third node. Every wait is bounded and every
+// outcome is recorded as it was.
+async function killCase(peers, {imageId, holder, waiter, victim, implementation, windowMs = 90000}) {
+  const survivor = peers.find((peer) => peer !== victim && peer !== waiter) ?? peers.find((peer) => peer !== victim);
+  const out = {imageId, holder: holder.name, waiter: waiter.name, killed: victim.name, writesAfterFrom: survivor.name, order: implementation.guard};
   await survivor.request('setup', {imageId});
   out.leadersBefore = await leadersOf(survivor);
+  out.killedLeads = Object.entries(out.leadersBefore).filter(([, node]) => node === victim.name).map(([table]) => table);
   await holder.request('begin', {id: 'holder', action: 'putObject', args: {imageId, id: 'k-holder', expectedVersion: 0}, hold: 'commit', implementation});
   out.holderHeld = (await holder.request('reached', {id: 'holder'})).reachedAt !== null;
   await waiter.request('begin', {id: 'waiter', action: 'putObject', args: {imageId, id: 'k-waiter', expectedVersion: 0}, implementation});
@@ -837,15 +840,12 @@ async function killCase(peers, {imageId, holder, waiter, victim, survivor, imple
       settlement: step.outcome.ok ? null : step.outcome.error.settlement ?? null, message: step.outcome.ok ? null : step.outcome.error.message,
       msAfterKill: step.settledAt === null ? null : step.settledAt - killedAt};
   };
-  if (victim === holder) {
-    out.waiterOutcome = await settle(waiter, 'waiter');
-  } else {
-    await holder.request('release', {id: 'holder'});
-    out.holderOutcome = await settle(holder, 'holder');
-  }
-  // Until a write to the Image is told ok again, from the node that neither held nor waited.
+  if (victim !== holder) await holder.request('release', {id: 'holder'});
+  if (victim !== waiter) out.waiterOutcome = await settle(waiter, 'waiter');
+  if (victim !== holder) out.holderOutcome = await settle(holder, 'holder');
+  // Until a write to the Image is told ok again.
   out.writesAfter = [];
-  for (let index = 0; index < 60 && Date.now() - killedAt < 90000; index++) {
+  for (let index = 0; index < 80 && Date.now() - killedAt < windowMs; index++) {
     await survivor.request('begin', {id: `after-${index}`, action: 'putObject', args: {imageId, id: `k-after-${index}`, expectedVersion: 0}, implementation});
     const step = await survivor.request('finish', {id: `after-${index}`, withinMs: 30000});
     out.writesAfter.push({ok: step.outcome.ok, error: step.outcome.ok ? null : `${step.outcome.error.name}|${step.outcome.error.code ?? '-'}`,
@@ -856,18 +856,59 @@ async function killCase(peers, {imageId, holder, waiter, victim, survivor, imple
   out.firstWriteOkMsAfterKill = out.writesAfter.find(({ok}) => ok)?.msAfterKill ?? null;
   await survivor.request('quiet');
   const ids = ['k-holder', 'k-waiter', ...out.writesAfter.map((_, index) => `k-after-${index}`)];
-  out.state = await survivor.request('state', {imageId, ids});
-  const told = {'k-holder': out.holderOutcome?.ok ?? false, 'k-waiter': out.waiterOutcome?.ok ?? false};
-  out.writesAfter.forEach(({ok}, index) => { told[`k-after-${index}`] = ok; });
-  const toldOk = Object.values(told).filter(Boolean).length;
-  out.verdict = {
-    consistent: out.state.gapless && out.state.head === out.state.events,
-    headAsTold: out.state.head === 5 + toldOk,
-    storedAsTold: Object.entries(told).every(([id, ok]) => out.state.records[id].live === ok),
-    note: 'a write whose outcome was not told (the killed node\'s own) counts as not told ok',
-  };
+  try {
+    out.state = await within(survivor.request('state', {imageId, ids}), 60000, 'state after the kill');
+    const told = {'k-holder': out.holderOutcome?.ok ?? false, 'k-waiter': out.waiterOutcome?.ok ?? false};
+    out.writesAfter.forEach(({ok}, index) => { told[`k-after-${index}`] = ok; });
+    const notTold = [victim === holder ? 'k-holder' : null, victim === waiter ? 'k-waiter' : null,
+      ...out.writesAfter.map(({error}, index) => (error?.startsWith('NotSettled') ? `k-after-${index}` : null))].filter(Boolean);
+    const storedBeyondTold = Object.entries(told).filter(([id, ok]) => !ok && out.state.records[id].live).map(([id]) => id);
+    out.verdict = {
+      consistent: out.state.gapless && out.state.head === out.state.events,
+      everyWriteToldOkIsStored: Object.entries(told).every(([id, ok]) => !ok || out.state.records[id].live),
+      storedThoughNotToldOk: storedBeyondTold,
+      explainedByAnOutcomeNotTold: storedBeyondTold.every((id) => notTold.includes(id)),
+    };
+  } catch (error) {
+    out.stateError = String(error?.message ?? error).slice(0, 600);
+  }
   return out;
 }
+
+// The killed node is started again on its own data directory, joins through a live node, and is
+// asked for the Image's history and for one write.
+async function startAgain(opts, peers, index, {configurations, ids, imageId, expected}) {
+  const out = {case: `${NODES[index].name} is started again`, startedAt: Date.now()};
+  try {
+    await sleep(1500);
+    if (peers[index].container) spawnSync('docker', ['rm', '-f', peers[index].container], {stdio: 'ignore'});
+    const seed = configurations[(index + 1) % NODES.length].node.address;
+    const again = launch(opts, NODES[index], configurations[index], seed);
+    await within(again.request('start'), 120000, 'start of the killed node');
+    await within(until(peers[(index + 1) % NODES.length], 'active', ids), 90000, 'three nodes active');
+    await within(again.request('attach', {namespace: NAMESPACE}), 60000, 'attach');
+    peers[index] = again;
+    out.ms = Date.now() - out.startedAt;
+    const state = await within(again.request('state', {imageId, ids: ['k-holder', 'k-waiter']}), 60000, 'state on the restarted node');
+    out.seesSameHistory = expected ? state.head === expected.head && state.events === expected.events && state.gapless : null;
+    out.state = {head: state.head, events: state.events, gapless: state.gapless};
+    await again.request('begin', {id: 'after-restart', action: 'putObject', args: {imageId, id: 'k-after-restart', expectedVersion: 0}, implementation: HEAD_FIRST});
+    const step = await again.request('finish', {id: 'after-restart', withinMs: 60000});
+    out.writeAfterRestart = step.outcome.ok ? 'ok' : `${step.outcome.error.name}|${step.outcome.error.code ?? '-'}`;
+    await again.request('quiet');
+    out.ok = true;
+  } catch (error) {
+    out.ok = false;
+    out.error = String(error?.message ?? error).slice(0, 1200);
+  }
+  return out;
+}
+
+const tablesOf = async (peer) => {
+  const answer = await peer.request('facts', {sql: 'SELECT * FROM tables'});
+  return Object.fromEntries((answer.rows ?? []).filter((row) => /lagrange_images/.test(row.table_name))
+    .map((row) => [row.table_name.replace('lagrange_images_', ''), {partitions: row.partition_count, transition: row.partition_transition_state}]));
+};
 
 async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress, ids}) {
   report.plan = 'headfirst';
@@ -875,6 +916,7 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
   const writtenTo = new Map();
   const keep = (perNode) => { for (const {imageId, result} of perNode) writtenTo.set(imageId, [...(writtenTo.get(imageId) ?? []), ...result.records]); };
   report.leaders = {before: await leadersOf(peers[0])};
+  report.tables = {before: await tablesOf(peers[0])};
 
   // Part 1: the two-writer experiment with head-first on.
   await peers[0].request('setup', {imageId: 'hf-pairs'});
@@ -919,6 +961,7 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
   report.phaseReached = 'audit';
   report.integrity = [];
   for (const [imageId, written] of writtenTo) report.integrity.push(auditImage(imageId, await peers[1].request('audit', {imageId}), written));
+  report.tables.afterLoad = await tablesOf(peers[0]);
   write();
 
   // Part 3: staged scenarios, each in both flows, under today's order and under head-first.
@@ -959,48 +1002,39 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
     }
   }
   report.leaders.afterStaged = await leadersOf(peers[0]);
+  report.tables.afterStaged = await tablesOf(peers[0]);
 
-  // Part 5: recovery. First the node that holds the head is killed and started again; then the
-  // node that waits is killed.
+  // Part 5: recovery. Roles are taken from Core's own account: L leads the stream-heads
+  // partition, A and B are the others. Each case kills one node; the node is started again before
+  // the next case. The same kill is made under today's order as a control.
   report.recovery = [];
-  const [n1, n2, n3] = peers;
   try {
-    report.phaseReached = 'recovery:holder-killed';
-    report.recovery.push({case: 'the node holding the head is killed',
-      ...await killCase(peers, {imageId: 'hf-kill-holder', holder: n2, waiter: n3, victim: n2, survivor: n1, implementation: HEAD_FIRST})});
-    write();
-    report.phaseReached = 'recovery:restart';
-    const restart = {case: 'the killed node is started again', startedAt: Date.now()};
-    report.recovery.push(restart);
-    try {
-      await sleep(1500);
-      if (n2.container) spawnSync('docker', ['rm', '-f', n2.container], {stdio: 'ignore'});
-      const again = launch(opts, NODES[1], configurations[1], seedAddress);
-      await within(again.request('start'), 90000, 'start of the killed node');
-      await within(until(n1, 'active', ids), 90000, 'three nodes active');
-      await within(again.request('attach', {namespace: NAMESPACE}), 60000, 'attach');
-      peers[1] = again;
-      restart.ms = Date.now() - restart.startedAt;
-      const state = await within(again.request('state', {imageId: 'hf-kill-holder', ids: ['k-holder', 'k-waiter']}), 60000, 'state on the restarted node');
-      const before = report.recovery[0].state;
-      restart.seesSameHistory = state.head === before.head && state.events === before.events && state.gapless;
-      restart.state = {head: state.head, events: state.events, gapless: state.gapless, records: state.records};
-      await again.request('begin', {id: 'after-restart', action: 'putObject', args: {imageId: 'hf-kill-holder', id: 'k-after-restart', expectedVersion: 0}, implementation: HEAD_FIRST});
-      const step = await again.request('finish', {id: 'after-restart', withinMs: 60000});
-      restart.writeAfterRestart = step.outcome.ok ? 'ok' : `${step.outcome.error.name}|${step.outcome.error.code ?? '-'}`;
-      await again.request('quiet');
-      restart.ok = true;
-    } catch (error) {
-      restart.ok = false;
-      restart.error = String(error?.message ?? error).slice(0, 1200);
-    }
-    write();
-    if (restart.ok) {
-      report.phaseReached = 'recovery:waiter-killed';
-      report.recovery.push({case: 'the node waiting for the head is killed',
-        ...await killCase(peers, {imageId: 'hf-kill-waiter', holder: n1, waiter: n3, victim: n3, survivor: peers[1], implementation: HEAD_FIRST})});
-    } else {
-      report.recovery.push({case: 'the node waiting for the head is killed', skipped: 'the killed node did not come back, so two nodes would not remain'});
+    const cases = [
+      {label: 'the node holding the head is killed (head-first)', holder: 'A', waiter: 'B', victim: 'A', implementation: HEAD_FIRST},
+      {label: 'the node holding the head is killed (today\'s order)', holder: 'A', waiter: 'B', victim: 'A', implementation: ORDER_TODAY},
+      {label: 'the node waiting for the head is killed (head-first)', holder: 'A', waiter: 'B', victim: 'B', implementation: HEAD_FIRST},
+      {label: 'the leader of the stream-heads partition is killed (head-first)', holder: 'A', waiter: 'B', victim: 'L', implementation: HEAD_FIRST, windowMs: 150000},
+      {label: 'the leader of the stream-heads partition is killed (today\'s order)', holder: 'A', waiter: 'B', victim: 'L', implementation: ORDER_TODAY, windowMs: 150000},
+    ];
+    let serialKill = 0;
+    for (const item of cases) {
+      serialKill += 1;
+      report.phaseReached = `recovery:${serialKill}:${item.label}`;
+      const leaderName = (await leadersOf(peers.find((peer) => !peer.exited))).stream_heads;
+      const leader = peers.find((peer) => peer.name === leaderName);
+      if (!leader) { report.recovery.push({case: item.label, skipped: `no node named as leader of stream_heads (${leaderName})`}); continue; }
+      const others = peers.filter((peer) => peer !== leader);
+      const role = {L: leader, A: others[0], B: others[1]};
+      const imageId = `hf-kill-${serialKill}`;
+      const result = await killCase(peers, {imageId, holder: role[item.holder], waiter: role[item.waiter], victim: role[item.victim],
+        implementation: item.implementation, windowMs: item.windowMs});
+      report.recovery.push({case: item.label, ...result});
+      write();
+      const index = peers.indexOf(role[item.victim]);
+      const restart = await startAgain(opts, peers, index, {configurations, ids, imageId, expected: result.state});
+      report.recovery.push(restart);
+      write();
+      if (!restart.ok) { report.recovery.push({case: 'the remaining kills', skipped: 'the killed node did not come back, so two nodes would not remain'}); break; }
     }
   } catch (error) {
     report.recovery.push({case: 'recovery', error: String(error?.message ?? error).slice(0, 1500)});
@@ -1015,6 +1049,7 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
   clearTimeout(watchdog);
   write();
   process.stdout.write(`H-LEADERS ${JSON.stringify(report.leaders)}\n`);
+  process.stdout.write(`H-TABLES ${JSON.stringify(report.tables)}\n`);
   for (const row of report.pairs) process.stdout.write(`H-PAIRS ${JSON.stringify({phase: row.phase, ok: row.ok, attempts: row.attempts, failures: row.failures, sites: row.failedAttemptSites})}\n`);
   for (const row of report.loadAggregate) process.stdout.write(`H-LOAD ${JSON.stringify(row)}\n`);
   for (const row of report.integrity) process.stdout.write(`H-INTEGRITY ${JSON.stringify({imageId: row.imageId, intact: row.intact, head: row.head, okChecked: row.okChecked, refusedChecked: row.refusedChecked, problemCount: row.problemCount})}\n`);

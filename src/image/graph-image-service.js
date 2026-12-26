@@ -103,9 +103,12 @@ async function putWithHistory(backend, {
       }
       const read = writeGuard === 'head-first-held' && typeof candidate.getHeld === 'function'
         ? (from, id) => candidate.getHeld(from, id) : (from, id) => transaction.get(from, id);
+      // The put comes before the repeated checks, so that a write which states a version is
+      // refused for its version first, as it is today.
       await candidate.appendAfter(stream, async () => {
-        if (recheck) await recheck(read);
+        const occupant = recheck?.occupant ? await recheck.occupant(read) : null;
         stored = await transaction.put(collection, key, value, {expectedVersion});
+        if (recheck) await recheck(read, occupant);
         return event(stored);
       });
       if (uses) uses.headFirst = (uses.headFirst ?? 0) + 1;
@@ -188,7 +191,7 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
     event: (saved) => putEventForRecord(saved, at),
     // The same validation the caller ran, on what the transaction reads: an Object's Shape, a code
     // artifact's dependencies, an environment's parent and layout, a Block's code and environment.
-    recheck: async (get) => {
+    recheck: Object.assign(async (get, occupant) => {
       // A dependency in another Image is read plainly: that Image's head is not this one's.
       const read = async (ref) => {
         const entry = await get(records(ref.imageId), ref.objectId);
@@ -197,9 +200,17 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
       await validateCandidateRecord(record, {
         resolve: read,
         resolveKind: async (ref) => (await read(ref))?.kind ?? null,
-        existing: record.kind === 'lexical-environment' ? await read(objectRef(imageId, record.id)) : null,
+        existing: occupant,
       });
-    },
+    }, {
+      // What is stored at the record's own id, read before the put: the one check that concerns it
+      // is an environment's layout.
+      occupant: async (get) => {
+        if (record.kind !== 'lexical-environment') return null;
+        const entry = await get(records(imageId), record.id);
+        return isLiveRecord(entry) ? entry : null;
+      },
+    }),
   });
 }
 //
