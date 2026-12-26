@@ -1,4 +1,5 @@
 import {
+  BackendContractError,
   PUBLICATION_NON_COMMIT_SETTLEMENT,
   StreamRevisionConflictError,
   VersionConflictError,
@@ -149,6 +150,8 @@ const REAL_RETRY_TIMING = Object.freeze({
 class RerunRule {
   #rerun = false;
   #statedRevision = false;
+  // DIAGNOSTIC (h457): revisions taken by appendAfter whose event is not stored yet.
+  #revisionsWithoutEvent = 0;
   // Why a re-run must not commit, whatever its callback makes of the error it was given.
   refusal = null;
 
@@ -159,7 +162,11 @@ class RerunRule {
   startRerun() {
     this.#rerun = true;
     this.#statedRevision = false;
+    this.#revisionsWithoutEvent = 0;
   }
+
+  revisionTaken() { this.#revisionsWithoutEvent += 1; }
+  eventStored() { this.#revisionsWithoutEvent -= 1; }
 
   // Called before a read, and before a write that takes its expectation from stored state.
   usesStoredState() {
@@ -181,6 +188,9 @@ class RerunRule {
   // The stream revision is what covers the records a re-run depends on and does not write, so a
   // re-run that compared none must not commit.
   beforeCommit() {
+    if (this.#revisionsWithoutEvent > 0) {
+      this.refusal ??= new BackendContractError('a stream revision was taken and its event was not stored');
+    }
     if (this.#rerun && !this.#statedRevision) this.refusal ??= new UnstatedPreconditionError();
     if (this.refusal) throw this.refusal;
   }
@@ -437,43 +447,58 @@ function transactionView(database, isActive, rule) {
       rule.usesStoredState();
       return await readStreamHead(database, stream);
     },
-    // DIAGNOSTIC, never to merge (bead lagrange-images-h457): the head taken as the FIRST statement
-    // of a transaction, so that what the transaction reads afterwards is read while it holds the
-    // head, and the event inserted later at the revision that was given. Present only when
-    // diagnostic/three-node has set its switches.
-    ...(diagnostic() ? {
-      async advanceHead(stream) {
-        const database = activeDatabase();
-        rule.usesStoredState();
-        const route = streamRoute(stream);
-        const advanced = await database.query(
-          `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ?`,
-          [route.id],
-        );
-        if (!changed(advanced)) {
-          await database.query(
-            `INSERT INTO ${LAGRANGE_IMAGE_TABLES.streamHeads} (id, revision) VALUES (?, ?)`,
-            [route.id, 1],
-          );
-          return 1;
-        }
-        const given = rows(await database.query(
+    // DIAGNOSTIC, never to merge (bead lagrange-images-h457). A read that also takes write intent
+    // on the row it reads, by an update that changes nothing, so that the row's partition is one
+    // this transaction writes: Core then decides between this transaction and a concurrent writer
+    // of the row as it does for any two writers of one row, and the answer does not rest on what a
+    // plain read in another partition happens to see. Answers the stored record, or undefined.
+    async getHeld(collection, key) {
+      const database = activeDatabase();
+      rule.usesStoredState();
+      const target = collectionRecord(collection, key);
+      const held = await database.query(`UPDATE ${target.table} SET version = version WHERE id = ?`, [target.id]);
+      if (!changed(held)) return undefined;
+      if (diagnostic()?.uses) diagnostic().uses.getHeld = (diagnostic().uses.getHeld ?? 0) + 1;
+      return await getRecord(database, collection, key);
+    },
+    // DIAGNOSTIC, never to merge (bead lagrange-images-h457). ONE operation for "take the stream's
+    // next revision, let the caller do its work, store the event at that revision". The head row
+    // is advanced by the first statement, with no read before it, so every other commit of the
+    // stream is behind this one from here on. `produce` runs next and answers the event; the event
+    // is stored at the revision taken. The revision is never handed out: a `produce` that fails,
+    // or a caller that goes on after this operation failed, leaves a transaction that cannot
+    // commit (RerunRule.beforeCommit), so no revision is taken without its event.
+    async appendAfter(stream, produce) {
+      const database = activeDatabase();
+      if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
+      rule.usesStoredState();
+      const route = streamRoute(stream);
+      rule.revisionTaken();
+      const advanced = await database.query(
+        `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ?`,
+        [route.id],
+      );
+      let revision = 1;
+      if (changed(advanced)) {
+        revision = Number(rows(await database.query(
           `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
           [route.id],
-        ))[0];
-        return Number(given.revision);
-      },
-      async appendAdvanced(stream, revision, event) {
-        const database = activeDatabase();
-        const route = streamRoute(stream);
-        const payload = encodePayload(event, 'revision');
+        ))[0].revision);
+      } else {
         await database.query(
-          `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
-          [eventId(route.id, revision), route.id, revision, payload],
+          `INSERT INTO ${LAGRANGE_IMAGE_TABLES.streamHeads} (id, revision) VALUES (?, ?)`,
+          [route.id, revision],
         );
-        return {...decodePayload(payload), revision};
-      },
-    } : {}),
+      }
+      const payload = encodePayload(await produce(), 'revision');
+      await activeDatabase().query(
+        `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
+        [eventId(route.id, revision), route.id, revision, payload],
+      );
+      rule.eventStored();
+      if (diagnostic()?.uses) diagnostic().uses.appendAfter = (diagnostic().uses.appendAfter ?? 0) + 1;
+      return {...decodePayload(payload), revision};
+    },
   });
 }
 

@@ -16,12 +16,14 @@ permissions:
 
 jobs:
   # A three-node Lagrange cluster at Core f3357df on this one runner, an Images runtime on every
-  # node. The plan is `followup` of diagnostic/three-node/run.mjs: node pairs, the conditional
-  # append, and the staged waiting scenarios. A step is green when its plan ran to its end and its
-  # report was written, whatever the report says. Two declared venues, each run once.
-  three-node-followup:
+  # node, with the collector of PR #438 merged into this branch. The plan is `headfirst` of
+  # diagnostic/three-node/run.mjs: the two-writer experiment, load, staged scenarios in both
+  # transaction orders, a repeated visibility probe, and two node kills. A step is green when its
+  # plan ran to its end and its report was written, whatever the report says. Two declared venues,
+  # each run once.
+  three-node-headfirst:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
@@ -50,10 +52,10 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c1-data-containers" --out c1-report-containers.json \
-            --plan followup --count 30 --max-seconds 1500 --mode docker --image node:22-slim --node-bin node --formation core
+          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-containers" --out c2-report-containers.json \
+            --plan headfirst --count 30 --max-seconds 2700 --mode docker --image node:22-slim --node-bin node --formation core
           code=$?
-          echo "C1-EXIT=$code"
+          echo "C2-EXIT=$code"
           docker ps -aq --filter label=lagrange-images-c0 | xargs -r docker rm -f
           exit $code
       - name: Uncapped processes in the Images lane's order
@@ -61,22 +63,22 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c1-data-processes" --out c1-report-processes.json \
-            --plan followup --count 30 --max-seconds 1500 --mode process --formation lane
+          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-processes" --out c2-report-processes.json \
+            --plan headfirst --count 30 --max-seconds 2700 --mode process --formation lane
           code=$?
-          echo "C1-EXIT=$code"
+          echo "C2-EXIT=$code"
           exit $code
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: three-node-followup
-          path: c1-report-*.json
+          name: three-node-headfirst
+          path: c2-report-*.json
           if-no-files-found: warn
 
   # The real-backend proof of the ordinary lane (schema, atomic transactions, rollback, overlap),
-  # at Core f3357df instead of the lane's pin: once as the code is, and once with both
-  # experimental appends switched on. The second step counts how often each was used.
-  real-backend-proofs-with-experiment:
+  # at Core f3357df instead of the lane's pin: as the code is, and with each head-first switch on.
+  # Each switched step counts how often the new path was used.
+  real-backend-proofs-head-first:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -98,29 +100,46 @@ jobs:
           set -euo pipefail
           mkdir -p node_modules
           ln -s ../.integration/lagrange node_modules/lagrange-server
-      - name: The real-backend proofs at Core f3357df, as the code is
-        run: node --test test/lagrange-backend-real.test.js
+      - name: The real-backend proofs at Core f3357df, as the code is and with each switch
+        shell: bash
         env:
           LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
-      - name: The same proofs with the experimental appends on
-        if: always()
-        shell: bash
         run: |
           set -uo pipefail
-          export C1_USAGE_FILE="$RUNNER_TEMP/c1-usage-real.ndjson"
-          NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" node --test test/lagrange-backend-real.test.js
-          code=$?
-          echo "C1-EXIT=$code"
-          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length, increment: (map(.increment)|add), oneStatement: (map(.oneStatement)|add)}')"
-          exit $code
-        env:
-          LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
+          worst=0
+          for mode in off head-first head-first-held; do
+            export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-real-$mode.ndjson"
+            if [ "$mode" = off ]; then
+              node --test test/lagrange-backend-real.test.js > "real-$mode.log" 2>&1
+            else
+              C1_EXPERIMENT="$mode" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" node --test test/lagrange-backend-real.test.js > "real-$mode.log" 2>&1
+            fi
+            code=$?
+            [ $code -gt $worst ] && worst=$code
+            echo "== mode $mode"
+            grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" "real-$mode.log" | head -40
+            echo "C2-EXIT mode=$mode code=$code"
+            echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
+          done
+          exit $worst
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: real-backend-proofs-head-first-logs
+          path: real-*.log
+          if-no-files-found: warn
 
-  # The ordinary suite and the recovery sweeps (the mock and the SQLite-backed adapter) with both
-  # experimental appends switched on in every test process.
-  suite-with-experiment:
+  # The mock and the SQLite-backed adapter. First the full set of write-against-collector
+  # interleavings (diagnostic/three-node/interleavings.diag.mjs), as the code is and with the
+  # switch; then the ordinary suite and the recovery sweeps with the switch on in every test
+  # process. A red case is a finding, so no step fails the job for it.
+  suite-head-first:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [head-first, head-first-held]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -141,34 +160,49 @@ jobs:
             -H "Authorization: Bearer ${GH_TOKEN}" \
             "$ASSET_URL" | tar -xzf - -C "$BD_BIN_DIR"
           chmod +x "$BD_BIN_DIR/bd"
-      - name: The ordinary suite with the experimental appends on
+      - name: The full interleaving set, as the code is and with the switch
         shell: bash
         run: |
           set -uo pipefail
-          export C1_USAGE_FILE="$RUNNER_TEMP/c1-usage-suite.ndjson"
-          NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:fast > suite.log 2>&1
-          code=$?
-          grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" suite.log | head -80
-          echo "C1-EXIT=$code"
-          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length, increment: (map(.increment)|add), oneStatement: (map(.oneStatement)|add)}')"
-          exit $code
-      - name: The recovery sweeps with the experimental appends on
+          for mode in off ${{ matrix.mode }}; do
+            export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-interleavings-$mode.ndjson"
+            if [ "$mode" = off ]; then
+              node --test --test-reporter=tap diagnostic/three-node/interleavings.diag.mjs > "interleavings-$mode.log" 2>&1
+            else
+              C1_EXPERIMENT="$mode" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" node --test --test-reporter=tap diagnostic/three-node/interleavings.diag.mjs > "interleavings-$mode.log" 2>&1
+            fi
+            echo "== mode $mode exit $?"
+            grep -E "^ *not ok|^# (tests|pass|fail|cancelled|skipped)|D-ONE-OPERATION|D-MIXED" "interleavings-$mode.log" | head -120
+            echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
+          done
+      - name: The ordinary suite with the switch on
         if: always()
         shell: bash
         run: |
           set -uo pipefail
-          export C1_USAGE_FILE="$RUNNER_TEMP/c1-usage-recovery.ndjson"
-          NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:recovery > recovery.log 2>&1
+          export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-suite.ndjson"
+          C1_EXPERIMENT="${{ matrix.mode }}" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:fast > suite.log 2>&1
+          code=$?
+          grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" suite.log | head -80
+          echo "C2-EXIT suite code=$code"
+          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
+      - name: The recovery sweeps with the switch on
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-recovery.ndjson"
+          C1_EXPERIMENT="${{ matrix.mode }}" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:recovery > recovery.log 2>&1
           code=$?
           grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" recovery.log | head -80
-          echo "C1-EXIT=$code"
-          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length, increment: (map(.increment)|add), oneStatement: (map(.oneStatement)|add)}')"
-          exit $code
+          echo "C2-EXIT recovery code=$code"
+          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: suite-with-experiment-logs
+          name: suite-${{ matrix.mode }}-logs
           path: |
+            interleavings-*.log
             suite.log
             recovery.log
           if-no-files-found: warn

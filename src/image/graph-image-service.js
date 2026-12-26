@@ -73,25 +73,42 @@ async function putWithHistory(backend, {
   // applies. Default false so a new caller has to say so deliberately rather than inherit a
   // restriction on whatever its keys happen to mean.
   keyIsObjectId = false,
-  // DIAGNOSTIC, never to merge: the stored records this write was checked against.
-  mustBeLive = [],
+  // DIAGNOSTIC, never to merge: the checks this write made before its transaction, to be made
+  // again inside it, reading through the transaction.
+  recheck = null,
 }) {
   assertNoTransientIdentity(collection, key, value, {keyIsObjectId});
-  // DIAGNOSTIC PROTOTYPE, never to merge (bead lagrange-images-h457), writeGuard 'under-head': the
-  // transaction takes the stream head first, which every commit of the Image must take, then reads
-  // again the records this write names, and only then writes. A record that is no longer live
-  // refuses the write. Absent the switch that only diagnostic/three-node sets, nothing here runs.
-  if (globalThis.__lagrangeImagesDiagnostic?.writeGuard === 'under-head') {
+  // DIAGNOSTIC PROTOTYPE, never to merge (bead lagrange-images-h457), writeGuard 'head-first': the
+  // backend takes the stream's next revision first, which every commit of the Image must take;
+  // inside that one operation this write makes its own checks again, puts its record and answers
+  // its event. Only the checks the service already makes are repeated, on the same records: no
+  // reference that is stored as an identity is read. Absent the switch, nothing here runs.
+  //   'head-first'       the checks read again with plain reads;
+  //   'head-first-held'  the checks read again with reads that also take write intent on the row
+  //                      read (the backend's getHeld), for the question whether a plain read in
+  //                      another partition can miss a commit this transaction waited for.
+  const writeGuard = globalThis.__lagrangeImagesDiagnostic?.writeGuard;
+  if (writeGuard === 'head-first' || writeGuard === 'head-first-held') {
+    const uses = globalThis.__lagrangeImagesDiagnostic.uses;
     return await backend.transaction(async (candidate) => {
       const transaction = assertBackendTransaction(candidate);
-      const revision = await candidate.advanceHead(stream);
-      for (const named of mustBeLive) {
-        if (!isLiveRecord(await transaction.get(named.collection, named.key))) {
-          throw new TypeError(`no longer present: ${named.collection}/${named.key}`);
-        }
+      let stored;
+      if (typeof candidate.appendAfter !== 'function') {
+        // A test double that offers no such operation: today's order, counted so that a run can
+        // say how much of it was not exercised.
+        if (uses) uses.headFirstUnavailable = (uses.headFirstUnavailable ?? 0) + 1;
+        stored = await transaction.put(collection, key, value, {expectedVersion});
+        await transaction.append(stream, event(stored));
+        return stored;
       }
-      const stored = await transaction.put(collection, key, value, {expectedVersion});
-      await candidate.appendAdvanced(stream, revision, event(stored));
+      const read = writeGuard === 'head-first-held' && typeof candidate.getHeld === 'function'
+        ? (from, id) => candidate.getHeld(from, id) : (from, id) => transaction.get(from, id);
+      await candidate.appendAfter(stream, async () => {
+        if (recheck) await recheck(read);
+        stored = await transaction.put(collection, key, value, {expectedVersion});
+        return event(stored);
+      });
+      if (uses) uses.headFirst = (uses.headFirst ?? 0) + 1;
       return stored;
     });
   }
@@ -169,8 +186,20 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
     expectedVersion,
     stream: history(imageId),
     event: (saved) => putEventForRecord(saved, at),
-    mustBeLive: referencesOfRecord(record).filter((ref) => ref.imageId === imageId && ref.objectId !== record.id)
-      .map((ref) => ({collection: records(imageId), key: ref.objectId})),
+    // The same validation the caller ran, on what the transaction reads: an Object's Shape, a code
+    // artifact's dependencies, an environment's parent and layout, a Block's code and environment.
+    recheck: async (get) => {
+      // A dependency in another Image is read plainly: that Image's head is not this one's.
+      const read = async (ref) => {
+        const entry = await get(records(ref.imageId), ref.objectId);
+        return isLiveRecord(entry) ? entry : null;
+      };
+      await validateCandidateRecord(record, {
+        resolve: read,
+        resolveKind: async (ref) => (await read(ref))?.kind ?? null,
+        existing: record.kind === 'lexical-environment' ? await read(objectRef(imageId, record.id)) : null,
+      });
+    },
   });
 }
 //
@@ -1125,7 +1154,10 @@ class ImageService {
       expectedVersion: expectedVersion ?? image._version,
       stream: history(imageId),
       event: (saved) => ({type: 'image.root-set', at, rootObjectId, imageVersion: saved._version}),
-      mustBeLive: [{collection: records(imageId), key: rootObjectId}],
+      recheck: async (get) => {
+        const entry = await get(records(imageId), rootObjectId);
+        if (!isLiveRecord(entry) || entry.kind !== 'object') throw new TypeError(`root object not found: ${rootObjectId}`);
+      },
     });
     return stored;
   }

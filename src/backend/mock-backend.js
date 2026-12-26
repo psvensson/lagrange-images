@@ -1,4 +1,4 @@
-import {VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
+import {BackendContractError, VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
 
 // Stored state is JSON text, exactly as the durable Lagrange adapter keeps it (`encodePayload` /
 // `storedRecord` in lagrange-backend.js): a record is `{version, text}` and an event is
@@ -108,7 +108,7 @@ function streamHeadFrom(state, stream) {
   return events.length === 0 ? 0 : events[events.length - 1].revision;
 }
 
-function transactionView(state, isActive) {
+function transactionView(state, isActive, open = {count: 0}) {
   const active = () => {
     if (!isActive()) throw new TypeError('backend transaction is no longer active');
   };
@@ -133,6 +133,25 @@ function transactionView(state, isActive) {
     async appendAtRevision(stream, expectedRevision, event) {
       active();
       return appendTo(state, stream, event, assertAppendRevision(expectedRevision));
+    },
+    // DIAGNOSTIC, never to merge (bead lagrange-images-h457): on the mock a held read is a read.
+    async getHeld(collection, key) {
+      active();
+      return getFrom(state, collection, key);
+    },
+    // DIAGNOSTIC, never to merge (bead lagrange-images-h457): the mock's form of the one operation
+    // "take the next revision, do the work, store the event". Its transactions run one at a time,
+    // so the order inside one is immaterial; what it keeps is that a transaction in which the work
+    // failed cannot commit.
+    async appendAfter(stream, produce) {
+      active();
+      if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
+      open.count += 1;
+      const event = await produce();
+      active();
+      const stored = appendTo(state, stream, event);
+      open.count -= 1;
+      return stored;
     },
     async readStream(stream, options = {}) {
       active();
@@ -217,10 +236,12 @@ class MockBackend {
         streams: copyStreams(this.streams),
       };
       let active = true;
-      const transaction = transactionView(draft, () => active);
+      const open = {count: 0};
+      const transaction = transactionView(draft, () => active, open);
 
       try {
         const result = await work(transaction);
+        if (open.count > 0) throw new BackendContractError('a stream revision was taken and its event was not stored');
         this.collections = draft.collections;
         this.streams = draft.streams;
         return result;

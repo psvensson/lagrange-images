@@ -219,13 +219,15 @@ const handlers = {
     let release; let reached;
     step.release = new Promise((resolve) => { release = resolve; });
     step.reached = new Promise((resolve) => { reached = resolve; });
-    step.doRelease = () => { step.releasedAt = Date.now(); release(); };
+    step.doRelease = (fail = false) => { step.releasedAt = Date.now(); step.fail = fail; release(); };
     if (hold) {
       probe[hold === 'begin' ? 'beforeBegin' : 'beforeCommit'] = async () => {
         probe[hold === 'begin' ? 'beforeBegin' : 'beforeCommit'] = null;
         step.reachedAt = Date.now();
         reached();
         await step.release;
+        // A step released to fail: its work ends here, with its writes staged and no commit asked.
+        if (step.fail) throw new Error('scenario: this transaction is abandoned before its commit');
       };
     }
     step.done = (async () => {
@@ -251,8 +253,8 @@ const handlers = {
     return {settled: steps.get(id).settledAt !== null, at: now,
       inStatement: statement ? {label: statement.label, forMs: now - statement.at} : null};
   },
-  async release({id}) {
-    steps.get(id).doRelease();
+  async release({id, fail = false}) {
+    steps.get(id).doRelease(fail);
     return {releasedAt: steps.get(id).releasedAt};
   },
   async finish({id, withinMs = 30000}) {
@@ -314,6 +316,9 @@ const ACTIONS = {
   createAtFrontier: ({imageId, ids, frontier}) => runtime.images.createRecordsAtFrontier(imageId,
     ids.map((id) => ({kind: 'object', id, shape: objectRef(imageId, SHAPE_ID), slots: {next: integerValue(1)}})), frontier)
     .then((created) => ({count: created?.records?.length ?? created?.length ?? null})),
+  publishRemove: ({imageId, ids, frontier}) => runtime.images.publishRecordChangesAtFrontier(imageId,
+    ids.map((id) => ({remove: id, expectedVersion: 1, reason: 'scenario'})), frontier)
+    .then((published) => ({frontier: published?.frontier ?? null})),
   getObject: ({imageId, id}) => runtime.images.getObject(imageId, id).then((stored) => ({version: stored?._version ?? null})),
   frontier: ({imageId}) => runtime.images.frontier(imageId),
 };

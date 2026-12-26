@@ -48,7 +48,7 @@ function options(argv) {
   out.maxSeconds = Number(out.maxSeconds);
   if (!out.dataDir || !out.out) throw new TypeError('usage: run.mjs --data-dir <fresh dir> --out <report.json>');
   if (!['core', 'lane'].includes(out.formation)) throw new TypeError('--formation is core or lane');
-  if (!['c0', 'contention', 'followup'].includes(out.plan)) throw new TypeError('--plan is c0, contention or followup');
+  if (!['c0', 'contention', 'followup', 'headfirst'].includes(out.plan)) throw new TypeError('--plan is c0, contention, followup or headfirst');
   return out;
 }
 
@@ -264,6 +264,7 @@ async function main() {
   for (const peer of peers) await peer.request('attach', {namespace: NAMESPACE});
   if (opts.plan === 'contention') { await contention(opts, peers, watchdog); return; }
   if (opts.plan === 'followup') { await followup(opts, peers, watchdog); return; }
+  if (opts.plan === 'headfirst') { await headFirstPlan(opts, peers, watchdog, {configurations, seedAddress, ids}); return; }
   report.setup = await peers[0].request('setup', {imageId: IMAGE_ID});
   write();
 
@@ -510,12 +511,14 @@ async function scenario(peers, spec) {
   }
   await n1.request('quiet'); await n2.request('quiet');
   const second = {...spec.second.args, imageId};
+  const firstArgs = {...spec.first.args, imageId};
   if (spec.second.atFrontier) second.frontier = (await act(n2, 'frontier', 'frontier', {imageId})).outcome.result;
+  if (spec.first.atFrontier) firstArgs.frontier = (await act(n2, 'frontier', 'frontier', {imageId})).outcome.result;
   await n2.request('quiet');
-  const secondImplementation = {...spec.implementation, guard: spec.guard ?? 'off'};
+  const secondImplementation = {...spec.implementation, guard: spec.guard ?? spec.implementation.guard ?? 'off'};
   let seen = null;
   if (spec.flow === 'overlap') {
-    await n1.request('begin', {id: 'first', action: spec.first.action, args: {...spec.first.args, imageId}, hold: 'commit', implementation: spec.implementation});
+    await n1.request('begin', {id: 'first', action: spec.first.action, args: firstArgs, hold: 'commit', implementation: spec.implementation});
     const held = await n1.request('reached', {id: 'first'});
     if (held.reachedAt === null) throw new Error(`scenario ${spec.name}: the first step was not held (settled=${held.settled})`);
     await n2.request('begin', {id: 'second', action: spec.second.action, args: second, implementation: secondImplementation});
@@ -526,12 +529,12 @@ async function scenario(peers, spec) {
       await sleep(25);
     }
     seen.afterMs = Date.now() - began;
-    await n1.request('release', {id: 'first'});
+    await n1.request('release', {id: 'first', fail: spec.abandonFirst === true});
   } else {
     await n2.request('begin', {id: 'second', action: spec.second.action, args: second, hold: 'begin', implementation: secondImplementation});
     const held = await n2.request('reached', {id: 'second'});
     if (held.reachedAt === null) throw new Error(`scenario ${spec.name}: the second step was not held (settled=${held.settled})`);
-    await n1.request('begin', {id: 'first', action: spec.first.action, args: {...spec.first.args, imageId}, implementation: spec.implementation});
+    await n1.request('begin', {id: 'first', action: spec.first.action, args: firstArgs, implementation: spec.implementation});
     await n1.request('finish', {id: 'first'});
     await n2.request('release', {id: 'second'});
   }
@@ -550,6 +553,7 @@ async function scenario(peers, spec) {
     secondSeenWhileFirstHeld: seen, state};
   if (spec.flow === 'overlap' && first.releasedAt && secondResult.settledAt) out.second.settledAfterReleaseMs = secondResult.settledAt - first.releasedAt;
   out.verdict = spec.verdict({first: first.outcome, second: secondResult.outcome, state});
+  out.consistent = state.gapless && state.head === state.events;
   return out;
 }
 
@@ -708,6 +712,317 @@ async function followup(opts, peers, watchdog) {
   for (const row of report.integrity) process.stdout.write(`F-INTEGRITY ${JSON.stringify({imageId: row.imageId, intact: row.intact, head: row.head, okChecked: row.okChecked, refusedChecked: row.refusedChecked, problemCount: row.problemCount})}\n`);
   for (const row of report.waiting) process.stdout.write(`F-WAITING ${JSON.stringify(row.scenarioError ? row : {name: row.name, flow: row.flow, implementation: row.implementation, guard: row.guard, first: row.first.ok ? 'ok' : row.first.error, second: row.second.ok ? 'ok' : row.second.error, broken: row.verdict.broken})}\n`);
   process.stdout.write(`F-DONE formationMs=${report.formationMs} out=${opts.out}\n`);
+  process.exit(0);
+}
+
+// --plan headfirst (bead lagrange-images-h457, owner's instructions of 2026-12-26, second set).
+// The single-record write path takes the stream's next revision first, through ONE backend
+// operation, and makes the service's own checks again inside it. Together with the collector of
+// PR #438, which publishes at its plan's frontier. Nothing is run again by anyone.
+//   pairs       the two-writer experiment, with head-first on;
+//   load        today's order and head-first, three nodes writing;
+//   staged      writer against collector, sweep, guarded publication and guarded creation, each in
+//               both transaction orders and both flows, and a first transaction that is abandoned;
+//   visibility  the same two staged cases many times: is a record removed by the transaction that
+//               was waited for ever read as present afterwards?
+//   recovery    the node that holds the head is killed, then the node that waits.
+const ORDER_TODAY = Object.freeze({headAppend: 'read', conditionalAppend: 'read', guard: 'off'});
+const HEAD_FIRST = Object.freeze({headAppend: 'read', conditionalAppend: 'read', guard: 'head-first'});
+const HEAD_FIRST_HELD = Object.freeze({headAppend: 'read', conditionalAppend: 'read', guard: 'head-first-held'});
+const allLive = (state, ids) => ids.every((id) => isLive(state, id));
+const noneLive = (state, ids) => ids.every((id) => !isLive(state, id));
+const whole = (outcome, state, ids) => (outcome.ok ? allLive(state, ids) : noneLive(state, ids));
+const STAGED = Object.freeze([
+  {name: 'sweep, then object of that Shape', prepare: [['putShape', {id: 's2'}]],
+    first: {action: 'sweep', args: {ids: ['s2']}}, second: {action: 'putObject', args: {id: 'x', shapeId: 's2', expectedVersion: 0}}, ids: ['s2', 'x'],
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 's2') && isLive(state, 'x'), means: 'a live object whose Shape was swept'})},
+  {name: 'sweep, then setRoot to it', prepare: [['putObject', {id: 'b', expectedVersion: 0}]],
+    first: {action: 'sweep', args: {ids: ['b']}}, second: {action: 'setRoot', args: {rootObjectId: 'b'}}, ids: ['b'],
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 'b') && state.rootObjectId === 'b', means: 'the root names a swept object'})},
+  {name: 'collector, then object of the Shape it sweeps', prepare: [['putShape', {id: 's2'}]],
+    first: {action: 'collect', args: {}}, second: {action: 'putObject', args: {id: 'x', shapeId: 's2', expectedVersion: 0}}, ids: ['s2', 'x'],
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 's2') && isLive(state, 'x'), means: 'a live object whose Shape was swept'})},
+  {name: 'object of a Shape, then the collector that planned to sweep the Shape', prepare: [['putShape', {id: 's2'}]],
+    first: {action: 'putObject', args: {id: 'x', shapeId: 's2', expectedVersion: 0}}, second: {action: 'collect', args: {}}, ids: ['s2', 'x'],
+    verdict: ({state}) => ({broken: !isLive(state, 's2') && isLive(state, 'x'), means: 'a live object whose Shape was swept'})},
+  {name: 'collector, then setRoot to what it sweeps', prepare: [['putObject', {id: 'b', expectedVersion: 0}]],
+    first: {action: 'collect', args: {}}, second: {action: 'setRoot', args: {rootObjectId: 'b'}}, ids: ['b'],
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 'b') && state.rootObjectId === 'b', means: 'the root names a swept object'})},
+  {name: 'setRoot, then the collector that planned to sweep it', prepare: [['putObject', {id: 'b', expectedVersion: 0}]],
+    first: {action: 'setRoot', args: {rootObjectId: 'b'}}, second: {action: 'collect', args: {}}, ids: ['b'],
+    verdict: ({state}) => ({broken: !isLive(state, 'b') && state.rootObjectId === 'b', means: 'the root names a swept object'})},
+  // A slot reference is stored as an identity and is checked by no write (bead cp48, undecided).
+  {name: 'collector, then the root object names what it swept (identity reference)', identity: true,
+    prepare: [['putObject', {id: 'v', expectedVersion: 0}]],
+    first: {action: 'collect', args: {}}, second: {action: 'putObject', args: {id: 'c0-root', next: 'v', expectedVersion: 1}}, ids: ['v', 'c0-root'],
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 'v') && (state.records['c0-root'].names ?? []).includes('v'),
+      means: 'the root object names a swept object, at a position no write checks'})},
+  {name: 'the root object names an object, then the collector that planned to sweep it',
+    prepare: [['putObject', {id: 'v', expectedVersion: 0}]],
+    first: {action: 'putObject', args: {id: 'c0-root', next: 'v', expectedVersion: 1}}, second: {action: 'collect', args: {}}, ids: ['v', 'c0-root'],
+    verdict: ({state}) => ({broken: !isLive(state, 'v') && (state.records['c0-root'].names ?? []).includes('v'), means: 'the root object names a swept object'})},
+  {name: 'ordinary write, then publication at a frontier',
+    first: {action: 'putObject', args: {id: 'y', expectedVersion: 0}}, second: {action: 'publish', atFrontier: true, args: {ids: ['z1', 'z2']}}, ids: ['y', 'z1', 'z2'],
+    verdict: ({first, second, state}) => ({broken: (first.ok && second.ok) || !whole(second, state, ['z1', 'z2']) || isLive(state, 'y') !== first.ok,
+      means: 'published although the head moved, or published in part'})},
+  {name: 'publication at a frontier, then ordinary write',
+    first: {action: 'publish', atFrontier: true, args: {ids: ['z1', 'z2']}}, second: {action: 'putObject', args: {id: 'y', expectedVersion: 0}}, ids: ['y', 'z1', 'z2'],
+    verdict: ({first, second, state}) => ({broken: !whole(first, state, ['z1', 'z2']) || isLive(state, 'y') !== second.ok,
+      means: 'a publication stored in part, or a write stored against what it was told'})},
+  {name: 'ordinary write, then guarded creation at a frontier',
+    first: {action: 'putObject', args: {id: 'y', expectedVersion: 0}}, second: {action: 'createAtFrontier', atFrontier: true, args: {ids: ['z1', 'z2']}}, ids: ['y', 'z1', 'z2'],
+    verdict: ({first, second, state}) => ({broken: (first.ok && second.ok) || !whole(second, state, ['z1', 'z2']) || isLive(state, 'y') !== first.ok,
+      means: 'created although the head moved, or created in part'})},
+  {name: 'guarded creation at a frontier, then ordinary write',
+    first: {action: 'createAtFrontier', atFrontier: true, args: {ids: ['z1', 'z2']}}, second: {action: 'putObject', args: {id: 'y', expectedVersion: 0}}, ids: ['y', 'z1', 'z2'],
+    verdict: ({first, second, state}) => ({broken: !whole(first, state, ['z1', 'z2']) || isLive(state, 'y') !== second.ok,
+      means: 'a creation stored in part, or a write stored against what it was told'})},
+  {name: 'publication removes a Shape, then object of that Shape', prepare: [['putShape', {id: 's2'}]],
+    first: {action: 'publishRemove', atFrontier: true, args: {ids: ['s2']}}, second: {action: 'putObject', args: {id: 'x', shapeId: 's2', expectedVersion: 0}}, ids: ['s2', 'x'],
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 's2') && isLive(state, 'x'), means: 'a live object whose Shape was removed'})},
+  {name: 'two updates of one object at one version', overlapOnly: true,
+    first: {action: 'putObject', args: {id: 'c0-shared', next: 1, expectedVersion: 1}}, second: {action: 'putObject', args: {id: 'c0-shared', next: 2, expectedVersion: 1}}, ids: ['c0-shared'],
+    verdict: ({first, second, state}) => ({broken: (first.ok && second.ok) || state.records['c0-shared'].version !== 2, means: 'both updates told ok, or the stored version is not 2'})},
+  // Rollback: the first transaction has taken the head and staged its record, and is abandoned.
+  {name: 'a write that holds the head is abandoned, then another write', overlapOnly: true, abandonFirst: true,
+    first: {action: 'putObject', args: {id: 'y', expectedVersion: 0}}, second: {action: 'putObject', args: {id: 'q', expectedVersion: 0}}, ids: ['y', 'q'],
+    verdict: ({first, second, state}) => ({broken: first.ok || isLive(state, 'y') || isLive(state, 'q') !== second.ok || state.head !== 5 + (second.ok ? 1 : 0),
+      means: 'the abandoned write left a record or a revision behind'})},
+]);
+
+const briefScenario = (row) => (row.scenarioError ? row : {name: row.name, flow: row.flow, implementation: row.implementation,
+  first: row.first.ok ? 'ok' : row.first.error, second: row.second.ok ? 'ok' : row.second.error, secondMessage: row.second.message?.slice(0, 80) ?? null,
+  broken: row.verdict.broken, identity: row.identity === true, consistent: row.consistent, head: row.state.head,
+  secondWaitedIn: row.secondSeenWhileFirstHeld?.inStatement?.label ?? null});
+
+async function runScenario(peers, spec, serial, into) {
+  try {
+    into.push({...await scenario(peers, {...spec, imageId: `h${serial}`}), identity: spec.identity === true});
+  } catch (error) {
+    into.push({name: spec.name, flow: spec.flow, implementation: spec.implementationName, scenarioError: String(error?.message ?? error).slice(0, 1500)});
+    for (const peer of peers) { try { await peer.request('release', {id: 'first'}); } catch { /* not begun here */ } }
+    for (const peer of peers) { try { await peer.request('quiet'); } catch { /* gone */ } }
+  }
+}
+
+function killNode(peer) {
+  if (peer.container) spawnSync('docker', ['kill', peer.container], {stdio: 'ignore'});
+  peer.child.kill('SIGKILL');
+}
+const within = (promise, ms, what) => Promise.race([promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: not within ${ms} ms`)), ms))]);
+const leadersOf = async (peer) => {
+  const answer = await peer.request('facts', {sql: 'SELECT * FROM partitions'});
+  return Object.fromEntries((answer.rows ?? []).filter((row) => /lagrange_images/.test(row.table_name))
+    .map((row) => [row.table_name.replace('lagrange_images_', ''), NODES.find(({id}) => id === row.leader_node_id)?.name ?? row.leader_node_id]));
+};
+
+// One node is killed while the other two go on. `victim` either holds the head with its writes
+// staged, or waits for it. Every wait is bounded and every outcome is recorded as it was.
+async function killCase(peers, {imageId, holder, waiter, victim, survivor, implementation}) {
+  const out = {imageId, holder: holder.name, waiter: waiter.name, killed: victim.name, implementation: implementation.guard};
+  await survivor.request('setup', {imageId});
+  out.leadersBefore = await leadersOf(survivor);
+  await holder.request('begin', {id: 'holder', action: 'putObject', args: {imageId, id: 'k-holder', expectedVersion: 0}, hold: 'commit', implementation});
+  out.holderHeld = (await holder.request('reached', {id: 'holder'})).reachedAt !== null;
+  await waiter.request('begin', {id: 'waiter', action: 'putObject', args: {imageId, id: 'k-waiter', expectedVersion: 0}, implementation});
+  await sleep(400);
+  const seen = await waiter.request('peek', {id: 'waiter'});
+  out.waiterSeen = {settled: seen.settled, inStatement: seen.inStatement};
+  const killedAt = Date.now();
+  killNode(victim);
+  const settle = async (peer, id) => {
+    const step = await peer.request('finish', {id, withinMs: 60000});
+    return {ok: step.outcome.ok, error: step.outcome.ok ? null : `${step.outcome.error.name}|${step.outcome.error.code ?? '-'}`,
+      settlement: step.outcome.ok ? null : step.outcome.error.settlement ?? null, message: step.outcome.ok ? null : step.outcome.error.message,
+      msAfterKill: step.settledAt === null ? null : step.settledAt - killedAt};
+  };
+  if (victim === holder) {
+    out.waiterOutcome = await settle(waiter, 'waiter');
+  } else {
+    await holder.request('release', {id: 'holder'});
+    out.holderOutcome = await settle(holder, 'holder');
+  }
+  // Until a write to the Image is told ok again, from the node that neither held nor waited.
+  out.writesAfter = [];
+  for (let index = 0; index < 60 && Date.now() - killedAt < 90000; index++) {
+    await survivor.request('begin', {id: `after-${index}`, action: 'putObject', args: {imageId, id: `k-after-${index}`, expectedVersion: 0}, implementation});
+    const step = await survivor.request('finish', {id: `after-${index}`, withinMs: 30000});
+    out.writesAfter.push({ok: step.outcome.ok, error: step.outcome.ok ? null : `${step.outcome.error.name}|${step.outcome.error.code ?? '-'}`,
+      msAfterKill: Date.now() - killedAt});
+    if (step.outcome.ok) break;
+    await sleep(1000);
+  }
+  out.firstWriteOkMsAfterKill = out.writesAfter.find(({ok}) => ok)?.msAfterKill ?? null;
+  await survivor.request('quiet');
+  const ids = ['k-holder', 'k-waiter', ...out.writesAfter.map((_, index) => `k-after-${index}`)];
+  out.state = await survivor.request('state', {imageId, ids});
+  const told = {'k-holder': out.holderOutcome?.ok ?? false, 'k-waiter': out.waiterOutcome?.ok ?? false};
+  out.writesAfter.forEach(({ok}, index) => { told[`k-after-${index}`] = ok; });
+  const toldOk = Object.values(told).filter(Boolean).length;
+  out.verdict = {
+    consistent: out.state.gapless && out.state.head === out.state.events,
+    headAsTold: out.state.head === 5 + toldOk,
+    storedAsTold: Object.entries(told).every(([id, ok]) => out.state.records[id].live === ok),
+    note: 'a write whose outcome was not told (the killed node\'s own) counts as not told ok',
+  };
+  return out;
+}
+
+async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress, ids}) {
+  report.plan = 'headfirst';
+  const count = opts.count;
+  const writtenTo = new Map();
+  const keep = (perNode) => { for (const {imageId, result} of perNode) writtenTo.set(imageId, [...(writtenTo.get(imageId) ?? []), ...result.records]); };
+  report.leaders = {before: await leadersOf(peers[0])};
+
+  // Part 1: the two-writer experiment with head-first on.
+  await peers[0].request('setup', {imageId: 'hf-pairs'});
+  const sets = [['n1', 'n2', 'n3'], ['n2', 'n3'], ['n1', 'n2'], ['n1', 'n3']];
+  const pairPhases = [...sets.map((set) => ({set, round: 1})), ...[...sets].reverse().map((set) => ({set, round: 2}))]
+    .flatMap(({set, round}) => [['head-first', HEAD_FIRST], ['head-first-held', HEAD_FIRST_HELD]].map(([label, implementation]) =>
+      ({name: `p${round}-${label}-${set.join('')}`, config: `${label}:${set.join('+')}`, label, round, inFlight: 1, ...implementation, set, trace: 'all'})));
+  report.pairs = [];
+  for (const phase of pairPhases) {
+    report.phaseReached = `pairs:${phase.name}`;
+    const perNode = await loadTogether(peers.filter((peer) => phase.set.includes(peer.name)), 'hf-pairs', phase, count);
+    keep(perNode);
+    report.pairs.push({...summarizeFollowup(phase, perNode), label: phase.label, set: phase.set.join('+')});
+    write();
+  }
+
+  // Part 2: load, three nodes writing.
+  await peers[0].request('setup', {imageId: 'hf-load'});
+  const configs = [
+    {config: 'today\'s order', ...ORDER_TODAY},
+    {config: 'head-first, plain re-read', ...HEAD_FIRST},
+    {config: 'head-first, held re-read', ...HEAD_FIRST_HELD},
+  ];
+  const loadRound = (round) => [1, 3].flatMap((inFlight) => configs.map((config, index) => ({...config, inFlight, round, name: `l${round}-${index}-${inFlight}`})));
+  report.load = [];
+  for (const phase of [...loadRound(1), ...loadRound(2).reverse()]) {
+    report.phaseReached = `load:${phase.name}`;
+    const perNode = await loadTogether(peers, 'hf-load', {...phase, trace: true}, count);
+    keep(perNode);
+    const {failedWrites: _failedWrites, ...summary} = summarizeFollowup(phase, perNode);
+    report.load.push(summary);
+    write();
+  }
+  report.loadAggregate = configs.flatMap(({config}) => [1, 3].map((inFlight) => {
+    const rows = report.load.filter((phase) => phase.config === config && phase.inFlight === inFlight);
+    const sum = (key) => rows.reduce((total, row) => total + row[key], 0);
+    const merged = (key) => rows.reduce((all, row) => { for (const [k, v] of Object.entries(row[key])) all[k] = (all[k] ?? 0) + v; return all; }, {});
+    return {config, inFlight, attempts: sum('attempts'), ok: sum('ok'), failures: merged('failures'), failedAttemptSites: merged('failedAttemptSites'),
+      okPerSecond: rows.map((row) => row.okPerSecond), okMsP50: rows.map((row) => row.okMsP50), okMsP95: rows.map((row) => row.okMsP95),
+      fairness: rows.map((row) => row.fairnessMinOverMax)};
+  }));
+  report.phaseReached = 'audit';
+  report.integrity = [];
+  for (const [imageId, written] of writtenTo) report.integrity.push(auditImage(imageId, await peers[1].request('audit', {imageId}), written));
+  write();
+
+  // Part 3: staged scenarios, each in both flows, under today's order and under head-first.
+  report.staged = [];
+  let serial = 0;
+  for (const [implementationName, implementation] of [['today', ORDER_TODAY], ['head-first', HEAD_FIRST], ['head-first-held', HEAD_FIRST_HELD]]) {
+    for (const item of STAGED) {
+      for (const flow of item.overlapOnly ? ['overlap'] : ['overlap', 'before-begin']) {
+        serial += 1;
+        report.phaseReached = `staged:${serial}:${implementationName}:${flow}:${item.name}`;
+        await runScenario(peers, {...item, flow, implementationName, implementation}, serial, report.staged);
+        write();
+      }
+    }
+  }
+
+  // Part 4: visibility. The transaction that is waited for removes a record; the waiter reads it
+  // right after its wait. setRoot writes no row of the records table, so nothing but its read
+  // tells it the object is gone.
+  report.visibility = [];
+  const repeats = Math.max(1, Math.min(25, count));
+  for (const [implementationName, implementation] of [['head-first', HEAD_FIRST], ['head-first-held', HEAD_FIRST_HELD]]) {
+    for (const item of STAGED.slice(0, 2)) {
+      const rows = [];
+      for (let index = 0; index < repeats; index++) {
+        serial += 1;
+        report.phaseReached = `visibility:${implementationName}:${item.name}:${index}`;
+        await runScenario(peers, {...item, flow: 'overlap', implementationName, implementation}, serial, rows);
+      }
+      const settled = rows.filter((row) => !row.scenarioError);
+      const outcomes = {};
+      for (const row of settled) { const key = row.second.ok ? 'ok' : `${row.second.error}: ${(row.second.message ?? '').replace(/image:h\d+/, 'image:*').slice(0, 60)}`; outcomes[key] = (outcomes[key] ?? 0) + 1; }
+      report.visibility.push({implementation: implementationName, name: item.name, runs: rows.length, errors: rows.length - settled.length,
+        broken: settled.filter((row) => row.verdict.broken).length, inconsistent: settled.filter((row) => !row.consistent).length,
+        secondWaited: settled.filter((row) => row.secondSeenWhileFirstHeld?.inStatement).length, secondOutcomes: outcomes,
+        brokenRows: settled.filter((row) => row.verdict.broken).slice(0, 5)});
+      write();
+    }
+  }
+  report.leaders.afterStaged = await leadersOf(peers[0]);
+
+  // Part 5: recovery. First the node that holds the head is killed and started again; then the
+  // node that waits is killed.
+  report.recovery = [];
+  const [n1, n2, n3] = peers;
+  try {
+    report.phaseReached = 'recovery:holder-killed';
+    report.recovery.push({case: 'the node holding the head is killed',
+      ...await killCase(peers, {imageId: 'hf-kill-holder', holder: n2, waiter: n3, victim: n2, survivor: n1, implementation: HEAD_FIRST})});
+    write();
+    report.phaseReached = 'recovery:restart';
+    const restart = {case: 'the killed node is started again', startedAt: Date.now()};
+    report.recovery.push(restart);
+    try {
+      await sleep(1500);
+      if (n2.container) spawnSync('docker', ['rm', '-f', n2.container], {stdio: 'ignore'});
+      const again = launch(opts, NODES[1], configurations[1], seedAddress);
+      await within(again.request('start'), 90000, 'start of the killed node');
+      await within(until(n1, 'active', ids), 90000, 'three nodes active');
+      await within(again.request('attach', {namespace: NAMESPACE}), 60000, 'attach');
+      peers[1] = again;
+      restart.ms = Date.now() - restart.startedAt;
+      const state = await within(again.request('state', {imageId: 'hf-kill-holder', ids: ['k-holder', 'k-waiter']}), 60000, 'state on the restarted node');
+      const before = report.recovery[0].state;
+      restart.seesSameHistory = state.head === before.head && state.events === before.events && state.gapless;
+      restart.state = {head: state.head, events: state.events, gapless: state.gapless, records: state.records};
+      await again.request('begin', {id: 'after-restart', action: 'putObject', args: {imageId: 'hf-kill-holder', id: 'k-after-restart', expectedVersion: 0}, implementation: HEAD_FIRST});
+      const step = await again.request('finish', {id: 'after-restart', withinMs: 60000});
+      restart.writeAfterRestart = step.outcome.ok ? 'ok' : `${step.outcome.error.name}|${step.outcome.error.code ?? '-'}`;
+      await again.request('quiet');
+      restart.ok = true;
+    } catch (error) {
+      restart.ok = false;
+      restart.error = String(error?.message ?? error).slice(0, 1200);
+    }
+    write();
+    if (restart.ok) {
+      report.phaseReached = 'recovery:waiter-killed';
+      report.recovery.push({case: 'the node waiting for the head is killed',
+        ...await killCase(peers, {imageId: 'hf-kill-waiter', holder: n1, waiter: n3, victim: n3, survivor: peers[1], implementation: HEAD_FIRST})});
+    } else {
+      report.recovery.push({case: 'the node waiting for the head is killed', skipped: 'the killed node did not come back, so two nodes would not remain'});
+    }
+  } catch (error) {
+    report.recovery.push({case: 'recovery', error: String(error?.message ?? error).slice(0, 1500)});
+  }
+  write();
+
+  report.phaseReached = 'stop';
+  const stops = await Promise.allSettled(peers.map((peer) => within(peer.request('stop'), 30000, 'stop')));
+  report.stopped = stops.map(({status}) => status);
+  report.phaseReached = 'collected';
+  report.endedAt = new Date().toISOString();
+  clearTimeout(watchdog);
+  write();
+  process.stdout.write(`H-LEADERS ${JSON.stringify(report.leaders)}\n`);
+  for (const row of report.pairs) process.stdout.write(`H-PAIRS ${JSON.stringify({phase: row.phase, ok: row.ok, attempts: row.attempts, failures: row.failures, sites: row.failedAttemptSites})}\n`);
+  for (const row of report.loadAggregate) process.stdout.write(`H-LOAD ${JSON.stringify(row)}\n`);
+  for (const row of report.integrity) process.stdout.write(`H-INTEGRITY ${JSON.stringify({imageId: row.imageId, intact: row.intact, head: row.head, okChecked: row.okChecked, refusedChecked: row.refusedChecked, problemCount: row.problemCount})}\n`);
+  for (const row of report.staged) process.stdout.write(`H-STAGED ${JSON.stringify(briefScenario(row))}\n`);
+  for (const row of report.visibility) process.stdout.write(`H-VISIBILITY ${JSON.stringify({...row, brokenRows: row.brokenRows.length})}\n`);
+  for (const row of report.recovery) process.stdout.write(`H-RECOVERY ${JSON.stringify({...row, state: undefined, writesAfter: row.writesAfter?.length})}\n`);
+  process.stdout.write(`H-DONE formationMs=${report.formationMs} out=${opts.out}\n`);
+  killAll();
   process.exit(0);
 }
 
