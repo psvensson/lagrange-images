@@ -1,6 +1,6 @@
 # ADR 0118: A commit to an Image is refused only by a change to what it read
 
-Status: proposed (third draft, after two adversarial reviews; not accepted)
+Status: proposed (fourth draft, after two adversarial reviews and the measurement of step C0; not accepted)
 
 This is a proposal. It changes no source code. It keeps the first decision of proposed ADR 0116
 (the Image history frontier is the one concurrency token of an Image) and replaces its second
@@ -38,6 +38,12 @@ one backend. References into other Images and peer topology are not covered, as 
     call of the Life diagnostic had another commit inside it. See "What is not shown" and C0.
   - The reviewer verified that a live Shape is never rewritten by any service path, so mode
     `write` needs no rule for it.
+- **Draft 4, after step C0 was measured (2026-12-25 and 2026-12-26).** See "What step C0
+  measured". The owner agreed in principle, on 2026-12-26, to two consequences, and they are
+  written here as proposed decisions, not accepted ones: the finer rule is kept for single writes
+  (Decision 2 stands, the fallback is not taken), and Decision 5 is candidate (b2). The owner
+  also set an order: before a broader retry is built, establish whether Images itself creates
+  the contention that Core could handle. A first comparison is reported in the same section.
 
 ## Finding
 
@@ -161,23 +167,33 @@ that changed in between. ADR 0116 compares its length with zero. It can be read 
    cause, a head that moved, and one owner, the
    commit owner. It never repeats what the operation decided: every event that arrived is read
    and judged first.
-5. **Who tries again after Core refuses an overlap (race 2) is open**, and decided after step C0
-   measures it. Candidates:
-   - **(a) Nobody**, as today. An overlapped writer receives Core's error. Right if C0 shows
-     overlaps are rare.
-   - **(b) The adapter**, by ADR 0105: commits declare `preconditionsStated`, the adapter runs
-     the callback again at the same V after its wait, and if the winner committed, the rerun
-     meets the moved head and step 5 takes over. Losers by `WRITE_CONFLICT` are still surfaced,
-     and the bounds nest.
-   - **(b2) As (b), and the adapter also runs a declared transaction again after
-     `WRITE_CONFLICT`** when it states a revision. One owner, and no overlapped loser is left
-     out. It amends section 4 of ADR 0105.
+5. **After Core refuses an overlap (race 2), the adapter tries again, and only a transaction
+   that states its preconditions (proposed; candidate (b2) below).** Step C0 measured that
+   "nobody" is not tenable as the code stands: with three nodes writing one Image, more than
+   half of the writes received Core's `WRITE_CONFLICT`.
+   - Commits declare `preconditionsStated`. The adapter, by ADR 0105, runs the callback again at
+     the same V after its wait, also after `WRITE_CONFLICT`. If the winner committed, the rerun
+     meets the moved head and step 5 takes over. It amends section 4 of ADR 0105.
+   - **A confirmed rollback is not, alone, a reason to run anything again.** It shows that the
+     first attempt changed nothing. It does not show that what the application decided still
+     holds. A transaction is run again only when every fact its effect rests on is stated inside
+     it, so that the second run checks them again: the stated version of each record it writes
+     and the stated revision it appends at. A write that rests on a check made outside its
+     transaction is not run again; it is surfaced.
+   - **Not to be built yet.** The owner's order of 2026-12-26: first establish whether the
+     adapter's own way of appending creates the contention ("What step C0 measured"). If it
+     does, the overlaps this decision answers become rare, and its extent is decided again then.
+
+   The candidates that were considered:
+   - **(a) Nobody**, as today. An overlapped writer receives Core's error. Refuted as a default
+     by C0.
+   - **(b) The adapter**, by ADR 0105, but losers by `WRITE_CONFLICT` are still surfaced. C0
+     saw no other kind of loser, so (b) would run nothing again.
+   - **(b2)** As proposed above.
    - **(c) The commit owner** goes back to step 1 on a non-commit the adapter confirms.
      Recommended against: it is ADR 0105's rejected alternative 6 (two owners of one arrow), it
      has no wait of its own, and a confirmed non-commit also follows errors that must not be
      tried again.
-
-   Recommended, if something must try again: (b) or (b2), by the measurement.
 6. **The integrity rules have one owner, the commit owner**, which sees the whole change set:
    - a put never changes the kind of a live record (ADR 0116, K; decided 2026-12-25);
    - a removal is committed in mode `collection`, or in mode `everything` from a caller that
@@ -193,18 +209,64 @@ that changed in between. ADR 0116 compares its length with zero. It can be read 
    models: 23 of 24 sends had a commit of the other runtime inside them, and 0 of 48 service
    write calls did.
 
+## What step C0 measured
+
+Diagnostic evidence from draft pull request #442, which is never merged. Core `f3357df`, three
+nodes on one hosted runner, an Images runtime on every node. Nothing was retried anywhere. The
+rates are for writers with no think time, one run for each venue, so they are a worst case with
+no variance figure.
+
+**Both races exist on a cluster** (30 creates from each node, 90 attempts a phase, containers at
+Lagrange's defaults and uncapped processes):
+
+| Phase | Told ok | What the others received |
+|---|---|---|
+| One node at a time | 90 and 90 | nothing failed |
+| Three nodes at once, main as it is | 41 and 40 | `WRITE_CONFLICT`, rolled back, every one |
+| The same, each put committed at the head read just before it (ADR 0116's comparison) | 39 and 36 | 26 and 33 `WRITE_CONFLICT`; 25 and 21 `StreamRevisionConflictError` |
+
+- Race 1 is real on three nodes: the exact comparison refused 21 to 25 of 90 writes whose only
+  fault was that another node had committed. On the SQLite stand-in it was 0 of 48. So the finer
+  rule of Decision 2 is kept for single writes, and the fallback of draft 3 is not taken
+  (proposed).
+- Race 2 is larger, and it is there on main today: creates of different objects collide.
+- Every refusal was a confirmed non-commit. There was no unknown outcome.
+
+**Where the collisions come from** (40 creates from each node, two rounds, 240 attempts a cell
+and venue; afterwards every Image was read back):
+
+| Configuration | In flight a node | Told ok |
+|---|---|---|
+| One Image, the append as it is | 1 | 141 and 108 of 240 |
+| One Image, the append as it is | 3 | 56 and 54 of 240 |
+| An Image for each node, the append as it is | 1 | 240 and 240 of 240 |
+| An Image for each node, the append as it is | 3 | 91 and 101 of 240 |
+| One Image, an experimental append that advances the head in one statement and reads the revision afterwards | 1 | 228 and 240 of 240 |
+| One Image, the same experimental append | 3 | 240 and 240 of 240 |
+
+- The collision is the Image's stream-head row. Writers of separate Images use the same tables
+  and never collided at one write in flight.
+- Core waits for the holder of a row and evaluates the waiting statement again, unless the
+  waiting transaction has read what the holder changed. The append reads the head row before
+  its conditional update, so it cannot be made to wait. The measurement agrees with that
+  reading of Core's source; it does not prove the mechanism.
+- With the experimental append every history was intact: gapless to the head, one put for each
+  write told ok, nothing for a refused write.
+- Not diagnosed: 12 conflicts that remained with the experimental append at one write in flight
+  (containers only). Not measured: an append at a stated revision written as one statement,
+  updates of one record, change sets of several records, the mock and the SQLite stand-in.
+
+The experimental append is not part of this proposal and changes no decision in it. It bears on
+how much of Decision 5 is needed, and on the cost named under "Costs and limits".
+
 ## What is not shown
 
-- **That the finer rule matters for single writes on a cluster.** In the Life diagnostic no
-  service write call had another runtime's commit inside its decision window (0 of 48, on the
-  SQLite stand-in). The two tests that the prototype turned red run unrelated work in one
-  process with `Promise.all` on the mock. So for single writes, ADR 0116's comparison may refuse
-  almost nothing in practice, and what refuses writers on Core may be the overlap (race 2) alone.
-- **Where it should matter**: operations with long decision windows. A collection reads the
-  whole Image; under ADR 0116 any write in that time refuses it.
-- Step C0 measures both races on the real lane before anything is built. If it shows that the
-  comparison of ADR 0116 refuses no single write there, steps C2 to C4 can use that comparison
-  as it is, and this proposal reduces to the collector's mode and Decision 5.
+- **Where the finer rule matters most**: operations with long decision windows. A collection
+  reads the whole Image; under ADR 0116 any write in that time refuses it. C0 measured single
+  writes only.
+- **That one history for each Image is the right ceiling.** Every commit of an Image advances
+  one row, which Core cannot split. Whether each mutation needs one gapless, ordered history is
+  a separate investigation; this proposal assumes ADR 0071 as it stands.
 
 ## Why it holds
 
@@ -269,7 +331,7 @@ mutation for each guard and ADR 0116's counterexamples.
 
 | Step | What | Proof |
 |---|---|---|
-| C0 | The real-lane questions, before anything is built. Race 2: two single-record writes to one Image that share nothing, with overlapping transactions on Core, and how often that happens in the Life witness. Race 1: how many single writes ADR 0116's comparison would refuse there (the S4 prototype, diagnostic only) | what each caller receives; both counts |
+| C0 (measured, see above) | The real-lane questions, before anything is built. Race 2: two single-record writes to one Image that share nothing, with overlapping transactions on Core, and how often that happens in the Life witness. Race 1: how many single writes ADR 0116's comparison would refuse there (the S4 prototype, diagnostic only) | what each caller receives; both counts |
 | C1 | The commit primitive with its three modes, the gap refusal and the bound; the adapter's range read starts at the first wanted event | unrelated commits both succeed; each mode refuses its events and no others; a gap refuses; an unknown outcome is surfaced |
 | C2 | Single-record writes, with the kind rule; the audit of puts with no stated version | the writer cases of ft9p, restated without `sweepRecords`; K; the three evaluations at once stay green |
 | C3 | `setRoot` | the `setRoot` writer cases |
@@ -295,7 +357,9 @@ mutation for each guard and ADR 0116's counterexamples.
 
 ## Decisions still open
 
-- **Decision 5**: who tries again after Core refuses an overlap, after C0.
+- **Decision 5** is proposed as (b2), and not built before the question below is answered.
+- **Whether an append that states no revision stops reading the head first.** Not part of this
+  proposal; it decides how much of Decision 5 is needed.
 - **The amendment to ADR 0105**: which callers may rest on checks they do not state.
 - **The amendment to ADR 0109**: whether an authorization holds at a later, judged frontier.
 - **The bound of step 5.**
@@ -312,8 +376,8 @@ The proposal is wrong if, on a backend where P1 to P4 hold:
 - a write whose outcome was unknown is reported as refused;
 - a declared commit run twice has an effect twice.
 
-And it buys nothing for single writes on a cluster if C0 shows that overlapping transactions,
-not decision windows, are what refuses writers there ("What is not shown").
+C0 did not show that it buys nothing for single writes: both races refuse writers on a cluster
+("What step C0 measured").
 
 ## Alternatives considered
 
