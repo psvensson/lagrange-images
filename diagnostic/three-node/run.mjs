@@ -48,7 +48,7 @@ function options(argv) {
   out.maxSeconds = Number(out.maxSeconds);
   if (!out.dataDir || !out.out) throw new TypeError('usage: run.mjs --data-dir <fresh dir> --out <report.json>');
   if (!['core', 'lane'].includes(out.formation)) throw new TypeError('--formation is core or lane');
-  if (!['c0', 'contention'].includes(out.plan)) throw new TypeError('--plan is c0 or contention');
+  if (!['c0', 'contention', 'followup'].includes(out.plan)) throw new TypeError('--plan is c0, contention or followup');
   return out;
 }
 
@@ -263,6 +263,7 @@ async function main() {
   report.phaseReached = 'attach';
   for (const peer of peers) await peer.request('attach', {namespace: NAMESPACE});
   if (opts.plan === 'contention') { await contention(opts, peers, watchdog); return; }
+  if (opts.plan === 'followup') { await followup(opts, peers, watchdog); return; }
   report.setup = await peers[0].request('setup', {imageId: IMAGE_ID});
   write();
 
@@ -436,6 +437,266 @@ async function contention(opts, peers, watchdog) {
   for (const row of report.aggregate) process.stdout.write(`C1-AGGREGATE ${JSON.stringify(row)}\n`);
   for (const row of report.integrity) process.stdout.write(`C1-INTEGRITY ${JSON.stringify(row)}\n`);
   process.stdout.write(`C1-DONE formationMs=${report.formationMs} out=${opts.out}\n`);
+  process.exit(0);
+}
+
+// --plan followup (bead lagrange-images-h457, owner's instructions of 2026-12-26). Three parts on
+// one formed cluster, nothing retried by any application or adapter:
+//   pairs        the experimental head increment with all three nodes writing, then each pair
+//                while the third node stays up and idle; every failed attempt is kept with its
+//                statements, timestamps and the place it failed;
+//   conditional  what survives when a single write must commit at a stated revision: once, as
+//                ADR 0116 compares, or in the bounded loop ADR 0118 outlines, with today's
+//                conditional append and with the one written as a single statement;
+//   waiting      staged scenarios in which one transaction holds its writes while another arrives:
+//                is a write that was validated before the wait committed after what it names was
+//                removed? Each under both implementations, with controls.
+const TODAY = Object.freeze({headAppend: 'read', conditionalAppend: 'read'});
+const EXPERIMENT = Object.freeze({headAppend: 'increment', conditionalAppend: 'one-statement'});
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const errorKey = (error) => `${error.name}|${error.code ?? '-'}`;
+
+async function loadTogether(writers, imageId, phase, count) {
+  const startAt = Date.now() + 1500;
+  return await Promise.all(writers.map(async (peer) => ({node: peer.name, imageId,
+    result: await peer.request('load', {imageId, phase: phase.name, kind: 'create', count, inFlight: phase.inFlight,
+      headAppend: phase.headAppend, conditionalAppend: phase.conditionalAppend, guard: phase.guard ?? 'off',
+      probe: false, trace: true, startAt})})));
+}
+
+function siteHistogram(perNode) {
+  const sites = {};
+  for (const {result} of perNode) {
+    for (const attempt of result.failedAttempts) {
+      const key = `${attempt.site}|${attempt.error?.code ?? attempt.error?.name}|${attempt.error?.operation ?? '-'}|${attempt.error?.provenance ?? '-'}`;
+      sites[key] = (sites[key] ?? 0) + 1;
+    }
+  }
+  return sites;
+}
+
+function summarizeFollowup(phase, perNode) {
+  const base = summarizeContention(phase, perNode);
+  const t0 = Math.min(...perNode.map(({result}) => result.startedAt));
+  return {...base, writers: perNode.map(({node}) => node), headAppend: phase.headAppend, conditionalAppend: phase.conditionalAppend,
+    guard: phase.guard ?? 'off', failedAttemptSites: siteHistogram(perNode),
+    guard_attempts: perNode.reduce((total, {result}) => total + result.guardStats.attempts, 0),
+    guard_incompleteReads: perNode.reduce((total, {result}) => total + result.guardStats.incompleteReads, 0),
+    nodeWindows: perNode.map(({node, result}) => ({node, startedMs: result.startedAt - t0, endedMs: result.endedAt - t0})),
+    failedWrites: perNode.flatMap(({node, result}) => result.records.map((record, index) => ({node, index, record}))
+      .filter(({record}) => !record.ok).map(({node, index, record}) => ({node, index, startedMs: record.at - t0, ms: record.ms,
+        error: errorKey(record.error), settlement: record.error.settlement,
+        attempts: (record.traces ?? []).map(({begunAt, endedAt, callbackReturnedAt, site, error, statements}) => ({begunMs: begunAt - t0,
+          endedMs: endedAt - t0, callbackReturnedMs: callbackReturnedAt === null ? null : callbackReturnedAt - t0, site,
+          code: error?.code ?? null, operation: error?.operation ?? null, provenance: error?.provenance ?? null, message: error?.message ?? null,
+          statements: statements.map(({label, at, ms, failed}) => ({label, atMs: at - t0, ms, failed}))}))}))).slice(0, 60)};
+}
+
+// One staged scenario. `overlap`: the first step is held with its writes staged, the second is
+// begun on another node, and the first is released once the second is seen waiting in a statement
+// (or has settled, or 2.5 s have passed). `before-begin`: the second step is held after its checks
+// and before its transaction; the first runs to its end; the second goes on.
+async function scenario(peers, spec) {
+  const [n1, n2, n3] = peers;
+  const imageId = spec.imageId;
+  await n1.request('setup', {imageId});
+  const act = async (peer, id, action, args, extra = {}) => {
+    await peer.request('begin', {id, action, args, ...extra});
+    return await peer.request('finish', {id});
+  };
+  for (const [action, args] of spec.prepare ?? []) {
+    const prepared = await act(n1, `prepare-${action}`, action, {imageId, ...args});
+    if (!prepared.outcome.ok) throw new Error(`scenario ${spec.name}: prepare ${action} failed: ${JSON.stringify(prepared.outcome.error)}`);
+  }
+  await n1.request('quiet'); await n2.request('quiet');
+  const second = {...spec.second.args, imageId};
+  if (spec.second.atFrontier) second.frontier = (await act(n2, 'frontier', 'frontier', {imageId})).outcome.result;
+  await n2.request('quiet');
+  const secondImplementation = {...spec.implementation, guard: spec.guard ?? 'off'};
+  let seen = null;
+  if (spec.flow === 'overlap') {
+    await n1.request('begin', {id: 'first', action: spec.first.action, args: {...spec.first.args, imageId}, hold: 'commit', implementation: spec.implementation});
+    const held = await n1.request('reached', {id: 'first'});
+    if (held.reachedAt === null) throw new Error(`scenario ${spec.name}: the first step was not held (settled=${held.settled})`);
+    await n2.request('begin', {id: 'second', action: spec.second.action, args: second, implementation: secondImplementation});
+    const began = Date.now();
+    for (;;) {
+      seen = await n2.request('peek', {id: 'second'});
+      if (seen.settled || (seen.inStatement && seen.inStatement.forMs >= 150) || Date.now() - began > 2500) break;
+      await sleep(25);
+    }
+    seen.afterMs = Date.now() - began;
+    await n1.request('release', {id: 'first'});
+  } else {
+    await n2.request('begin', {id: 'second', action: spec.second.action, args: second, hold: 'begin', implementation: secondImplementation});
+    const held = await n2.request('reached', {id: 'second'});
+    if (held.reachedAt === null) throw new Error(`scenario ${spec.name}: the second step was not held (settled=${held.settled})`);
+    await n1.request('begin', {id: 'first', action: spec.first.action, args: {...spec.first.args, imageId}, implementation: spec.implementation});
+    await n1.request('finish', {id: 'first'});
+    await n2.request('release', {id: 'second'});
+  }
+  const first = await n1.request('finish', {id: 'first'});
+  const secondResult = await n2.request('finish', {id: 'second'});
+  await n1.request('quiet'); await n2.request('quiet');
+  const state = await n3.request('state', {imageId, ids: spec.ids});
+  const brief = (step) => ({ok: step.outcome.ok, error: step.outcome.ok ? null : errorKey(step.outcome.error),
+    message: step.outcome.ok ? null : step.outcome.error.message, result: step.outcome.ok ? step.outcome.result : null,
+    ms: step.settledAt === null ? null : step.settledAt - step.beganAt, heldMs: step.reachedAt && step.releasedAt ? step.releasedAt - step.reachedAt : null,
+    settledAfterReleaseMs: null, guardRefusals: step.guardRefusals,
+    attempts: step.attempts.map(({site, error, statements, begunAt, endedAt}) => ({site, code: error?.code ?? null, operation: error?.operation ?? null,
+      ms: endedAt - begunAt, statements: statements.map(({label, ms, failed}) => `${label} ${ms}ms${failed ? ' FAILED' : ''}`)}))});
+  const out = {name: spec.name, flow: spec.flow, implementation: spec.implementationName, guard: spec.guard ?? 'off', imageId,
+    first: {action: spec.first.action, ...brief(first)}, second: {action: spec.second.action, ...brief(secondResult)},
+    secondSeenWhileFirstHeld: seen, state};
+  if (spec.flow === 'overlap' && first.releasedAt && secondResult.settledAt) out.second.settledAfterReleaseMs = secondResult.settledAt - first.releasedAt;
+  out.verdict = spec.verdict({first: first.outcome, second: secondResult.outcome, state});
+  return out;
+}
+
+const isLive = (state, id) => state.records[id]?.live === true;
+const CASES = Object.freeze([
+  {name: 'shape-reference', what: 'a put of an object whose Shape is swept meanwhile',
+    prepare: [['putShape', {id: 's2'}]], first: {action: 'sweep', args: {ids: ['s2']}},
+    second: {action: 'putObject', args: {id: 'x', shapeId: 's2', expectedVersion: 0}}, ids: ['s2', 'x'], guardable: true,
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 's2') && isLive(state, 'x'),
+      means: 'a live object whose Shape was swept'})},
+  {name: 'set-root', what: 'setRoot to an object that is swept meanwhile',
+    prepare: [['putObject', {id: 'b', expectedVersion: 0}]], first: {action: 'sweep', args: {ids: ['b']}},
+    second: {action: 'setRoot', args: {rootObjectId: 'b'}}, ids: ['b'], guardable: false,
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 'b') && state.rootObjectId === 'b',
+      means: 'the root names a swept object'})},
+  {name: 'collection', what: 'a collection sweeps an unreachable object while the root is updated to name it',
+    prepare: [['putObject', {id: 'v', expectedVersion: 0}]], first: {action: 'collect', args: {}},
+    second: {action: 'putObject', args: {id: 'c0-root', next: 'v', expectedVersion: 1}}, ids: ['v', 'c0-root'], guardable: true,
+    verdict: ({second, state}) => ({broken: second.ok && !isLive(state, 'v') && (state.records['c0-root'].names ?? []).includes('v'),
+      means: 'the root object names a swept object'})},
+  {name: 'shared-update', what: 'two updates of one object at the same stated version',
+    first: {action: 'putObject', args: {id: 'c0-shared', next: 1, expectedVersion: 1}},
+    second: {action: 'putObject', args: {id: 'c0-shared', next: 2, expectedVersion: 1}}, ids: ['c0-shared'], guardable: false,
+    verdict: ({first, second, state}) => ({broken: (first.ok && second.ok) || state.records['c0-shared'].version !== 2,
+      means: 'both updates told ok, or the stored version is not 2'})},
+  {name: 'publication', what: 'a publication of two records at a stated frontier while another write moves the head',
+    first: {action: 'putObject', args: {id: 'y', expectedVersion: 0}},
+    second: {action: 'publish', atFrontier: true, args: {ids: ['z1', 'z2']}}, ids: ['y', 'z1', 'z2'], guardable: false,
+    verdict: ({first, second, state}) => ({broken: (first.ok && second.ok) || (!second.ok && (isLive(state, 'z1') || isLive(state, 'z2')))
+      || (second.ok && !(isLive(state, 'z1') && isLive(state, 'z2'))),
+      means: 'published although the head moved, or published in part'})},
+  {name: 'create-at-frontier', what: 'a guarded creation of two records at a stated frontier while another write moves the head',
+    first: {action: 'putObject', args: {id: 'y', expectedVersion: 0}},
+    second: {action: 'createAtFrontier', atFrontier: true, args: {ids: ['z1', 'z2']}}, ids: ['y', 'z1', 'z2'], guardable: false,
+    verdict: ({first, second, state}) => ({broken: (first.ok && second.ok) || (!second.ok && (isLive(state, 'z1') || isLive(state, 'z2')))
+      || (second.ok && !(isLive(state, 'z1') && isLive(state, 'z2'))),
+      means: 'created although the head moved, or created in part'})},
+]);
+
+async function followup(opts, peers, watchdog) {
+  report.plan = 'followup';
+  const count = opts.count;
+  const writtenTo = new Map();
+  const keep = (perNode) => { for (const {imageId, result} of perNode) writtenTo.set(imageId, [...(writtenTo.get(imageId) ?? []), ...result.records]); };
+  const facts = async (label) => {
+    report.coreFacts ??= {};
+    report.coreFacts[label] = {};
+    for (const sql of ['SELECT * FROM partitions', 'SELECT * FROM tables', 'SELECT node_id, status FROM nodes']) {
+      report.coreFacts[label][sql] = await peers[0].request('facts', {sql});
+    }
+  };
+
+  // Part 1: pairs.
+  report.phaseReached = 'pairs';
+  await peers[0].request('setup', {imageId: 'f-pairs'});
+  await facts('before');
+  const sets = [['n1', 'n2', 'n3'], ['n2', 'n3'], ['n1', 'n2'], ['n1', 'n3']];
+  const pairPhases = [...sets.map((set) => ({set, round: 1})), ...[...sets].reverse().map((set) => ({set, round: 2}))]
+    .map(({set, round}) => ({name: `p${round}-${set.join('')}`, config: `increment:${set.join('+')}`, round, inFlight: 1, ...EXPERIMENT, set}));
+  report.pairs = [];
+  report.rawPairs = [];
+  for (const phase of pairPhases) {
+    report.phaseReached = `pairs:${phase.name}`;
+    const perNode = await loadTogether(peers.filter((peer) => phase.set.includes(peer.name)), 'f-pairs', phase, count);
+    keep(perNode);
+    report.pairs.push(summarizeFollowup(phase, perNode));
+    report.rawPairs.push({phase, perNode});
+    write();
+  }
+
+  // Part 2: conditional append.
+  report.phaseReached = 'conditional';
+  await peers[0].request('setup', {imageId: 'f-cond'});
+  const configs = [
+    {config: 'unconditional, today', ...TODAY, guard: 'off'},
+    {config: 'unconditional, increment', ...EXPERIMENT, guard: 'off'},
+    {config: 'at a stated revision once, today', ...TODAY, guard: 'once'},
+    {config: 'at a stated revision once, one statement', ...EXPERIMENT, guard: 'once'},
+    {config: 'at a stated revision in a loop, today', ...TODAY, guard: 'loop'},
+    {config: 'at a stated revision in a loop, one statement', ...EXPERIMENT, guard: 'loop'},
+  ];
+  const condRound = (round) => [1, 3].flatMap((inFlight) => configs.map((config, index) => ({...config, inFlight, round, name: `c${round}-${index}-${inFlight}`})));
+  report.conditional = [];
+  for (const phase of [...condRound(1), ...condRound(2).reverse()]) {
+    report.phaseReached = `conditional:${phase.name}`;
+    const perNode = await loadTogether(peers, 'f-cond', phase, count);
+    keep(perNode);
+    const {failedWrites: _failedWrites, ...summary} = summarizeFollowup(phase, perNode);
+    report.conditional.push(summary);
+    write();
+  }
+  report.conditionalAggregate = configs.flatMap(({config}) => [1, 3].map((inFlight) => {
+    const rows = report.conditional.filter((phase) => phase.config === config && phase.inFlight === inFlight);
+    const sum = (key) => rows.reduce((total, row) => total + row[key], 0);
+    const merged = (key) => rows.reduce((all, row) => { for (const [k, v] of Object.entries(row[key])) all[k] = (all[k] ?? 0) + v; return all; }, {});
+    return {config, inFlight, attempts: sum('attempts'), ok: sum('ok'), failures: merged('failures'), failedAttemptSites: merged('failedAttemptSites'),
+      guardAttempts: sum('guard_attempts'), incompleteReads: sum('guard_incompleteReads'),
+      okPerSecond: rows.map((row) => row.okPerSecond), okMsP50: rows.map((row) => row.okMsP50), okMsP95: rows.map((row) => row.okMsP95),
+      fairness: rows.map((row) => row.fairnessMinOverMax)};
+  }));
+
+  // Integrity of the two load Images.
+  report.phaseReached = 'audit';
+  report.integrity = [];
+  for (const [imageId, written] of writtenTo) report.integrity.push(auditImage(imageId, await peers[1].request('audit', {imageId}), written));
+  write();
+
+  // Part 3: waiting.
+  report.phaseReached = 'waiting';
+  report.waiting = [];
+  const implementations = [['today', TODAY], ['experimental', EXPERIMENT]];
+  const plan = [];
+  for (const [implementationName, implementation] of implementations) {
+    for (const item of CASES) plan.push({...item, flow: 'overlap', implementationName, implementation});
+    for (const item of CASES.slice(0, 3)) plan.push({...item, flow: 'before-begin', implementationName, implementation});
+    for (const item of CASES.filter(({guardable}) => guardable)) {
+      for (const guard of ['once', 'loop']) plan.push({...item, flow: 'overlap', implementationName, implementation, guard});
+    }
+  }
+  let serial = 0;
+  for (const spec of plan) {
+    serial += 1;
+    report.phaseReached = `waiting:${spec.name}:${spec.flow}:${spec.implementationName}:${spec.guard ?? 'off'}`;
+    try {
+      report.waiting.push(await scenario(peers, {...spec, imageId: `w${serial}-${spec.name}`}));
+    } catch (error) {
+      report.waiting.push({name: spec.name, flow: spec.flow, implementation: spec.implementationName, guard: spec.guard ?? 'off',
+        scenarioError: String(error?.message ?? error).slice(0, 1500)});
+      for (const peer of peers) { try { await peer.request('release', {id: 'first'}); } catch { /* not begun here */ } }
+      for (const peer of peers) await peer.request('quiet');
+    }
+    write();
+  }
+  await facts('after');
+
+  report.phaseReached = 'stop';
+  const stops = await Promise.allSettled(peers.map((peer) => peer.request('stop')));
+  report.stopped = stops.map(({status}) => status);
+  report.phaseReached = 'collected';
+  report.endedAt = new Date().toISOString();
+  clearTimeout(watchdog);
+  write();
+  for (const row of report.pairs) process.stdout.write(`F-PAIRS ${JSON.stringify({phase: row.phase, writers: row.writers, ok: row.ok, attempts: row.attempts, failures: row.failures, sites: row.failedAttemptSites})}\n`);
+  for (const row of report.conditionalAggregate) process.stdout.write(`F-CONDITIONAL ${JSON.stringify(row)}\n`);
+  for (const row of report.integrity) process.stdout.write(`F-INTEGRITY ${JSON.stringify({imageId: row.imageId, intact: row.intact, head: row.head, okChecked: row.okChecked, refusedChecked: row.refusedChecked, problemCount: row.problemCount})}\n`);
+  for (const row of report.waiting) process.stdout.write(`F-WAITING ${JSON.stringify(row.scenarioError ? row : {name: row.name, flow: row.flow, implementation: row.implementation, guard: row.guard, first: row.first.ok ? 'ok' : row.first.error, second: row.second.ok ? 'ok' : row.second.error, broken: row.verdict.broken})}\n`);
+  process.stdout.write(`F-DONE formationMs=${report.formationMs} out=${opts.out}\n`);
   process.exit(0);
 }
 

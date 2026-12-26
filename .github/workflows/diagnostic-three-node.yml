@@ -1,0 +1,174 @@
+# DIAGNOSTIC, never to merge (beads lagrange-images-m0xr and lagrange-images-h457). These jobs
+# measure; they are not a gate and prove no lane. They live in a file of their own so that the
+# merge authority, test.yml, is unchanged on this branch.
+name: diagnostic-three-node
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: diagnostic-three-node-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # A three-node Lagrange cluster at Core f3357df on this one runner, an Images runtime on every
+  # node. The plan is `followup` of diagnostic/three-node/run.mjs: node pairs, the conditional
+  # append, and the staged waiting scenarios. A step is green when its plan ran to its end and its
+  # report was written, whatever the report says. Two declared venues, each run once.
+  three-node-followup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: psvensson/lagrange
+          ref: f3357df385eadb912277f972c6f7bf76c113e755
+          path: .integration/lagrange
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts
+      - run: npm ci --omit=dev
+        working-directory: .integration/lagrange
+      - name: Link the public Lagrange package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p node_modules
+          ln -s ../.integration/lagrange node_modules/lagrange-server
+      - name: Runner facts
+        shell: bash
+        run: |
+          nproc; free -g | sed -n 2p; node --version; docker --version
+          docker pull -q node:22-slim
+      - name: Containers at Lagrange's defaults (1.0 CPU and 1 GB a node)
+        shell: bash
+        run: |
+          set -uo pipefail
+          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c1-data-containers" --out c1-report-containers.json \
+            --plan followup --count 30 --max-seconds 1500 --mode docker --image node:22-slim --node-bin node --formation core
+          code=$?
+          echo "C1-EXIT=$code"
+          docker ps -aq --filter label=lagrange-images-c0 | xargs -r docker rm -f
+          exit $code
+      - name: Uncapped processes in the Images lane's order
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c1-data-processes" --out c1-report-processes.json \
+            --plan followup --count 30 --max-seconds 1500 --mode process --formation lane
+          code=$?
+          echo "C1-EXIT=$code"
+          exit $code
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: three-node-followup
+          path: c1-report-*.json
+          if-no-files-found: warn
+
+  # The real-backend proof of the ordinary lane (schema, atomic transactions, rollback, overlap),
+  # at Core f3357df instead of the lane's pin: once as the code is, and once with both
+  # experimental appends switched on. The second step counts how often each was used.
+  real-backend-proofs-with-experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: psvensson/lagrange
+          ref: f3357df385eadb912277f972c6f7bf76c113e755
+          path: .integration/lagrange
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts
+      - run: npm ci --omit=dev
+        working-directory: .integration/lagrange
+      - name: Link the public Lagrange package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p node_modules
+          ln -s ../.integration/lagrange node_modules/lagrange-server
+      - name: The real-backend proofs at Core f3357df, as the code is
+        run: node --test test/lagrange-backend-real.test.js
+        env:
+          LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
+      - name: The same proofs with the experimental appends on
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          export C1_USAGE_FILE="$RUNNER_TEMP/c1-usage-real.ndjson"
+          NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" node --test test/lagrange-backend-real.test.js
+          code=$?
+          echo "C1-EXIT=$code"
+          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length, increment: (map(.increment)|add), oneStatement: (map(.oneStatement)|add)}')"
+          exit $code
+        env:
+          LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
+
+  # The ordinary suite and the recovery sweeps (the mock and the SQLite-backed adapter) with both
+  # experimental appends switched on in every test process.
+  suite-with-experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts
+      - name: Install Beads native binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BD_VERSION="$(node -p "require('./node_modules/@beads/bd/package.json').version")"
+          BD_BIN_DIR="node_modules/@beads/bd/bin"
+          mkdir -p "$BD_BIN_DIR"
+          ASSET_URL="$(gh api "repos/gastownhall/beads/releases/tags/v${BD_VERSION}" --jq '.assets[] | select(.name == "beads_'"${BD_VERSION}"'_linux_amd64.tar.gz") | .url')"
+          curl -fsSL --retry 5 --retry-all-errors \
+            -H "Accept: application/octet-stream" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "$ASSET_URL" | tar -xzf - -C "$BD_BIN_DIR"
+          chmod +x "$BD_BIN_DIR/bd"
+      - name: The ordinary suite with the experimental appends on
+        shell: bash
+        run: |
+          set -uo pipefail
+          export C1_USAGE_FILE="$RUNNER_TEMP/c1-usage-suite.ndjson"
+          NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:fast > suite.log 2>&1
+          code=$?
+          grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" suite.log | head -80
+          echo "C1-EXIT=$code"
+          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length, increment: (map(.increment)|add), oneStatement: (map(.oneStatement)|add)}')"
+          exit $code
+      - name: The recovery sweeps with the experimental appends on
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          export C1_USAGE_FILE="$RUNNER_TEMP/c1-usage-recovery.ndjson"
+          NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:recovery > recovery.log 2>&1
+          code=$?
+          grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" recovery.log | head -80
+          echo "C1-EXIT=$code"
+          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length, increment: (map(.increment)|add), oneStatement: (map(.oneStatement)|add)}')"
+          exit $code
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: suite-with-experiment-logs
+          path: |
+            suite.log
+            recovery.log
+          if-no-files-found: warn

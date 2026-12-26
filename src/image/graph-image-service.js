@@ -100,15 +100,46 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
       event: (saved) => putEventForRecord(saved, at),
     });
   }
-  // DIAGNOSTIC PROTOTYPE of ADR 0116 step S4, narrowest window: the frontier is read here, after
-  // the service's checks, and the one put commits at it. Not the step itself. Off unless a load
-  // phase of diagnostic/three-node switches it on.
-  if (typeof service.backend.transaction === 'function' && process.env.S4_PROTOTYPE === 'on') {
-    const frontier = await service.backend.streamHead(history(imageId));
-    const [stored] = await commitRecordChanges(service.backend, imageId, [
-      {value: record, expectedVersion, event: (saved) => putEventForRecord(saved, at)},
-    ], {expectedFrontier: frontier});
-    return stored;
+  // DIAGNOSTIC PROTOTYPE, never to merge (bead lagrange-images-m0xr). Absent the switch that only
+  // diagnostic/three-node sets, nothing here runs.
+  //   writeGuard 'once'  ADR 0116's comparison at its narrowest: the head is read here, after the
+  //                      service's checks, and the one put commits at it or is refused.
+  //   writeGuard 'loop'  ADR 0118's mode `write`, in outline: when the head has moved, the events
+  //                      that arrived are read; if one removed a record this put names, the put is
+  //                      refused; otherwise it is tried at the new head, a bounded number of times.
+  const guard = globalThis.__lagrangeImagesDiagnostic?.writeGuard ?? 'off';
+  if (typeof service.backend.transaction === 'function' && (guard === 'once' || guard === 'loop')) {
+    const probe = globalThis.__lagrangeImagesDiagnostic;
+    const named = new Set([record.id, ...referencesOfRecord(record).filter((ref) => ref.imageId === imageId).map((ref) => ref.objectId)]);
+    let frontier = await service.backend.streamHead(history(imageId));
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const [stored] = await commitRecordChanges(service.backend, imageId, [
+          {value: record, expectedVersion, event: (saved) => putEventForRecord(saved, at)},
+        ], {expectedFrontier: frontier});
+        probe.guardAttempts += attempt;
+        return stored;
+      } catch (error) {
+        if (!(error instanceof StreamRevisionConflictError) || guard !== 'loop' || attempt >= 8) {
+          probe.guardAttempts += attempt;
+          throw error;
+        }
+        const arrived = await service.backend.readStream(history(imageId), {afterRevision: frontier});
+        if (arrived.length === 0 || arrived.some((event, index) => event.revision !== frontier + index + 1)) {
+          probe.guardIncompleteReads += 1;
+          probe.guardAttempts += attempt;
+          throw error;
+        }
+        const removed = arrived.find((event) => ['record.swept', 'object.relocated', 'record.relocated'].includes(event.type)
+          && (named.has(event.recordId) || named.has(event.objectId)));
+        if (removed) {
+          probe.guardAttempts += attempt;
+          probe.guardRefusals.push({id: record.id, removed: removed.recordId ?? removed.objectId, revision: removed.revision});
+          throw error;
+        }
+        frontier = arrived.at(-1).revision;
+      }
+    }
   }
   return await putWithHistory(service.backend, {
     collection: records(imageId),

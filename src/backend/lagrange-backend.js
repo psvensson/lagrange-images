@@ -37,6 +37,32 @@ function decodePayload(payload) {
   return JSON.parse(source);
 }
 
+// DIAGNOSTIC, never to merge (bead lagrange-images-m0xr): switches and probes that only
+// diagnostic/three-node sets. Absent, nothing below differs from main.
+const diagnostic = () => globalThis.__lagrangeImagesDiagnostic ?? null;
+const statementLabel = (sql) => `${String(sql).trim().split(/\s+/u)[0]} ${(/lagrange_images_(\w+)/u.exec(sql) ?? [])[1] ?? '?'}`;
+
+// The same database, with each statement's label, start, duration and failure kept in `trace`.
+function tracedDatabase(database, trace) {
+  return {
+    async query(sql, params) {
+      const statement = {label: statementLabel(sql), at: Date.now(), ms: null, failed: null};
+      trace.statements.push(statement);
+      const probe = diagnostic();
+      if (probe) probe.inStatement = statement;
+      try {
+        return await database.query(sql, params);
+      } catch (error) {
+        statement.failed = {code: error?.code ?? null, message: String(error?.message).slice(0, 160)};
+        throw error;
+      } finally {
+        statement.ms = Date.now() - statement.at;
+        if (probe?.inStatement === statement) probe.inStatement = null;
+      }
+    },
+  };
+}
+
 function rows(result) {
   return Array.isArray(result?.rows) ? result.rows : [];
 }
@@ -267,29 +293,49 @@ async function scanRecords(database, collection, {prefix = ''} = {}) {
 async function appendEvent(database, stream, event, rule, expectedRevision = undefined) {
   if (expectedRevision === undefined) rule.usesStoredState();
   const route = streamRoute(stream);
-  // DIAGNOSTIC, never to merge (bead lagrange-images-m0xr): an append that states no revision
-  // advances the head in one statement, without reading it first, and only then reads the revision
-  // it was given. The transaction has then not read the row before writing it, so Core may make it
-  // wait for another writer of that row and evaluate the statement again. An append at a stated
-  // revision is untouched. Off unless a load phase of diagnostic/three-node switches it on.
-  if (expectedRevision === undefined && process.env.C0_HEAD_APPEND === 'increment') {
+  // DIAGNOSTIC, never to merge (bead lagrange-images-m0xr): the head is advanced in one statement,
+  // without reading it first. The transaction has then not read the row before writing it, so Core
+  // may make it wait for another writer of that row and evaluate the statement again.
+  //   headAppend 'increment'            an append that states no revision takes the next one and
+  //                                     reads which it was given afterwards;
+  //   conditionalAppend 'one-statement' an append at a stated revision advances the head on the
+  //                                     condition that it is that revision; a head that is not
+  //                                     changes nothing, and that is the revision conflict.
+  const insertAt = async (revision) => {
+    const payload = encodePayload(event, 'revision');
+    await database.query(
+      `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
+      [eventId(route.id, revision), route.id, revision, payload],
+    );
+    return {...decodePayload(payload), revision};
+  };
+  if (expectedRevision === undefined && diagnostic()?.headAppend === 'increment') {
     const advanced = await database.query(
       `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ?`,
       [route.id],
     );
     if (changed(advanced)) {
+      if (diagnostic().uses) diagnostic().uses.increment += 1;
       const given = rows(await database.query(
         `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
         [route.id],
       ))[0];
-      const revision = Number(given.revision);
-      const payload = encodePayload(event, 'revision');
-      await database.query(
-        `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
-        [eventId(route.id, revision), route.id, revision, payload],
-      );
-      return {...decodePayload(payload), revision};
+      return await insertAt(Number(given.revision));
     }
+  }
+  // A stream with no event yet has no head row to advance; it takes the path below.
+  if (expectedRevision !== undefined && expectedRevision > 0 && diagnostic()?.conditionalAppend === 'one-statement') {
+    const advanced = await database.query(
+      `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ? AND revision = ?`,
+      [route.id, expectedRevision],
+    );
+    if (!changed(advanced)) {
+      throw rule.conflict(new StreamRevisionConflictError({stream, expectedRevision, actualRevision: null}));
+    }
+    if (diagnostic().uses) diagnostic().uses.oneStatement += 1;
+    const stored = await insertAt(expectedRevision + 1);
+    rule.appendedAtStatedRevision();
+    return stored;
   }
   const result = await database.query(
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
@@ -623,14 +669,21 @@ class LagrangeBackend {
     let callbackConflict;
     let callbackThrown = null;
     let hasCallbackThrown = false;
+    // DIAGNOSTIC, never to merge: what each statement of this attempt did, and two places where
+    // diagnostic/three-node can hold an attempt (before it begins; with its writes staged).
+    const probe = diagnostic();
+    const trace = probe?.trace ? {begunAt: Date.now(), statements: [], callbackReturnedAt: null, endedAt: null, site: null, error: null} : null;
+    if (probe?.beforeBegin) await probe.beforeBegin();
     try {
       const result = await database.transaction(async (sqlTransaction) => {
         ran = true;
         let active = true;
-        const transaction = transactionView(sqlTransaction, () => active, rule);
+        const transaction = transactionView(trace ? tracedDatabase(sqlTransaction, trace) : sqlTransaction, () => active, rule);
         try {
           const value = await work(transaction);
           rule.beforeCommit();
+          if (probe?.beforeCommit) await probe.beforeCommit();
+          if (trace) trace.callbackReturnedAt = Date.now();
           return value;
         } catch (thrown) {
           const error = rule.refusal ?? thrown;
@@ -644,8 +697,19 @@ class LagrangeBackend {
           active = false;
         }
       });
+      if (trace) { trace.endedAt = Date.now(); trace.site = 'committed'; if (probe.trace === 'all') probe.traces.push(trace); }
       return {committed: true, result};
     } catch (error) {
+      if (trace) {
+        const failedStatement = trace.statements.find((statement) => statement.failed);
+        trace.endedAt = Date.now();
+        trace.site = failedStatement ? `statement: ${failedStatement.label}`
+          : (hasCallbackThrown ? 'callback' : (ran ? 'commit' : 'before the callback'));
+        trace.error = {name: error?.name ?? null, code: readOwnData(error, 'code') ?? null,
+          operation: readOwnData(error, 'operation') ?? null, provenance: readOwnData(error, 'provenance') ?? null,
+          settlement: readOwnData(error, 'transactionSettlement') ?? null, message: String(error?.message).slice(0, 200)};
+        probe.traces.push(trace);
+      }
       // Core v0.4.4 public ApplicationDatabase callback-recovery contract:
       // recover ONLY the exact backend-contract conflict instance (record
       // version or stream revision) that this transaction's callback rejected
