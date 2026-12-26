@@ -611,7 +611,9 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
   const at = service.now();
 
   // Phase 1 — structural preparation, no durable effect. `byId` maps every id the publication
-  // touches to what it leaves there: the prepared candidate, or null for a removal.
+  // touches to what it leaves there: the prepared candidate, or null for a removal. Only the form
+  // of the changes is judged here: nothing in this phase depends on what the Image holds, so a
+  // malformed publication is refused for its form whatever the frontier and whatever the root.
   const entries = [];
   const byId = new Map();
   for (const [index, change] of changes.entries()) {
@@ -634,9 +636,6 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
         throw new TypeError(`${PUBLICATION} change ${index} reason must be a non-empty string`);
       }
       if (byId.has(id)) throw new TypeError(`${PUBLICATION} duplicate candidate id: ${imageId}/${id}`);
-      if (image.rootObjectId && id === image.rootObjectId) {
-        throw new TypeError(`cannot sweep image rootObjectId: ${imageId}/${id}`);
-      }
       byId.set(id, null);
       entries.push({action, id, reason, expectedVersion: assertExpectedRecordVersion(change, index)});
       continue;
@@ -657,15 +656,20 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
     });
   }
 
-  // Phases 2 and 3 — what is stored now at every touched id, then relational validation over the
-  // overlay. A refusal found here is held until the frontier has been compared: read after these
-  // reads, an unmoved frontier says they saw the state the caller observed, and a moved one makes
-  // the publication stale whatever they saw.
+  // Phases 2 and 3 — the Image's root, what is stored now at every touched id, then relational
+  // validation over the overlay. A refusal found here is held until the frontier has been
+  // compared: read after these reads, an unmoved frontier says they saw the state the caller
+  // observed, and a moved one makes the publication stale whatever they saw.
   const stage = async () => {
     const staged = [];
     const validations = [];
     for (const entry of entries) {
       const {action, id, candidate} = entry;
+      // The root is state of the Image, read with it above, so this refusal is held like the
+      // others: a publication planned before the root moved is stale, not a request to sweep it.
+      if (action === 'remove' && image.rootObjectId && id === image.rootObjectId) {
+        throw new TypeError(`cannot sweep image rootObjectId: ${imageId}/${id}`);
+      }
       // The Image is local (no peer topology), so its home record collection is the whole truth,
       // tombstones included: `getRecord` hides them and with them the version a put must expect.
       const current = await service.backend.get(records(imageId), id);
