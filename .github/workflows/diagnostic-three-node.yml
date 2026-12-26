@@ -1,0 +1,78 @@
+# DIAGNOSTIC, never to merge (beads lagrange-images-m0xr and lagrange-images-h457). These jobs
+# measure; they are not a gate and prove no lane. They live in a file of their own so that the
+# merge authority, test.yml, is unchanged on this branch.
+name: diagnostic-three-node
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: diagnostic-three-node-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # A three-node Lagrange cluster at Core f3357df on this one runner, an Images runtime on every
+  # node, with the collector of PR #438 merged into this branch. The plan is `headfirst` of
+  # diagnostic/three-node/run.mjs: the two-writer experiment, load, staged scenarios in both
+  # transaction orders, a repeated visibility probe, and two node kills. A step is green when its
+  # plan ran to its end and its report was written, whatever the report says. Two declared venues,
+  # each run once.
+  three-node-headfirst:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: psvensson/lagrange
+          ref: f3357df385eadb912277f972c6f7bf76c113e755
+          path: .integration/lagrange
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts
+      - run: npm ci --omit=dev
+        working-directory: .integration/lagrange
+      - name: Link the public Lagrange package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p node_modules
+          ln -s ../.integration/lagrange node_modules/lagrange-server
+      - name: Runner facts
+        shell: bash
+        run: |
+          nproc; free -g | sed -n 2p; node --version; docker --version
+          docker pull -q node:22-slim
+      - name: Containers at Lagrange's defaults (1.0 CPU and 1 GB a node)
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-containers" --out c2-report-containers.json \
+            --plan headfirst --only recovery --count 30 --max-seconds 1800 --mode docker --image node:22-slim --node-bin node --formation core
+          code=$?
+          echo "C2-EXIT=$code"
+          docker ps -aq --filter label=lagrange-images-c0 | xargs -r docker rm -f
+          exit $code
+      - name: Uncapped processes in the Images lane's order
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-processes" --out c2-report-processes.json \
+            --plan headfirst --only recovery --count 30 --max-seconds 1800 --mode process --formation lane
+          code=$?
+          echo "C2-EXIT=$code"
+          exit $code
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: three-node-headfirst
+          path: c2-report-*.json
+          if-no-files-found: warn

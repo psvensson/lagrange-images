@@ -73,8 +73,48 @@ async function putWithHistory(backend, {
   // applies. Default false so a new caller has to say so deliberately rather than inherit a
   // restriction on whatever its keys happen to mean.
   keyIsObjectId = false,
+  // DIAGNOSTIC, never to merge: the checks this write made before its transaction, to be made
+  // again inside it, reading through the transaction.
+  recheck = null,
 }) {
   assertNoTransientIdentity(collection, key, value, {keyIsObjectId});
+  // DIAGNOSTIC PROTOTYPE, never to merge (bead lagrange-images-h457), writeGuard 'head-first': the
+  // backend takes the stream's next revision first, which every commit of the Image must take;
+  // inside that one operation this write makes its own checks again, puts its record and answers
+  // its event. Only the checks the service already makes are repeated, on the same records: no
+  // reference that is stored as an identity is read. Absent the switch, nothing here runs.
+  //   'head-first'       the checks read again with plain reads;
+  //   'head-first-held'  the checks read again with reads that also take write intent on the row
+  //                      read (the backend's getHeld), for the question whether a plain read in
+  //                      another partition can miss a commit this transaction waited for.
+  const writeGuard = globalThis.__lagrangeImagesDiagnostic?.writeGuard;
+  if (writeGuard === 'head-first' || writeGuard === 'head-first-held') {
+    const uses = globalThis.__lagrangeImagesDiagnostic.uses;
+    return await backend.transaction(async (candidate) => {
+      const transaction = assertBackendTransaction(candidate);
+      let stored;
+      if (typeof candidate.appendAfter !== 'function') {
+        // A test double that offers no such operation: today's order, counted so that a run can
+        // say how much of it was not exercised.
+        if (uses) uses.headFirstUnavailable = (uses.headFirstUnavailable ?? 0) + 1;
+        stored = await transaction.put(collection, key, value, {expectedVersion});
+        await transaction.append(stream, event(stored));
+        return stored;
+      }
+      const read = writeGuard === 'head-first-held' && typeof candidate.getHeld === 'function'
+        ? (from, id) => candidate.getHeld(from, id) : (from, id) => transaction.get(from, id);
+      // The put comes before the repeated checks, so that a write which states a version is
+      // refused for its version first, as it is today.
+      await candidate.appendAfter(stream, async () => {
+        const occupant = recheck?.occupant ? await recheck.occupant(read) : null;
+        stored = await transaction.put(collection, key, value, {expectedVersion});
+        if (recheck) await recheck(read, occupant);
+        return event(stored);
+      });
+      if (uses) uses.headFirst = (uses.headFirst ?? 0) + 1;
+      return stored;
+    });
+  }
   return await backend.transaction(async (candidate) => {
     const transaction = assertBackendTransaction(candidate);
     const stored = await transaction.put(collection, key, value, {expectedVersion});
@@ -100,6 +140,47 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
       event: (saved) => putEventForRecord(saved, at),
     });
   }
+  // DIAGNOSTIC PROTOTYPE, never to merge (bead lagrange-images-m0xr). Absent the switch that only
+  // diagnostic/three-node sets, nothing here runs.
+  //   writeGuard 'once'  ADR 0116's comparison at its narrowest: the head is read here, after the
+  //                      service's checks, and the one put commits at it or is refused.
+  //   writeGuard 'loop'  ADR 0118's mode `write`, in outline: when the head has moved, the events
+  //                      that arrived are read; if one removed a record this put names, the put is
+  //                      refused; otherwise it is tried at the new head, a bounded number of times.
+  const guard = globalThis.__lagrangeImagesDiagnostic?.writeGuard ?? 'off';
+  if (typeof service.backend.transaction === 'function' && (guard === 'once' || guard === 'loop')) {
+    const probe = globalThis.__lagrangeImagesDiagnostic;
+    const named = new Set([record.id, ...referencesOfRecord(record).filter((ref) => ref.imageId === imageId).map((ref) => ref.objectId)]);
+    let frontier = await service.backend.streamHead(history(imageId));
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const [stored] = await commitRecordChanges(service.backend, imageId, [
+          {value: record, expectedVersion, event: (saved) => putEventForRecord(saved, at)},
+        ], {expectedFrontier: frontier});
+        probe.guardAttempts += attempt;
+        return stored;
+      } catch (error) {
+        if (!(error instanceof StreamRevisionConflictError) || guard !== 'loop' || attempt >= 8) {
+          probe.guardAttempts += attempt;
+          throw error;
+        }
+        const arrived = await service.backend.readStream(history(imageId), {afterRevision: frontier});
+        if (arrived.length === 0 || arrived.some((event, index) => event.revision !== frontier + index + 1)) {
+          probe.guardIncompleteReads += 1;
+          probe.guardAttempts += attempt;
+          throw error;
+        }
+        const removed = arrived.find((event) => ['record.swept', 'object.relocated', 'record.relocated'].includes(event.type)
+          && (named.has(event.recordId) || named.has(event.objectId)));
+        if (removed) {
+          probe.guardAttempts += attempt;
+          probe.guardRefusals.push({id: record.id, removed: removed.recordId ?? removed.objectId, revision: removed.revision});
+          throw error;
+        }
+        frontier = arrived.at(-1).revision;
+      }
+    }
+  }
   return await putWithHistory(service.backend, {
     collection: records(imageId),
     keyIsObjectId: true,
@@ -108,6 +189,28 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
     expectedVersion,
     stream: history(imageId),
     event: (saved) => putEventForRecord(saved, at),
+    // The same validation the caller ran, on what the transaction reads: an Object's Shape, a code
+    // artifact's dependencies, an environment's parent and layout, a Block's code and environment.
+    recheck: Object.assign(async (get, occupant) => {
+      // A dependency in another Image is read plainly: that Image's head is not this one's.
+      const read = async (ref) => {
+        const entry = await get(records(ref.imageId), ref.objectId);
+        return isLiveRecord(entry) ? entry : null;
+      };
+      await validateCandidateRecord(record, {
+        resolve: read,
+        resolveKind: async (ref) => (await read(ref))?.kind ?? null,
+        existing: occupant,
+      });
+    }, {
+      // What is stored at the record's own id, read before the put: the one check that concerns it
+      // is an environment's layout.
+      occupant: async (get) => {
+        if (record.kind !== 'lexical-environment') return null;
+        const entry = await get(records(imageId), record.id);
+        return isLiveRecord(entry) ? entry : null;
+      },
+    }),
   });
 }
 //
@@ -548,7 +651,9 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
   const at = service.now();
 
   // Phase 1 — structural preparation, no durable effect. `byId` maps every id the publication
-  // touches to what it leaves there: the prepared candidate, or null for a removal.
+  // touches to what it leaves there: the prepared candidate, or null for a removal. Only the form
+  // of the changes is judged here: nothing in this phase depends on what the Image holds, so a
+  // malformed publication is refused for its form whatever the frontier and whatever the root.
   const entries = [];
   const byId = new Map();
   for (const [index, change] of changes.entries()) {
@@ -571,9 +676,6 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
         throw new TypeError(`${PUBLICATION} change ${index} reason must be a non-empty string`);
       }
       if (byId.has(id)) throw new TypeError(`${PUBLICATION} duplicate candidate id: ${imageId}/${id}`);
-      if (image.rootObjectId && id === image.rootObjectId) {
-        throw new TypeError(`cannot sweep image rootObjectId: ${imageId}/${id}`);
-      }
       byId.set(id, null);
       entries.push({action, id, reason, expectedVersion: assertExpectedRecordVersion(change, index)});
       continue;
@@ -594,15 +696,20 @@ async function publishRecordChanges(service, imageId, changes, expectedFrontier)
     });
   }
 
-  // Phases 2 and 3 — what is stored now at every touched id, then relational validation over the
-  // overlay. A refusal found here is held until the frontier has been compared: read after these
-  // reads, an unmoved frontier says they saw the state the caller observed, and a moved one makes
-  // the publication stale whatever they saw.
+  // Phases 2 and 3 — the Image's root, what is stored now at every touched id, then relational
+  // validation over the overlay. A refusal found here is held until the frontier has been
+  // compared: read after these reads, an unmoved frontier says they saw the state the caller
+  // observed, and a moved one makes the publication stale whatever they saw.
   const stage = async () => {
     const staged = [];
     const validations = [];
     for (const entry of entries) {
       const {action, id, candidate} = entry;
+      // The root is state of the Image, read with it above, so this refusal is held like the
+      // others: a publication planned before the root moved is stale, not a request to sweep it.
+      if (action === 'remove' && image.rootObjectId && id === image.rootObjectId) {
+        throw new TypeError(`cannot sweep image rootObjectId: ${imageId}/${id}`);
+      }
       // The Image is local (no peer topology), so its home record collection is the whole truth,
       // tombstones included: `getRecord` hides them and with them the version a put must expect.
       const current = await service.backend.get(records(imageId), id);
@@ -1058,6 +1165,10 @@ class ImageService {
       expectedVersion: expectedVersion ?? image._version,
       stream: history(imageId),
       event: (saved) => ({type: 'image.root-set', at, rootObjectId, imageVersion: saved._version}),
+      recheck: async (get) => {
+        const entry = await get(records(imageId), rootObjectId);
+        if (!isLiveRecord(entry) || entry.kind !== 'object') throw new TypeError(`root object not found: ${rootObjectId}`);
+      },
     });
     return stored;
   }
