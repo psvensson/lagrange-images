@@ -461,7 +461,7 @@ async function loadTogether(writers, imageId, phase, count) {
   return await Promise.all(writers.map(async (peer) => ({node: peer.name, imageId,
     result: await peer.request('load', {imageId, phase: phase.name, kind: 'create', count, inFlight: phase.inFlight,
       headAppend: phase.headAppend, conditionalAppend: phase.conditionalAppend, guard: phase.guard ?? 'off',
-      probe: false, trace: true, startAt})})));
+      probe: false, trace: phase.trace ?? true, startAt})})));
 }
 
 function siteHistogram(perNode) {
@@ -587,6 +587,12 @@ const CASES = Object.freeze([
     verdict: ({first, second, state}) => ({broken: (first.ok && second.ok) || (!second.ok && (isLive(state, 'z1') || isLive(state, 'z2')))
       || (second.ok && !(isLive(state, 'z1') && isLive(state, 'z2'))),
       means: 'created although the head moved, or created in part'})},
+  {name: 'collection-reversed', what: 'the root is updated to name an object while a collection that planned to sweep it arrives',
+    prepare: [['putObject', {id: 'v', expectedVersion: 0}]],
+    first: {action: 'putObject', args: {id: 'c0-root', next: 'v', expectedVersion: 1}}, second: {action: 'collect', args: {}},
+    ids: ['v', 'c0-root'], guardable: false,
+    verdict: ({first, second, state}) => ({broken: first.ok && second.ok && !isLive(state, 'v') && (state.records['c0-root'].names ?? []).includes('v'),
+      means: 'the root object names a swept object'})},
 ]);
 
 async function followup(opts, peers, watchdog) {
@@ -608,7 +614,7 @@ async function followup(opts, peers, watchdog) {
   await facts('before');
   const sets = [['n1', 'n2', 'n3'], ['n2', 'n3'], ['n1', 'n2'], ['n1', 'n3']];
   const pairPhases = [...sets.map((set) => ({set, round: 1})), ...[...sets].reverse().map((set) => ({set, round: 2}))]
-    .map(({set, round}) => ({name: `p${round}-${set.join('')}`, config: `increment:${set.join('+')}`, round, inFlight: 1, ...EXPERIMENT, set}));
+    .map(({set, round}) => ({name: `p${round}-${set.join('')}`, config: `increment:${set.join('+')}`, round, inFlight: 1, ...EXPERIMENT, set, trace: 'all'}));
   report.pairs = [];
   report.rawPairs = [];
   for (const phase of pairPhases) {
@@ -630,6 +636,7 @@ async function followup(opts, peers, watchdog) {
     {config: 'at a stated revision once, one statement', ...EXPERIMENT, guard: 'once'},
     {config: 'at a stated revision in a loop, today', ...TODAY, guard: 'loop'},
     {config: 'at a stated revision in a loop, one statement', ...EXPERIMENT, guard: 'loop'},
+    {config: 'increment, named records read again under the head', ...EXPERIMENT, guard: 'under-head'},
   ];
   const condRound = (round) => [1, 3].flatMap((inFlight) => configs.map((config, index) => ({...config, inFlight, round, name: `c${round}-${index}-${inFlight}`})));
   report.conditional = [];
@@ -669,6 +676,10 @@ async function followup(opts, peers, watchdog) {
       for (const guard of ['once', 'loop']) plan.push({...item, flow: 'overlap', implementationName, implementation, guard});
     }
   }
+  // The head taken first and the named records read again under it: the three reference cases in
+  // both flows, and the shared update.
+  for (const item of CASES.slice(0, 4)) plan.push({...item, flow: 'overlap', implementationName: 'experimental', implementation: EXPERIMENT, guard: 'under-head'});
+  for (const item of CASES.slice(0, 3)) plan.push({...item, flow: 'before-begin', implementationName: 'experimental', implementation: EXPERIMENT, guard: 'under-head'});
   let serial = 0;
   for (const spec of plan) {
     serial += 1;

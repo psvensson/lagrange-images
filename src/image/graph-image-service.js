@@ -73,8 +73,28 @@ async function putWithHistory(backend, {
   // applies. Default false so a new caller has to say so deliberately rather than inherit a
   // restriction on whatever its keys happen to mean.
   keyIsObjectId = false,
+  // DIAGNOSTIC, never to merge: the stored records this write was checked against.
+  mustBeLive = [],
 }) {
   assertNoTransientIdentity(collection, key, value, {keyIsObjectId});
+  // DIAGNOSTIC PROTOTYPE, never to merge (bead lagrange-images-h457), writeGuard 'under-head': the
+  // transaction takes the stream head first, which every commit of the Image must take, then reads
+  // again the records this write names, and only then writes. A record that is no longer live
+  // refuses the write. Absent the switch that only diagnostic/three-node sets, nothing here runs.
+  if (globalThis.__lagrangeImagesDiagnostic?.writeGuard === 'under-head') {
+    return await backend.transaction(async (candidate) => {
+      const transaction = assertBackendTransaction(candidate);
+      const revision = await candidate.advanceHead(stream);
+      for (const named of mustBeLive) {
+        if (!isLiveRecord(await transaction.get(named.collection, named.key))) {
+          throw new TypeError(`no longer present: ${named.collection}/${named.key}`);
+        }
+      }
+      const stored = await transaction.put(collection, key, value, {expectedVersion});
+      await candidate.appendAdvanced(stream, revision, event(stored));
+      return stored;
+    });
+  }
   return await backend.transaction(async (candidate) => {
     const transaction = assertBackendTransaction(candidate);
     const stored = await transaction.put(collection, key, value, {expectedVersion});
@@ -149,6 +169,8 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
     expectedVersion,
     stream: history(imageId),
     event: (saved) => putEventForRecord(saved, at),
+    mustBeLive: referencesOfRecord(record).filter((ref) => ref.imageId === imageId && ref.objectId !== record.id)
+      .map((ref) => ({collection: records(imageId), key: ref.objectId})),
   });
 }
 //
@@ -1099,6 +1121,7 @@ class ImageService {
       expectedVersion: expectedVersion ?? image._version,
       stream: history(imageId),
       event: (saved) => ({type: 'image.root-set', at, rootObjectId, imageVersion: saved._version}),
+      mustBeLive: [{collection: records(imageId), key: rootObjectId}],
     });
     return stored;
   }

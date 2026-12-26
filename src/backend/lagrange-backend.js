@@ -437,6 +437,43 @@ function transactionView(database, isActive, rule) {
       rule.usesStoredState();
       return await readStreamHead(database, stream);
     },
+    // DIAGNOSTIC, never to merge (bead lagrange-images-h457): the head taken as the FIRST statement
+    // of a transaction, so that what the transaction reads afterwards is read while it holds the
+    // head, and the event inserted later at the revision that was given. Present only when
+    // diagnostic/three-node has set its switches.
+    ...(diagnostic() ? {
+      async advanceHead(stream) {
+        const database = activeDatabase();
+        rule.usesStoredState();
+        const route = streamRoute(stream);
+        const advanced = await database.query(
+          `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ?`,
+          [route.id],
+        );
+        if (!changed(advanced)) {
+          await database.query(
+            `INSERT INTO ${LAGRANGE_IMAGE_TABLES.streamHeads} (id, revision) VALUES (?, ?)`,
+            [route.id, 1],
+          );
+          return 1;
+        }
+        const given = rows(await database.query(
+          `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
+          [route.id],
+        ))[0];
+        return Number(given.revision);
+      },
+      async appendAdvanced(stream, revision, event) {
+        const database = activeDatabase();
+        const route = streamRoute(stream);
+        const payload = encodePayload(event, 'revision');
+        await database.query(
+          `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
+          [eventId(route.id, revision), route.id, revision, payload],
+        );
+        return {...decodePayload(payload), revision};
+      },
+    } : {}),
   });
 }
 
