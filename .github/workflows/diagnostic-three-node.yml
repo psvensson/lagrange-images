@@ -54,7 +54,7 @@ jobs:
           set +e
           set -uo pipefail
           node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-containers" --out c2-report-containers.json \
-            --plan headfirst --count 30 --max-seconds 2700 --mode docker --image node:22-slim --node-bin node --formation core
+            --plan headfirst --only recovery --count 30 --max-seconds 1800 --mode docker --image node:22-slim --node-bin node --formation core
           code=$?
           echo "C2-EXIT=$code"
           docker ps -aq --filter label=lagrange-images-c0 | xargs -r docker rm -f
@@ -66,7 +66,7 @@ jobs:
           set +e
           set -uo pipefail
           node diagnostic/three-node/run.mjs --data-dir "$RUNNER_TEMP/c2-data-processes" --out c2-report-processes.json \
-            --plan headfirst --count 30 --max-seconds 2700 --mode process --formation lane
+            --plan headfirst --only recovery --count 30 --max-seconds 1800 --mode process --formation lane
           code=$?
           echo "C2-EXIT=$code"
           exit $code
@@ -75,140 +75,4 @@ jobs:
         with:
           name: three-node-headfirst
           path: c2-report-*.json
-          if-no-files-found: warn
-
-  # The real-backend proof of the ordinary lane (schema, atomic transactions, rollback, overlap),
-  # at Core f3357df instead of the lane's pin: as the code is, and with each head-first switch on.
-  # Each switched step counts how often the new path was used.
-  real-backend-proofs-head-first:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          repository: psvensson/lagrange
-          ref: f3357df385eadb912277f972c6f7bf76c113e755
-          path: .integration/lagrange
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - run: npm install --ignore-scripts
-      - run: npm ci --omit=dev
-        working-directory: .integration/lagrange
-      - name: Link the public Lagrange package
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p node_modules
-          ln -s ../.integration/lagrange node_modules/lagrange-server
-      - name: The real-backend proofs at Core f3357df, as the code is and with each switch
-        shell: bash
-        env:
-          LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
-        run: |
-          set +e
-          set -uo pipefail
-          worst=0
-          for mode in off head-first head-first-held; do
-            export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-real-$mode.ndjson"
-            if [ "$mode" = off ]; then
-              node --test test/lagrange-backend-real.test.js > "real-$mode.log" 2>&1
-            else
-              C1_EXPERIMENT="$mode" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" node --test test/lagrange-backend-real.test.js > "real-$mode.log" 2>&1
-            fi
-            code=$?
-            [ $code -gt $worst ] && worst=$code
-            echo "== mode $mode"
-            grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" "real-$mode.log" | head -40
-            echo "C2-EXIT mode=$mode code=$code"
-            echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
-          done
-          exit $worst
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: real-backend-proofs-head-first-logs
-          path: real-*.log
-          if-no-files-found: warn
-
-  # The mock and the SQLite-backed adapter. First the full set of write-against-collector
-  # interleavings (diagnostic/three-node/interleavings.diag.mjs), as the code is and with the
-  # switch; then the ordinary suite and the recovery sweeps with the switch on in every test
-  # process. A red case is a finding, so no step fails the job for it.
-  suite-head-first:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [head-first, head-first-held]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - run: npm install --ignore-scripts
-      - name: Install Beads native binary
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          BD_VERSION="$(node -p "require('./node_modules/@beads/bd/package.json').version")"
-          BD_BIN_DIR="node_modules/@beads/bd/bin"
-          mkdir -p "$BD_BIN_DIR"
-          ASSET_URL="$(gh api "repos/gastownhall/beads/releases/tags/v${BD_VERSION}" --jq '.assets[] | select(.name == "beads_'"${BD_VERSION}"'_linux_amd64.tar.gz") | .url')"
-          curl -fsSL --retry 5 --retry-all-errors \
-            -H "Accept: application/octet-stream" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            "$ASSET_URL" | tar -xzf - -C "$BD_BIN_DIR"
-          chmod +x "$BD_BIN_DIR/bd"
-      - name: The full interleaving set, as the code is and with the switch
-        shell: bash
-        run: |
-          set +e
-          set -uo pipefail
-          for mode in off ${{ matrix.mode }}; do
-            export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-interleavings-$mode.ndjson"
-            if [ "$mode" = off ]; then
-              node --test --test-reporter=tap diagnostic/three-node/interleavings.diag.mjs > "interleavings-$mode.log" 2>&1
-            else
-              C1_EXPERIMENT="$mode" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" node --test --test-reporter=tap diagnostic/three-node/interleavings.diag.mjs > "interleavings-$mode.log" 2>&1
-            fi
-            echo "== mode $mode exit $?"
-            grep -E "^ *not ok|^# (tests|pass|fail|cancelled|skipped)|D-ONE-OPERATION|D-MIXED" "interleavings-$mode.log" | head -120
-            echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
-          done
-      - name: The ordinary suite with the switch on
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          set -uo pipefail
-          export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-suite.ndjson"
-          C1_EXPERIMENT="${{ matrix.mode }}" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:fast > suite.log 2>&1
-          code=$?
-          grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" suite.log | head -80
-          echo "C2-EXIT suite code=$code"
-          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
-      - name: The recovery sweeps with the switch on
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          set -uo pipefail
-          export C1_USAGE_FILE="$RUNNER_TEMP/c2-usage-recovery.ndjson"
-          C1_EXPERIMENT="${{ matrix.mode }}" NODE_OPTIONS="--import $GITHUB_WORKSPACE/diagnostic/three-node/enable-experiment.mjs" npm run test:recovery > recovery.log 2>&1
-          code=$?
-          grep -E "^not ok|^# (tests|pass|fail|cancelled|skipped)" recovery.log | head -80
-          echo "C2-EXIT recovery code=$code"
-          echo "C1-USAGE $(cat "$C1_USAGE_FILE" 2>/dev/null | jq -sc '{processes: length} + (map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: (map(.value) | add)}) | from_entries)')"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: suite-${{ matrix.mode }}-logs
-          path: |
-            interleavings-*.log
-            suite.log
-            recovery.log
           if-no-files-found: warn

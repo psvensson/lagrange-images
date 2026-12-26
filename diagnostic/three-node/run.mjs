@@ -918,6 +918,9 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
   report.leaders = {before: await leadersOf(peers[0])};
   report.tables = {before: await tablesOf(peers[0])};
 
+  // --only recovery skips to part 5 (a run made for the kills alone).
+  let serial = 0;
+  if (opts.only !== 'recovery') {
   // Part 1: the two-writer experiment with head-first on.
   await peers[0].request('setup', {imageId: 'hf-pairs'});
   const sets = [['n1', 'n2', 'n3'], ['n2', 'n3'], ['n1', 'n2'], ['n1', 'n3']];
@@ -966,7 +969,6 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
 
   // Part 3: staged scenarios, each in both flows, under today's order and under head-first.
   report.staged = [];
-  let serial = 0;
   for (const [implementationName, implementation] of [['today', ORDER_TODAY], ['head-first', HEAD_FIRST], ['head-first-held', HEAD_FIRST_HELD]]) {
     for (const item of STAGED) {
       for (const flow of item.overlapOnly ? ['overlap'] : ['overlap', 'before-begin']) {
@@ -1004,17 +1006,22 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
   report.leaders.afterStaged = await leadersOf(peers[0]);
   report.tables.afterStaged = await tablesOf(peers[0]);
 
+  }
+
   // Part 5: recovery. Roles are taken from Core's own account: L leads the stream-heads
   // partition, A and B are the others. Each case kills one node; the node is started again before
   // the next case. The same kill is made under today's order as a control.
   report.recovery = [];
   try {
+    // The seed node (n1) carries the formation declaration and cannot be started again by this
+    // harness, so it is never the victim, except as leader of the stream-heads partition, and
+    // then in the last case only.
     const cases = [
-      {label: 'the node holding the head is killed (head-first)', holder: 'A', waiter: 'B', victim: 'A', implementation: HEAD_FIRST},
-      {label: 'the node holding the head is killed (today\'s order)', holder: 'A', waiter: 'B', victim: 'A', implementation: ORDER_TODAY},
-      {label: 'the node waiting for the head is killed (head-first)', holder: 'A', waiter: 'B', victim: 'B', implementation: HEAD_FIRST},
-      {label: 'the leader of the stream-heads partition is killed (head-first)', holder: 'A', waiter: 'B', victim: 'L', implementation: HEAD_FIRST, windowMs: 150000},
-      {label: 'the leader of the stream-heads partition is killed (today\'s order)', holder: 'A', waiter: 'B', victim: 'L', implementation: ORDER_TODAY, windowMs: 150000},
+      {label: 'the node holding the head is killed (head-first)', victim: 'holder', implementation: HEAD_FIRST},
+      {label: 'the node holding the head is killed (today\'s order)', victim: 'holder', implementation: ORDER_TODAY},
+      {label: 'the node waiting for the head is killed (head-first)', victim: 'waiter', implementation: HEAD_FIRST},
+      {label: 'the leader of the stream-heads partition is killed (today\'s order)', victim: 'leader', implementation: ORDER_TODAY},
+      {label: 'the leader of the stream-heads partition is killed (head-first)', victim: 'leader', implementation: HEAD_FIRST},
     ];
     let serialKill = 0;
     for (const item of cases) {
@@ -1024,13 +1031,22 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
       const leader = peers.find((peer) => peer.name === leaderName);
       if (!leader) { report.recovery.push({case: item.label, skipped: `no node named as leader of stream_heads (${leaderName})`}); continue; }
       const others = peers.filter((peer) => peer !== leader);
-      const role = {L: leader, A: others[0], B: others[1]};
+      const expendable = others.find((peer) => peer.name !== 'n1');
+      const kept = others.find((peer) => peer !== expendable);
+      let roles;
+      if (item.victim === 'holder') roles = {holder: expendable, waiter: kept, victim: expendable};
+      else if (item.victim === 'waiter') roles = {holder: kept, waiter: expendable, victim: expendable};
+      else roles = {holder: others[0], waiter: others[1], victim: leader};
+      if (roles.victim.name === 'n1' && item.implementation !== HEAD_FIRST) {
+        report.recovery.push({case: item.label, skipped: 'the leader is the seed node, which this harness cannot start again; only the last case kills it'});
+        continue;
+      }
       const imageId = `hf-kill-${serialKill}`;
-      const result = await killCase(peers, {imageId, holder: role[item.holder], waiter: role[item.waiter], victim: role[item.victim],
-        implementation: item.implementation, windowMs: item.windowMs});
+      const result = await killCase(peers, {imageId, ...roles, implementation: item.implementation, windowMs: 150000});
       report.recovery.push({case: item.label, ...result});
       write();
-      const index = peers.indexOf(role[item.victim]);
+      if (roles.victim.name === 'n1') { report.recovery.push({case: 'n1 is started again', skipped: 'the seed node cannot be started again by this harness'}); break; }
+      const index = peers.indexOf(roles.victim);
       const restart = await startAgain(opts, peers, index, {configurations, ids, imageId, expected: result.state});
       report.recovery.push(restart);
       write();
@@ -1050,11 +1066,11 @@ async function headFirstPlan(opts, peers, watchdog, {configurations, seedAddress
   write();
   process.stdout.write(`H-LEADERS ${JSON.stringify(report.leaders)}\n`);
   process.stdout.write(`H-TABLES ${JSON.stringify(report.tables)}\n`);
-  for (const row of report.pairs) process.stdout.write(`H-PAIRS ${JSON.stringify({phase: row.phase, ok: row.ok, attempts: row.attempts, failures: row.failures, sites: row.failedAttemptSites})}\n`);
-  for (const row of report.loadAggregate) process.stdout.write(`H-LOAD ${JSON.stringify(row)}\n`);
-  for (const row of report.integrity) process.stdout.write(`H-INTEGRITY ${JSON.stringify({imageId: row.imageId, intact: row.intact, head: row.head, okChecked: row.okChecked, refusedChecked: row.refusedChecked, problemCount: row.problemCount})}\n`);
-  for (const row of report.staged) process.stdout.write(`H-STAGED ${JSON.stringify(briefScenario(row))}\n`);
-  for (const row of report.visibility) process.stdout.write(`H-VISIBILITY ${JSON.stringify({...row, brokenRows: row.brokenRows.length})}\n`);
+  for (const row of report.pairs ?? []) process.stdout.write(`H-PAIRS ${JSON.stringify({phase: row.phase, ok: row.ok, attempts: row.attempts, failures: row.failures, sites: row.failedAttemptSites})}\n`);
+  for (const row of report.loadAggregate ?? []) process.stdout.write(`H-LOAD ${JSON.stringify(row)}\n`);
+  for (const row of report.integrity ?? []) process.stdout.write(`H-INTEGRITY ${JSON.stringify({imageId: row.imageId, intact: row.intact, head: row.head, okChecked: row.okChecked, refusedChecked: row.refusedChecked, problemCount: row.problemCount})}\n`);
+  for (const row of report.staged ?? []) process.stdout.write(`H-STAGED ${JSON.stringify(briefScenario(row))}\n`);
+  for (const row of report.visibility ?? []) process.stdout.write(`H-VISIBILITY ${JSON.stringify({...row, brokenRows: row.brokenRows.length})}\n`);
   for (const row of report.recovery) process.stdout.write(`H-RECOVERY ${JSON.stringify({...row, state: undefined, writesAfter: row.writesAfter?.length})}\n`);
   process.stdout.write(`H-DONE formationMs=${report.formationMs} out=${opts.out}\n`);
   killAll();
