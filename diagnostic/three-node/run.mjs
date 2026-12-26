@@ -39,7 +39,7 @@ const NODES = Object.freeze([
 
 function options(argv) {
   const out = {count: 30, maxSeconds: 900, hosts: 'same', mode: 'process', image: 'distributed-db:test', cpus: '1.0', memory: '1g',
-    formation: 'core', nodeBin: '/nodejs/bin/node'};
+    formation: 'core', nodeBin: '/nodejs/bin/node', plan: 'c0'};
   for (let index = 0; index < argv.length; index += 2) {
     const key = argv[index].replace(/^--/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
     out[key] = argv[index + 1];
@@ -48,6 +48,7 @@ function options(argv) {
   out.maxSeconds = Number(out.maxSeconds);
   if (!out.dataDir || !out.out) throw new TypeError('usage: run.mjs --data-dir <fresh dir> --out <report.json>');
   if (!['core', 'lane'].includes(out.formation)) throw new TypeError('--formation is core or lane');
+  if (!['c0', 'contention'].includes(out.plan)) throw new TypeError('--plan is c0 or contention');
   return out;
 }
 
@@ -261,6 +262,7 @@ async function main() {
 
   report.phaseReached = 'attach';
   for (const peer of peers) await peer.request('attach', {namespace: NAMESPACE});
+  if (opts.plan === 'contention') { await contention(opts, peers, watchdog); return; }
   report.setup = await peers[0].request('setup', {imageId: IMAGE_ID});
   write();
 
@@ -309,6 +311,131 @@ async function main() {
     process.stdout.write(`C0-PHASE ${JSON.stringify(line)}\n`);
   }
   process.stdout.write(`C0-DONE formationMs=${report.formationMs} head=${head} out=${opts.out}\n`);
+  process.exit(0);
+}
+
+// --plan contention (bead lagrange-images-m0xr, owner's request of 2026-12-26). Three ways for three
+// nodes to create objects of their own at once, nothing retried anywhere:
+//   one-image   every node writes the same Image, with today's append (reads the head, then
+//               updates it on the condition that it has not moved);
+//   own-image   each node writes an Image of its own on the same cluster, today's append;
+//   increment   the same Image, with the experimental append that advances the head in one
+//               statement and reads it afterwards (src/backend/lagrange-backend.js).
+// Each at one and at three writes in flight a node, in two rounds, the second in reverse order.
+// Afterwards every Image is read back and checked against what the writers were told.
+const CONFIGS = Object.freeze([
+  {config: 'one-image', headAppend: 'read', own: false},
+  {config: 'own-image', headAppend: 'read', own: true},
+  {config: 'increment', headAppend: 'increment', own: false},
+]);
+const SHARED_IMAGE = 'c1-shared';
+const ownImage = (peer) => `c1-own-${peer.name}`;
+
+function summarizeContention(phase, perNode) {
+  const all = perNode.flatMap(({node, result}) => result.records.map((record) => ({...record, node})));
+  const failures = {};
+  for (const record of all.filter(({ok}) => !ok)) {
+    const settled = record.error.settlement === null ? 'no-settlement' : `non-commit:${JSON.stringify(record.error.settlement).slice(0, 60)}`;
+    const key = `${record.error.name}|${record.error.code ?? '-'}|${settled}`;
+    failures[key] = (failures[key] ?? 0) + 1;
+  }
+  const okMs = all.filter(({ok}) => ok).map(({ms}) => ms).sort((a, b) => a - b);
+  const failedMs = all.filter(({ok}) => !ok).map(({ms}) => ms).sort((a, b) => a - b);
+  const okPerNode = perNode.map(({node, result}) => ({node, ok: result.records.filter(({ok}) => ok).length}));
+  const counts = okPerNode.map(({ok}) => ok);
+  const wallMs = Math.max(...perNode.map(({result}) => result.endedAt)) - Math.min(...perNode.map(({result}) => result.startedAt));
+  return {phase: phase.name, config: phase.config, inFlight: phase.inFlight, round: phase.round,
+    attempts: all.length, ok: okMs.length, failed: failedMs.length, failures, okPerNode,
+    fairnessMinOverMax: Math.max(...counts) === 0 ? null : Number((Math.min(...counts) / Math.max(...counts)).toFixed(2)),
+    wallMs, okPerSecond: Number((okMs.length / (wallMs / 1000)).toFixed(2)),
+    okMsP50: quantile(okMs, 0.5), okMsP95: quantile(okMs, 0.95), okMsMax: okMs.at(-1) ?? null,
+    failedMsP50: quantile(failedMs, 0.5), failedMsP95: quantile(failedMs, 0.95),
+    reruns: perNode.map(({result}) => result.reruns.after.reruns - result.reruns.before.reruns).reduce((a, b) => a + b, 0)};
+}
+
+// One Image read back: is the history a gapless run of revisions ending at the head, and does it
+// hold exactly what the writers were told - one put for each write that succeeded, at the version
+// it was given, and nothing at all for a write that was refused?
+function auditImage(imageId, audit, written) {
+  const revisions = audit.events.map(([revision]) => revision);
+  const gapless = revisions.every((revision, index) => revision === index + 1);
+  const puts = new Map();
+  for (const [revision, type, id, version] of audit.events) {
+    if (type !== 'object.put') continue;
+    puts.set(id, [...(puts.get(id) ?? []), {revision, version}]);
+  }
+  const stored = new Map(audit.objects);
+  const problems = [];
+  let okChecked = 0; let refusedChecked = 0;
+  for (const record of written) {
+    const events = puts.get(record.id) ?? [];
+    if (record.ok) {
+      okChecked++;
+      if (events.length !== 1 || events[0].version !== record.version) problems.push({id: record.id, told: 'ok', events});
+      else if (stored.get(record.id) !== record.version) problems.push({id: record.id, told: 'ok', storedVersion: stored.get(record.id) ?? null});
+    } else {
+      refusedChecked++;
+      if (events.length !== 0 || stored.has(record.id)) problems.push({id: record.id, told: record.error.name, events, storedVersion: stored.get(record.id) ?? null});
+    }
+  }
+  return {imageId, head: audit.head, events: audit.events.length, headEqualsEventCount: audit.head === audit.events.length,
+    gapless, duplicateRevisions: new Set(revisions).size !== revisions.length,
+    okChecked, refusedChecked, problems: problems.slice(0, 20), problemCount: problems.length,
+    intact: gapless && audit.head === audit.events.length && problems.length === 0};
+}
+
+async function contention(opts, peers, watchdog) {
+  report.plan = 'contention';
+  report.phaseReached = 'setup';
+  report.setup = {};
+  for (const imageId of [SHARED_IMAGE, ...peers.map(ownImage)]) report.setup[imageId] = await peers[0].request('setup', {imageId});
+  write();
+  const round = (number, order) => order.flatMap((inFlight) => CONFIGS.map((config) => ({...config, inFlight, round: number,
+    name: `r${number}-${config.config}-${inFlight}`})));
+  const first = round(1, [1, 3]);
+  const phases = [...first, ...round(2, [1, 3]).reverse()];
+  const raw = [];
+  const writtenTo = new Map();
+  for (const phase of phases) {
+    report.phaseReached = `load:${phase.name}`;
+    const startAt = Date.now() + 1500;
+    const perNode = await Promise.all(peers.map(async (peer) => {
+      const imageId = phase.own ? ownImage(peer) : SHARED_IMAGE;
+      const result = await peer.request('load', {imageId, phase: phase.name, kind: 'create', count: opts.count,
+        inFlight: phase.inFlight, guarded: false, headAppend: phase.headAppend, probe: false, startAt});
+      writtenTo.set(imageId, [...(writtenTo.get(imageId) ?? []), ...result.records]);
+      return {node: peer.name, imageId, result};
+    }));
+    raw.push({phase, perNode});
+    report.phases = raw.map((entry) => summarizeContention(entry.phase, entry.perNode));
+    report.raw = raw;
+    write();
+  }
+  report.phaseReached = 'audit';
+  report.integrity = [];
+  for (const [imageId, written] of writtenTo) {
+    // Read through a node that is not the one that set the Images up.
+    report.integrity.push(auditImage(imageId, await peers[1].request('audit', {imageId}), written));
+  }
+  report.aggregate = CONFIGS.flatMap(({config}) => [1, 3].map((inFlight) => {
+    const rows = report.phases.filter((phase) => phase.config === config && phase.inFlight === inFlight);
+    const sum = (key) => rows.reduce((total, row) => total + row[key], 0);
+    const failures = {};
+    for (const row of rows) for (const [key, value] of Object.entries(row.failures)) failures[key] = (failures[key] ?? 0) + value;
+    return {config, inFlight, rounds: rows.length, attempts: sum('attempts'), ok: sum('ok'), failures,
+      okPerSecond: rows.map((row) => row.okPerSecond), okMsP50: rows.map((row) => row.okMsP50), okMsP95: rows.map((row) => row.okMsP95),
+      okPerNode: rows.map((row) => row.okPerNode.map(({ok}) => ok)), reruns: sum('reruns')};
+  }));
+  report.phaseReached = 'stop';
+  const stops = await Promise.allSettled(peers.map((peer) => peer.request('stop')));
+  report.stopped = stops.map(({status}) => status);
+  report.phaseReached = 'collected';
+  report.endedAt = new Date().toISOString();
+  clearTimeout(watchdog);
+  write();
+  for (const row of report.aggregate) process.stdout.write(`C1-AGGREGATE ${JSON.stringify(row)}\n`);
+  for (const row of report.integrity) process.stdout.write(`C1-INTEGRITY ${JSON.stringify(row)}\n`);
+  process.stdout.write(`C1-DONE formationMs=${report.formationMs} out=${opts.out}\n`);
   process.exit(0);
 }
 

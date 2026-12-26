@@ -267,6 +267,30 @@ async function scanRecords(database, collection, {prefix = ''} = {}) {
 async function appendEvent(database, stream, event, rule, expectedRevision = undefined) {
   if (expectedRevision === undefined) rule.usesStoredState();
   const route = streamRoute(stream);
+  // DIAGNOSTIC, never to merge (bead lagrange-images-m0xr): an append that states no revision
+  // advances the head in one statement, without reading it first, and only then reads the revision
+  // it was given. The transaction has then not read the row before writing it, so Core may make it
+  // wait for another writer of that row and evaluate the statement again. An append at a stated
+  // revision is untouched. Off unless a load phase of diagnostic/three-node switches it on.
+  if (expectedRevision === undefined && process.env.C0_HEAD_APPEND === 'increment') {
+    const advanced = await database.query(
+      `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ?`,
+      [route.id],
+    );
+    if (changed(advanced)) {
+      const given = rows(await database.query(
+        `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
+        [route.id],
+      ))[0];
+      const revision = Number(given.revision);
+      const payload = encodePayload(event, 'revision');
+      await database.query(
+        `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
+        [eventId(route.id, revision), route.id, revision, payload],
+      );
+      return {...decodePayload(payload), revision};
+    }
+  }
   const result = await database.query(
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
     [route.id],

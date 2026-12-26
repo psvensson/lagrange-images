@@ -28,6 +28,8 @@ const history = (imageId) => `image:${imageId}:history`;
 const {configuration, lagrangeSpecifier = 'lagrange-server', name} = JSON.parse(process.argv[2]);
 // The S4 prototype switch in src/image/graph-image-service.js is read at each write.
 process.env.S4_PROTOTYPE = 'off';
+// So is the head-append switch in src/backend/lagrange-backend.js, at each unconditional append.
+process.env.C0_HEAD_APPEND = 'read';
 
 const text = (value) => (value === null || value === undefined ? '' : String(value));
 const describe = (error) => `${error?.code ?? error?.name}: ${String(error?.message).slice(0, 300)}`;
@@ -69,7 +71,7 @@ async function oneWrite(imageId, write) {
   const record = {id: write.id, kind: write.kind, frontierBefore: null, ms: null, ok: false, error: null, version: null};
   const startedAt = performance.now();
   try {
-    record.frontierBefore = await runtime.backend.streamHead(history(imageId));
+    if (write.probe !== false) record.frontierBefore = await runtime.backend.streamHead(history(imageId));
     const stored = write.kind === 'update'
       ? await images.putObject(imageId, {id: SHARED_ID, shape: objectRef(imageId, SHAPE_ID),
         slots: {next: integerValue(write.value)}}, {expectedVersion: (await images.getObject(imageId, SHARED_ID))._version})
@@ -142,8 +144,9 @@ const handlers = {
   // `count` writes, `inFlight` at a time, begun at `startAt` (epoch ms) so the nodes begin together.
   // kind 'create': a new object of this node's own, at version 0: shares nothing with another write
   // but the Image. kind 'update': the shared object at the version just read.
-  async load({imageId, phase, kind, count, inFlight, startAt, guarded}) {
+  async load({imageId, phase, kind, count, inFlight, startAt, guarded, headAppend = 'read', probe = true}) {
     process.env.S4_PROTOTYPE = guarded ? 'on' : 'off';
+    process.env.C0_HEAD_APPEND = headAppend;
     const before = runtime.backend.transactionRetryStats();
     const wait = startAt - Date.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
@@ -154,11 +157,12 @@ const handlers = {
       for (;;) {
         const index = next++;
         if (index >= count) return;
-        records[index] = await oneWrite(imageId, {id: `${phase}-${name}-${index}`, kind, value: index});
+        records[index] = await oneWrite(imageId, {id: `${phase}-${name}-${index}`, kind, value: index, probe});
       }
     };
     await Promise.all(Array.from({length: inFlight}, lane));
     process.env.S4_PROTOTYPE = 'off';
+    process.env.C0_HEAD_APPEND = 'read';
     const after = runtime.backend.transactionRetryStats();
     return {startedAt, endedAt: Date.now(), records,
       reruns: {before: {reruns: before.reruns, recovered: before.recovered, abandoned: before.abandoned},
@@ -171,6 +175,16 @@ const handlers = {
     const events = await runtime.backend.readStream(history(imageId));
     return {head: await runtime.backend.streamHead(history(imageId)),
       events: events.map((event) => [event.revision, event.type, event.objectId ?? event.shapeId ?? null, event.objectVersion ?? null])};
+  },
+
+  // What the store holds for one Image, for the integrity check: the head, every event's revision,
+  // type, record id and version, and every stored object's id and version.
+  async audit({imageId}) {
+    const events = await runtime.backend.readStream(history(imageId));
+    const stored = await runtime.backend.scan(`image:${imageId}:objects`);
+    return {head: await runtime.backend.streamHead(history(imageId)),
+      events: events.map((event) => [event.revision, event.type, event.objectId ?? event.shapeId ?? null, event.objectVersion ?? null]),
+      objects: stored.map(({key, value}) => [key, value?._version ?? null])};
   },
 
   async stop() {
