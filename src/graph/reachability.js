@@ -1,5 +1,5 @@
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
-import {reconstructRecordsFromCapturedHistory} from './diff.js';
+import {imageStateAtFrontierFromHistory} from './diff.js';
 import {referencesOfRecord} from './references.js';
 import {isObjectRef} from '../value/scalars.js';
 
@@ -687,16 +687,18 @@ async function planCollection({
     throw lacks(`its history, the revisions 1 to ${currentFrontier}, which a pinned frontier needs`);
   }
 
+  // A pinned frontier keeps what was reachable AT that frontier, so its walk starts from the root
+  // the Image named then (ADR 0071 Q2), which the history owner derives in the same fold as the
+  // records. Today's root is the root of today's walk only: after a root change it says nothing
+  // about what an earlier frontier reached (bead lagrange-images-nfhh). Every pin is folded from
+  // the history the ONE capture read, checked whole above: a pin reads nothing, and a pin beyond
+  // the captured head is refused here, after the capture and from it alone.
   for (const frontier of sortedPinnedFrontiers) {
-    const historicalSnapshot = reconstructRecordsFromCapturedHistory({
-      events: capture.events,
-      currentFrontier,
-      frontier,
-    });
+    const historical = imageStateAtFrontierFromHistory({events: capture.events, currentFrontier, frontier});
     const historicalClosure = computeReachableImageClosure({
-      records: Array.isArray(historicalSnapshot) ? historicalSnapshot : historicalSnapshot.records,
+      records: historical.records,
       imageId,
-      imageRootObjectId: image.rootObjectId ?? null,
+      imageRootObjectId: historical.rootObjectId,
       roots,
       includeDefaultRoots,
       preserveSystemShapes,

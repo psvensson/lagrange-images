@@ -49,7 +49,14 @@ Reviewed inputs: Images main `5aa54f0`, PR #438 at `32b35f7`, the diagnostic sou
   in an unsettled promise and cancelled tests, which is not an explicit kill. The tests now
   bound the nested call, and that mutant fails them explicitly.
 - *A pinned frontier is walked from today's root* (bead `nfhh`). This predates this ADR and
-  PR #438 and is repaired as its own change, not here.
+  PR #438 and is repaired as its own change, not here. That change is on main (#444, with the
+  refusal of a history that is not the whole prefix through the pin, bead `o840`; #445 applies
+  the same refusal to the records-only replay, bead `7tox`). The candidate takes it over without
+  another read: each pinned frontier is folded from the captured history by the history owner's
+  one fold (`imageStateAtFrontierFromHistory`), which answers the records and the root of that
+  frontier together, and its walk starts from that root (bead `jpcr`). A pin is judged against
+  the captured head after the capture, so a pin beyond the head is refused from the one capture
+  and a capture that fails is what the caller hears, whatever the pin.
 - *Open decision, for the owner of the backend contract:* whether an event or a value is copied
   when the operation is issued. After one awaited append, an event changed between issuing a
   second append and awaiting it is stored as issued on the mock and as changed on the SQL
@@ -225,8 +232,9 @@ transaction's own methods only:
 
 It calls nothing of the Image service from inside the transaction: such a read would leave the
 transaction. The pinned-frontier reconstruction, which today reads the frontier and the history
-again for each frontier (`reconstructImageRecordsAtFrontier`), is computed from the captured
-history instead.
+again for each frontier (`reconstructImageStateAtFrontier`), is computed from the captured
+history instead (`imageStateAtFrontierFromHistory`: the records and the root of each pinned
+frontier from one fold, nothing read).
 
 The plan is computed from what the capture answered, after the transaction completed. The
 reachability owner checks that what it asked for is there (a frontier, the Image, the records,
