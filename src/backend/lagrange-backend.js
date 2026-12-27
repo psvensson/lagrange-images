@@ -131,8 +131,14 @@ const REAL_RETRY_TIMING = Object.freeze({
 class RerunRule {
   #rerun = false;
   #statedRevision = false;
-  // Revisions that `appendAfter` took and has not stored the event of.
+  // Head revisions changed by an append of this attempt whose event is not stored yet. Every
+  // append operation counts here, so a stream's head and its events stay a pair whatever the
+  // callback makes of a failure in between (backend contract, bead lagrange-images-101a).
   #revisionsWithoutEvent = 0;
+  // Streams whose next revision `appendAfter` holds while its work runs.
+  #held = new Set();
+  // Appends issued and not yet settled.
+  #unfinished = 0;
   // Why a re-run must not commit, whatever its callback makes of the error it was given.
   refusal = null;
 
@@ -144,10 +150,30 @@ class RerunRule {
     this.#rerun = true;
     this.#statedRevision = false;
     this.#revisionsWithoutEvent = 0;
+    this.#held.clear();
+    this.#unfinished = 0;
   }
 
   revisionTaken() { this.#revisionsWithoutEvent += 1; }
+  // The statement that would have changed the head changed nothing.
+  revisionNotTaken() { this.#revisionsWithoutEvent -= 1; }
   eventStored() { this.#revisionsWithoutEvent -= 1; }
+
+  // Called when an append is issued, before anything else it does. A stream whose revision is
+  // taken accepts no other append until the event of that revision is stored: the work of
+  // `appendAfter` calling back into its own stream, a call issued beside it, or one made through a
+  // handle kept from elsewhere. The refusal is final for the transaction.
+  appendIssued(streamId, stream) {
+    if (this.#held.has(streamId)) {
+      this.#refuse(new BackendContractError(
+        `the next revision of stream ${stream} is taken: nothing else is appended to it until its event is stored`,
+      ));
+    }
+    this.#unfinished += 1;
+  }
+  appendSettled() { this.#unfinished -= 1; }
+  hold(streamId) { this.#held.add(streamId); }
+  release(streamId) { this.#held.delete(streamId); }
 
   // Called before a read, and before a write that takes its expectation from stored state.
   usesStoredState() {
@@ -173,6 +199,9 @@ class RerunRule {
     // the failure that left it so.
     if (this.#revisionsWithoutEvent > 0) {
       this.refusal ??= new BackendContractError('a stream revision was taken and its event was not stored');
+    }
+    if (this.#unfinished > 0) {
+      this.refusal ??= new BackendContractError('the work of a transaction returned while an append was unfinished');
     }
     if (this.#rerun && !this.#statedRevision) this.refusal ??= new UnstatedPreconditionError();
     if (this.refusal) throw this.refusal;
@@ -324,13 +353,12 @@ async function scanRecordPage(database, collection, {after = null, limit} = {}) 
 // advances the same head either committed before this statement was evaluated or waits behind
 // this one. `produce` runs next and answers the event, which is stored at the revision taken. The
 // revision is never handed out: a `produce` that fails, or a callback that goes on after this
-// operation failed, leaves a transaction that cannot commit (`RerunRule.beforeCommit`).
-async function appendAfterWork(activeDatabase, stream, produce, rule) {
+// operation failed, leaves a transaction that cannot commit (`RerunRule.beforeCommit`). Every
+// statement asks for the session again, so nothing is issued once the transaction has ended.
+async function appendAfterWork(activeDatabase, route, produce, rule) {
   const database = activeDatabase();
-  if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
   // The revision comes from stored state and is compared with nothing: never run again.
   rule.usesStoredState();
-  const route = streamRoute(stream);
   rule.revisionTaken();
   const advanced = await database.query(
     `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ?`,
@@ -338,7 +366,7 @@ async function appendAfterWork(activeDatabase, stream, produce, rule) {
   );
   let revision = 1;
   if (changed(advanced)) {
-    const given = answeredRows(await database.query(
+    const given = answeredRows(await activeDatabase().query(
       `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
       [route.id],
     ), 'a stream head read')[0];
@@ -347,7 +375,7 @@ async function appendAfterWork(activeDatabase, stream, produce, rule) {
       throw new BackendContractError('the stream head advanced and its revision could not be read');
     }
   } else {
-    await database.query(
+    await activeDatabase().query(
       `INSERT INTO ${LAGRANGE_IMAGE_TABLES.streamHeads} (id, revision) VALUES (?, ?)`,
       [route.id, revision],
     );
@@ -361,25 +389,32 @@ async function appendAfterWork(activeDatabase, stream, produce, rule) {
   return {...decodePayload(payload), revision};
 }
 
-async function appendEvent(database, stream, event, rule, expectedRevision = undefined) {
+// The append that reads the head and then changes it on condition. The event is encoded before
+// anything is read or changed, so one that cannot be encoded fails with nothing done. From the
+// statement that changes the head until the event is stored, the revision is counted as taken
+// (`RerunRule`): a failure in between, whatever the callback makes of it, leaves a transaction
+// that cannot commit.
+async function appendEvent(activeDatabase, stream, route, event, rule, expectedRevision = undefined) {
   if (expectedRevision === undefined) rule.usesStoredState();
-  const route = streamRoute(stream);
-  const result = await database.query(
+  const payload = encodePayload(event, 'revision');
+  const result = await activeDatabase().query(
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
     [route.id],
   );
-  const current = rows(result)[0] ?? null;
+  const current = answeredRows(result, 'a stream head read')[0] ?? null;
   const actualRevision = current ? Number(current.revision) : 0;
   if (expectedRevision !== undefined && actualRevision !== expectedRevision) {
     throw rule.conflict(new StreamRevisionConflictError({stream, expectedRevision, actualRevision}));
   }
   const revision = actualRevision + 1;
+  rule.revisionTaken();
   if (current) {
-    const update = await database.query(
+    const update = await activeDatabase().query(
       `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = ? WHERE id = ? AND revision = ?`,
       [revision, route.id, actualRevision],
     );
     if (!changed(update)) {
+      rule.revisionNotTaken();
       if (expectedRevision !== undefined) {
         // The conditional update lost after the read; do not invent a current
         // revision or retry the approved observation.
@@ -388,31 +423,46 @@ async function appendEvent(database, stream, event, rule, expectedRevision = und
       throw new Error(`stream revision conflict: ${stream}`);
     }
   } else {
-    await database.query(
+    await activeDatabase().query(
       `INSERT INTO ${LAGRANGE_IMAGE_TABLES.streamHeads} (id, revision) VALUES (?, ?)`,
       [route.id, revision],
     );
   }
 
-  const payload = encodePayload(event, 'revision');
-  await database.query(
+  await activeDatabase().query(
     `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
     [eventId(route.id, revision), route.id, revision, payload],
   );
+  rule.eventStored();
   if (expectedRevision !== undefined) rule.appendedAtStatedRevision();
   return {...decodePayload(payload), revision};
 }
 
-async function readEvents(database, stream, {afterRevision = 0} = {}) {
+// The events of a stream after `afterRevision`, in revision order (the event id carries the
+// revision at a fixed width); with `limit`, at most that many, so a long history can be read in
+// bounded pages that continue from the last revision read.
+async function readEvents(database, stream, {afterRevision = 0, limit = undefined} = {}) {
   if (!Number.isSafeInteger(afterRevision) || afterRevision < 0) {
     throw new RangeError('afterRevision must be a non-negative safe integer');
   }
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new RangeError('readStream limit must be a positive safe integer');
+  }
   const route = streamRoute(stream);
-  const result = await database.query(
-    `SELECT revision, payload FROM ${LAGRANGE_IMAGE_TABLES.events} WHERE id >= ? AND id < ? AND revision > ? ORDER BY id`,
-    [route.lower, route.upper, afterRevision],
-  );
-  return answeredRows(result, 'a stream read').map(storedEvent);
+  const result = limit === undefined ?
+    await database.query(
+      `SELECT revision, payload FROM ${LAGRANGE_IMAGE_TABLES.events} WHERE id >= ? AND id < ? AND revision > ? ORDER BY id`,
+      [route.lower, route.upper, afterRevision],
+    ) :
+    await database.query(
+      `SELECT revision, payload FROM ${LAGRANGE_IMAGE_TABLES.events} WHERE id >= ? AND id < ? AND revision > ? ORDER BY id LIMIT ?`,
+      [route.lower, route.upper, afterRevision, limit],
+    );
+  const answered = answeredRows(result, 'a stream read');
+  if (limit !== undefined && answered.length > limit) {
+    throw new BackendContractError('a stream read answered more events than it asked for');
+  }
+  return answered.map(storedEvent);
 }
 
 // The current committed head revision of a stream: the dedicated stream-heads row
@@ -434,6 +484,24 @@ function transactionView(database, isActive, rule) {
     if (!isActive()) throw new TypeError('backend transaction is no longer active');
     return database;
   };
+  // Appends to one stream that are issued together are carried out one after the other, in the
+  // order issued; a stream whose revision `appendAfter` holds accepts none (`RerunRule`).
+  const tails = new Map();
+  const issueAppend = async (stream, holds, run) => {
+    activeDatabase();
+    const route = streamRoute(stream);
+    rule.appendIssued(route.id, stream);
+    if (holds) rule.hold(route.id);
+    try {
+      const previous = tails.get(route.id);
+      const result = previous ? previous.then(() => run(route)) : run(route);
+      tails.set(route.id, result.then(() => {}, () => {}));
+      return await result;
+    } finally {
+      if (holds) rule.release(route.id);
+      rule.appendSettled();
+    }
+  };
   return Object.freeze({
     async get(collection, key) {
       const database = activeDatabase();
@@ -449,10 +517,11 @@ function transactionView(database, isActive, rule) {
       return await scanRecords(database, collection, options);
     },
     async append(stream, event) {
-      return await appendEvent(activeDatabase(), stream, event, rule);
+      return await issueAppend(stream, false, (route) => appendEvent(activeDatabase, stream, route, event, rule));
     },
     async appendAtRevision(stream, expectedRevision, event) {
-      return await appendEvent(activeDatabase(), stream, event, rule, assertAppendRevision(expectedRevision));
+      const stated = assertAppendRevision(expectedRevision);
+      return await issueAppend(stream, false, (route) => appendEvent(activeDatabase, stream, route, event, rule, stated));
     },
     async readStream(stream, options = {}) {
       const database = activeDatabase();
@@ -465,7 +534,8 @@ function transactionView(database, isActive, rule) {
       return await readStreamHead(database, stream);
     },
     async appendAfter(stream, produce) {
-      return await appendAfterWork(activeDatabase, stream, produce, rule);
+      if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
+      return await issueAppend(stream, true, (route) => appendAfterWork(activeDatabase, route, produce, rule));
     },
     async scanPage(collection, options = {}) {
       const database = activeDatabase();
@@ -604,8 +674,8 @@ class LagrangeBackend {
     return await this.transaction((transaction) => transaction.append(stream, event));
   }
 
-  async readStream(stream, {afterRevision} = {}) {
-    return await this.#read((database) => readEvents(database, stream, {afterRevision}));
+  async readStream(stream, {afterRevision, limit} = {}) {
+    return await this.#read((database) => readEvents(database, stream, {afterRevision, limit}));
   }
 
   async streamHead(stream) {

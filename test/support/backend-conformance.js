@@ -163,6 +163,153 @@ function registerBackendConformanceTests({
     });
   });
 
+  // Bead lagrange-images-101a. A stream's head and its events are a pair for EVERY append
+  // operation, and both backends agree on what a transaction sees and leaves. After any of these,
+  // the stream's head is the revision of its last event and its revisions are 1..head.
+  const whole = async (backend, stream) => {
+    const events = await backend.readStream(stream);
+    assert.deepEqual(events.map(({revision}) => revision), events.map((_, index) => index + 1), `${stream}: revisions`);
+    assert.equal(await backend.streamHead(stream), events.length, `${stream}: head`);
+    return events.map(({revision, ...event}) => event);
+  };
+  const refusedAsHeld = (error) => error?.name === 'BackendContractError' && /next revision of stream \S+ is taken/.test(error.message);
+
+  test(`${name} backend stores no head without its event when an append fails and the work goes on`, async () => {
+    await withBackend(createBackend, async (backend) => {
+      // The review's witness, outside any other operation: an event that cannot be encoded.
+      const caught = await backend.transaction(async (transaction) => {
+        const first = await transaction.append('events', {unencodable: 1n}).then(() => null, (error) => error);
+        const guarded = await transaction.appendAtRevision('events', 0, {unencodable: 1n}).then(() => null, (error) => error);
+        const stored = await transaction.append('events', {type: 'valid'});
+        return [first?.name, guarded?.name, stored.revision];
+      });
+      assert.deepEqual(caught, ['TypeError', 'TypeError', 1]);
+      assert.deepEqual(await whole(backend, 'events'), [{type: 'valid'}]);
+      // An event that cannot be encoded fails as itself before a stale revision is looked at.
+      await assert.rejects(backend.transaction((transaction) => transaction.appendAtRevision('events', 7, {unencodable: 1n})), TypeError);
+      assert.deepEqual(await whole(backend, 'events'), [{type: 'valid'}]);
+    });
+  });
+
+  test(`${name} backend refuses an append to a stream whose revision is taken, and then commits nothing`, async () => {
+    const reentries = {
+      'append': (transaction) => transaction.append('events', {type: 'nested'}),
+      'append of an event that cannot be encoded': (transaction) => transaction.append('events', {unencodable: 1n}),
+      'appendAtRevision': (transaction) => transaction.appendAtRevision('events', 1, {type: 'nested'}),
+      'appendAfter': (transaction) => transaction.appendAfter('events', async () => ({type: 'nested'})),
+    };
+    for (const [label, reenter] of Object.entries(reentries)) {
+      for (const swallow of [true, false]) {
+        await withBackend(createBackend, async (backend) => {
+          await backend.append('events', {type: 'first'});
+          let nested = null;
+          const outcome = await backend.transaction(async (transaction) => {
+            await transaction.put('things', 'kept-out', {value: 1}, {expectedVersion: 0});
+            return await transaction.appendAfter('events', async () => {
+              nested = await reenter(transaction).then(() => null, (error) => error);
+              if (!swallow) throw nested;
+              // The work catches the refusal and answers a valid event.
+              return {type: 'outer'};
+            });
+          }).then(() => null, (error) => error);
+          assert.ok(refusedAsHeld(nested), `${label}: nested call got ${nested?.name}: ${nested?.message}`);
+          assert.ok(refusedAsHeld(outcome), `${label}, swallowed ${swallow}: the transaction got ${outcome?.name}: ${outcome?.message}`);
+          assert.deepEqual(await whole(backend, 'events'), [{type: 'first'}], label);
+          assert.deepEqual(await backend.scan('things'), [], label);
+        });
+      }
+    }
+  });
+
+  test(`${name} backend lets the work of an append use other streams, and shows it the head as taken`, async () => {
+    await withBackend(createBackend, async (backend) => {
+      await backend.append('events', {type: 'first'});
+      const seen = await backend.transaction(async (transaction) => {
+        let inside = null;
+        const outer = await transaction.appendAfter('events', async () => {
+          const other = await transaction.append('other', {type: 'plain'});
+          const nested = await transaction.appendAfter('other', async () => {
+            // Two revisions are taken, of two streams; each stream shows its own.
+            inside = [await transaction.streamHead('events'), await transaction.streamHead('other'),
+              (await transaction.readStream('events')).length, (await transaction.readStream('other')).length];
+            return {type: 'nested'};
+          });
+          const guarded = await transaction.appendAtRevision('other', 2, {type: 'guarded'});
+          return {type: 'outer', others: [other.revision, nested.revision, guarded.revision]};
+        });
+        // Sequential events of one stream, after the first was stored, as a multi-record write does.
+        const next = await transaction.appendAfter('events', async () => ({type: 'next'}));
+        const plain = await transaction.append('events', {type: 'plain'});
+        return {inside, revisions: [outer.revision, next.revision, plain.revision],
+          after: [await transaction.streamHead('events'), await transaction.streamHead('other')]};
+      });
+      assert.deepEqual(seen, {inside: [2, 2, 1, 1], revisions: [2, 3, 4], after: [4, 3]});
+      assert.deepEqual(await whole(backend, 'events'),
+        [{type: 'first'}, {type: 'outer', others: [1, 2, 3]}, {type: 'next'}, {type: 'plain'}]);
+      assert.deepEqual(await whole(backend, 'other'), [{type: 'plain'}, {type: 'nested'}, {type: 'guarded'}]);
+    });
+  });
+
+  test(`${name} backend keeps head and event paired when calls on one stream are issued together`, async () => {
+    await withBackend(createBackend, async (backend) => {
+      // Plain appends issued together are stored one after the other, in the order issued.
+      const together = await backend.transaction((transaction) => Promise.all([
+        transaction.append('events', {n: 1}), transaction.append('events', {n: 2}),
+        transaction.append('other', {n: 3}), transaction.append('events', {n: 4}),
+      ]));
+      assert.deepEqual(together.map(({revision}) => revision), [1, 2, 1, 3]);
+      assert.deepEqual(await whole(backend, 'events'), [{n: 1}, {n: 2}, {n: 4}]);
+      // A plain append issued first is stored first; the append that takes the head follows it.
+      const mixed = await backend.transaction((transaction) => Promise.all([
+        transaction.append('events', {n: 5}), transaction.appendAfter('events', async () => ({n: 6})),
+      ]));
+      assert.deepEqual(mixed.map(({revision}) => revision), [4, 5]);
+      assert.deepEqual(await whole(backend, 'events'), [{n: 1}, {n: 2}, {n: 4}, {n: 5}, {n: 6}]);
+      // While a revision is taken, a second call on that stream is refused, whoever issued it.
+      for (const second of [
+        (transaction) => transaction.appendAfter('events', async () => ({n: 8})),
+        (transaction) => transaction.append('events', {n: 8}),
+      ]) {
+        let release;
+        const held = new Promise((resolve) => { release = resolve; });
+        const outcome = await backend.transaction(async (transaction) => {
+          const first = transaction.appendAfter('events', async () => { await held; return {n: 7}; });
+          const refused = await second(transaction).then(() => null, (error) => error);
+          release();
+          await first;
+          return refused;
+        }).then((refused) => ({committed: true, refused}), (error) => ({committed: false, error}));
+        assert.equal(outcome.committed, false, 'the transaction committed');
+        assert.ok(refusedAsHeld(outcome.error), `got ${outcome.error?.name}: ${outcome.error?.message}`);
+        assert.deepEqual(await whole(backend, 'events'), [{n: 1}, {n: 2}, {n: 4}, {n: 5}, {n: 6}]);
+      }
+    });
+  });
+
+  test(`${name} backend commits nothing when its work returns before an append that took the head has stored its event`, async () => {
+    await withBackend(createBackend, async (backend) => {
+      await backend.append('events', {type: 'first'});
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      let pending = null;
+      let captured = null;
+      const outcome = await backend.transaction(async (transaction) => {
+        captured = transaction;
+        pending = transaction.appendAfter('events', async () => { await held; return {type: 'late'}; });
+        pending.catch(() => {});
+        return 'returned';
+      }).then(() => null, (error) => error);
+      assert.equal(outcome?.name, 'BackendContractError', `got ${outcome?.name}: ${outcome?.message}`);
+      release();
+      await pending.then(() => assert.fail('the late event was stored'), () => {});
+      // A handle kept after the transaction ended does nothing.
+      await assert.rejects(captured.appendAfter('events', async () => ({type: 'detached'})), /no longer active/);
+      await assert.rejects(captured.append('events', {type: 'detached'}), /no longer active/);
+      await assert.rejects(captured.scanPage('things', {limit: 1}), /no longer active/);
+      assert.deepEqual(await whole(backend, 'events'), [{type: 'first'}]);
+    });
+  });
+
   test(`${name} backend answers a collection in pages, each stored entry once, continuing from its own cursor`, async () => {
     await withBackend(createBackend, async (backend) => {
       const keys = ['b', 'a', 'B', 'c/1', 'ö', 'a0', 'z'];

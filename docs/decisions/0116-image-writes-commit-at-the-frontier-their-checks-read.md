@@ -10,6 +10,11 @@ candidate of step S1 (see "Results of step S1") and step I4 on branch
 This is an investigation and a proposal, and every step stays open for review. The proposal
 itself changes no source code; the candidate of step S1 does, on its own branch.
 
+Cross-reference (2026-12-27): proposed [ADR 0119](0119-a-write-decides-under-the-history-head-and-the-collector-from-one-read-transaction.md)
+proposes a change to step S1's collector: the plan is read in one transaction, and a dry run or
+a plan that removes nothing is no longer refused when the head moves after that read (cases C6
+and C7 below). The text of this ADR is kept as it was written.
+
 ## Review history
 
 **The review of `856da75`** (Codex, 2026-12-21, on beads `lagrange-images-ft9p`,

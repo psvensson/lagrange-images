@@ -110,9 +110,12 @@ function appendTo(state, stream, event, expectedRevision = undefined) {
   return decodeEvent(stored);
 }
 
-function readStreamFrom(state, stream, {afterRevision = 0} = {}) {
-  const events = state.streams.get(stream) ?? [];
-  return events.filter((entry) => entry.revision > afterRevision).map(decodeEvent);
+function readStreamFrom(state, stream, {afterRevision = 0, limit = undefined} = {}) {
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new RangeError('readStream limit must be a positive safe integer');
+  }
+  const events = (state.streams.get(stream) ?? []).filter((entry) => entry.revision > afterRevision);
+  return (limit === undefined ? events : events.slice(0, limit)).map(decodeEvent);
 }
 
 // The current committed head revision of a stream: the last appended event's
@@ -126,6 +129,17 @@ function streamHeadFrom(state, stream) {
 function transactionView(state, isActive, open) {
   const active = () => {
     if (!isActive()) throw new TypeError('backend transaction is no longer active');
+  };
+  // A stream whose next revision `appendAfter` holds accepts no other append until the event of
+  // that revision is stored (backend contract). The refusal is final for the transaction.
+  const issued = (stream) => {
+    active();
+    if (open.held.has(stream)) {
+      open.refusal ??= new BackendContractError(
+        `the next revision of stream ${stream} is taken: nothing else is appended to it until its event is stored`,
+      );
+      throw open.refusal;
+    }
   };
 
   return Object.freeze({
@@ -142,23 +156,32 @@ function transactionView(state, isActive, open) {
       return scanFrom(state, collection, options);
     },
     async append(stream, event) {
-      active();
+      issued(stream);
       return appendTo(state, stream, event);
     },
     async appendAtRevision(stream, expectedRevision, event) {
-      active();
-      return appendTo(state, stream, event, assertAppendRevision(expectedRevision));
+      const stated = assertAppendRevision(expectedRevision);
+      issued(stream);
+      return appendTo(state, stream, event, stated);
     },
     // The mock's form of "take the next revision, do the work, store the event" (backend
     // contract). Its transactions run one at a time, so no other transaction can come between the
-    // head and the work; what it keeps of the operation is the order the caller sees and that a
+    // head and the work; what it keeps of the operation is what the caller sees: the head reads
+    // as taken while the work runs, the stream accepts no other append meanwhile, and a
     // transaction in which the work failed cannot commit.
     async appendAfter(stream, produce) {
       active();
       if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
+      issued(stream);
+      open.held.add(stream);
       open.revisions += 1;
-      const event = await produce();
-      active();
+      let event;
+      try {
+        event = await produce();
+        active();
+      } finally {
+        open.held.delete(stream);
+      }
       const stored = appendTo(state, stream, event);
       open.revisions -= 1;
       return stored;
@@ -169,7 +192,7 @@ function transactionView(state, isActive, open) {
     },
     async streamHead(stream) {
       active();
-      return streamHeadFrom(state, stream);
+      return streamHeadFrom(state, stream) + (open.held.has(stream) ? 1 : 0);
     },
     async scanPage(collection, options = {}) {
       active();
@@ -250,11 +273,18 @@ class MockBackend {
         streams: copyStreams(this.streams),
       };
       let active = true;
-      const open = {revisions: 0};
+      const open = {revisions: 0, held: new Set(), refusal: null};
       const transaction = transactionView(draft, () => active, open);
 
       try {
-        const result = await work(transaction);
+        let result;
+        try {
+          result = await work(transaction);
+        } catch (error) {
+          // A refusal that is final for the transaction is its answer, whatever the work threw.
+          throw open.refusal ?? error;
+        }
+        if (open.refusal) throw open.refusal;
         if (open.revisions > 0) {
           throw new BackendContractError('a stream revision was taken and its event was not stored');
         }

@@ -7,6 +7,7 @@ import {
   MockBackend,
   PUBLICATION_NON_COMMIT_SETTLEMENT,
 } from '../src/backend/index.js';
+import {RELOCATED_RECORD_KIND} from '../src/graph/locator.js';
 import {collectUnreachableImageRecords} from '../src/graph/reachability.js';
 import {ImageService} from '../src/image/graph-image-service.js';
 import {IMAGE_COLLECTION, history, records} from '../src/image/storage-layout.js';
@@ -489,5 +490,43 @@ test('on the SQL adapter the first statement of a write is the update of the his
     }
   } finally {
     await backend.stop();
+  }
+});
+
+// Peer topology is outside what a commit under the head decides (proposed ADR 0119, "Scope").
+// What it must not do is answer a misleading absence: the write's earlier check follows the
+// locator to the node where the record lives, while the transaction reads the home collection,
+// where a moved record has left a forwarding marker. Tells apart: a check under the head that
+// reads the marker as "not found" for a root, or a Shape, that is live on another node. The write
+// is refused for what it is, with nothing stored.
+test('a dependency that lives on another node is refused as unsupported topology under the head, never as absent', async () => {
+  const {PlacementPolicy, createRuntime} = await import('../src/runtime.js');
+  const [home, away] = [await createRuntime({backend: {mode: 'mock'}}), await createRuntime({backend: {mode: 'mock'}})];
+  try {
+    const images = home.images;
+    await images.createImage({id: IMAGE});
+    await images.putShape(IMAGE, {id: 'shape', slots: [{id: 'n', name: 'n'}, {id: 'next', name: 'next'}]});
+    await images.putObject(IMAGE, object('moved'));
+    await images.putObject(IMAGE, object('stays'));
+    const placement = new PlacementPolicy({nodes: {home, away}});
+    await placement.relocateObject({ref: ref('moved'), fromNode: 'home', toNode: 'away'});
+    assert.equal((await home.backend.get(R, 'moved')).kind, RELOCATED_RECORD_KIND, 'the home collection holds a forwarding marker');
+    assert.equal((await images.getObject(IMAGE, 'moved'))?.id, 'moved', 'the object is live through the locator');
+
+    // The root: valid, and it lives on the other node.
+    const before = [await images.frontier(IMAGE), (await images.getImage(IMAGE))._version];
+    const refused = await images.setRoot(IMAGE, 'moved').then(() => null, (error) => error);
+    assert.ok(refused instanceof TypeError, 'a root on another node was set under this head');
+    assert.match(refused.message, /head\/moved lives on another node/);
+    assert.doesNotMatch(refused.message, /not found/);
+    assert.deepEqual([await images.frontier(IMAGE), (await images.getImage(IMAGE))._version], before);
+    assert.equal((await images.getImage(IMAGE)).rootObjectId ?? null, null);
+    // What is absent everywhere is still refused as absent, before any transaction.
+    await assert.rejects(images.setRoot(IMAGE, 'nowhere'), /root object not found: nowhere/);
+    // A root that lives here is set as before.
+    assert.equal((await images.setRoot(IMAGE, 'stays')).rootObjectId, 'stays');
+  } finally {
+    await home.close();
+    await away.close();
   }
 });

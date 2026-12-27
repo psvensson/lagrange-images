@@ -72,7 +72,8 @@ const isLiveRecord = (entry) =>
 // one, and no other commit to the Image can come between those reads and this commit.
 //
 // `body({transaction, reads, decide})` stages the writes and answers `{result, events}`, the
-// history events of what it stored, in order and at least one. `reads.get` and `reads.live` read
+// history events of what it stored, in order and at least one. `reads.get`, `reads.live` and
+// `reads.dependency` read
 // through the transaction. A check whose answer the commit depends on runs inside `decide`: what
 // it throws is this commit's REFUSAL, unless it is the failure of a read, which is never a
 // verdict about what is stored.
@@ -103,6 +104,19 @@ async function commitUnderHead(backend, stream, body) {
         // The live record a reference names, in its Image's home collection, or null.
         live: async (ref) => {
           const entry = await get(records(ref.imageId), ref.objectId);
+          return isLiveRecord(entry) ? entry : null;
+        },
+        // The same, for a record a check DEPENDS on. A forwarding marker says the record lives on
+        // another node. That is not an absence, and this transaction cannot read it there: the
+        // write is refused for what it is, unsupported peer topology, never as "not found".
+        dependency: async (ref) => {
+          const entry = await get(records(ref.imageId), ref.objectId);
+          if (entry?.kind === RELOCATED_RECORD_KIND) {
+            throw new TypeError(
+              `${ref.imageId}/${ref.objectId} lives on another node: a commit under the history head `
+              + 'decides only what its own backend stores (peer topology is not supported here)',
+            );
+          }
           return isLiveRecord(entry) ? entry : null;
         },
       });
@@ -168,7 +182,7 @@ async function putWithHistory(backend, {
 function resolverUnderHead(reads, imageId = null, overlay = null) {
   const resolve = async (ref) => {
     if (overlay && ref.imageId === imageId && overlay.has(ref.objectId)) return overlay.get(ref.objectId);
-    return await reads.live(ref);
+    return await reads.dependency(ref);
   };
   return {resolve, resolveKind: async (ref) => (await resolve(ref))?.kind ?? null};
 }
@@ -643,13 +657,34 @@ class ImageCaptureIncompleteError extends Error {
   }
 }
 
-// The most records one capture reads. Provisional: what a complete read may cost on Core is asked
-// of Core's owner (bead lagrange-images-wy0d); an Image with more is refused, not truncated.
+// The bounds of one capture. All three are PROVISIONAL refusal thresholds and page sizes, not
+// measured ones: Core's budgets for a transaction (time, the size of one result, the size of a
+// merged plan) are different constraints, and the bytes, time and memory of a capture are not
+// bounded here yet (bead lagrange-images-jgqj). An Image or a history over its threshold is
+// refused, never truncated.
+// The most records one capture reads.
 const IMAGE_CAPTURE_RECORD_LIMIT = 50_000;
+// The most history events one capture reads, where a frontier is pinned.
+const IMAGE_CAPTURE_HISTORY_LIMIT = 50_000;
+// The most records, and the most events, asked of the backend in one statement.
+const IMAGE_CAPTURE_PAGE_SIZE = 256;
 
 function assertCaptureCount(value, label) {
   if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${label} must be a positive safe integer`);
   return value;
+}
+
+// A page as the backend contract states it: `entries`, at most the number asked for, and `next`,
+// which is PRESENT and is either the cursor to continue from or an explicit null. Only an
+// explicit null ends a collection. A page that does not say whether more follows, or that names a
+// continuation without being full, is not a last page: read as one, the records after it would
+// be missing from the capture and everything only they name would be planned for removal.
+function assertCapturePage(imageId, page, limit) {
+  const answered = page !== null && typeof page === 'object' && Array.isArray(page.entries)
+    && page.entries.length <= limit && Object.hasOwn(page, 'next')
+    && (page.next === null
+      || (typeof page.next === 'string' && page.next.length > 0 && page.entries.length === limit));
+  if (!answered) throw new ImageCaptureIncompleteError(imageId, 'a page of records was not answered as asked');
 }
 
 // Every stored entry of the Image's record collection, tombstones included, page by page inside
@@ -662,12 +697,9 @@ async function captureRecordEntries(transaction, imageId, {recordLimit, pageSize
     const limit = Math.min(pageSize, recordLimit - entries.length);
     if (limit < 1) throw new ImageCaptureIncompleteError(imageId, `it holds more than ${recordLimit} records`);
     const page = await transaction.scanPage(records(imageId), {after, limit});
-    if (!page || !Array.isArray(page.entries) || page.entries.length > limit
-      || (page.entries.length === 0 && page.next != null)) {
-      throw new ImageCaptureIncompleteError(imageId, 'a page of records was not answered as asked');
-    }
+    assertCapturePage(imageId, page, limit);
     for (const entry of page.entries) {
-      if (typeof entry?.key !== 'string' || !entry.value || seen.has(entry.key)) {
+      if (typeof entry?.key !== 'string' || !entry.value || typeof entry.value !== 'object' || seen.has(entry.key)) {
         throw new ImageCaptureIncompleteError(imageId, 'a page of records repeats or lacks an entry');
       }
       if (entry.value.kind === RELOCATED_RECORD_KIND) {
@@ -676,9 +708,30 @@ async function captureRecordEntries(transaction, imageId, {recordLimit, pageSize
       seen.add(entry.key);
       entries.push(Object.freeze({key: entry.key, value: entry.value}));
     }
-    if (page.next == null) return entries;
+    if (page.next === null) return entries;
     after = page.next;
   }
+}
+
+// The whole history of the Image, revisions 1 to `frontier` exactly, in bounded pages inside the
+// transaction. Each page asks for the events after the last revision read and for no more than
+// are missing, so completeness is established by count against the head and never by a page
+// that came back short: such a page is an incomplete answer.
+async function captureHistory(transaction, imageId, stream, frontier, {historyLimit, pageSize}) {
+  if (frontier > historyLimit) {
+    throw new ImageCaptureIncompleteError(imageId, `its history holds more than ${historyLimit} events`);
+  }
+  const events = [];
+  while (events.length < frontier) {
+    const limit = Math.min(pageSize, frontier - events.length);
+    const page = await transaction.readStream(stream, {afterRevision: events.length, limit});
+    if (!Array.isArray(page) || page.length !== limit
+      || page.some((event, index) => event?.revision !== events.length + index + 1)) {
+      throw new ImageCaptureIncompleteError(imageId, `its history is not the revisions 1 to ${frontier}`);
+    }
+    events.push(...page);
+  }
+  return events;
 }
 
 const REPLACEABLE_RECORD_KINDS = new Set(['object', 'lexical-environment']);
@@ -1248,7 +1301,7 @@ class ImageService {
       stream: history(imageId),
       event: (saved) => ({type: 'image.root-set', at, rootObjectId, imageVersion: saved._version}),
       check: async (reads) => {
-        const named = await reads.live(objectRef(imageId, rootObjectId));
+        const named = await reads.dependency(objectRef(imageId, rootObjectId));
         if (named?.kind !== 'object') throw new TypeError(`root object not found: ${rootObjectId}`);
       },
     });
@@ -1277,50 +1330,62 @@ class ImageService {
 
   // ONE view of a local Image, read in ONE backend transaction through that transaction's own
   // methods and nothing else (proposed ADR 0119): the history head F, the Image record, every
-  // stored entry of its record collection (tombstones included), its whole history when
-  // `withHistory` asks for it (true, or a function of the captured entries), and the head again,
-  // last. Answers `{imageId, frontier, image, entries, events}` only after the transaction
-  // completed, with `events` null when no history was asked for.
+  // stored entry of its record collection (tombstones included) in pages, its whole history in
+  // pages when `withHistory` asks for it (true, or a function of the captured entries that
+  // answers a boolean), and the head again, last. Answers `{imageId, frontier, image, entries,
+  // events}` only after the transaction completed, with `events` null when, and only when, no
+  // history was asked for.
   //
   // Refused with nothing answered: an Image with peer topology or a record on another node; more
-  // records than `recordLimit`; a page not answered as asked; a history that is not exactly the
-  // revisions 1..F (`ImageCaptureIncompleteError`); a head that moved between the first read and
-  // the last (`StreamRevisionConflictError`); and whatever the backend rejects the transaction
-  // with, a read, a page or its completion. It writes nothing, and nothing is run again.
+  // records than `recordLimit` or, where the history is asked for, more events than
+  // `historyLimit`; a head or an Image record that is not one; a page not answered as asked
+  // (`assertCapturePage`); a history that is not exactly the revisions 1..F
+  // (`ImageCaptureIncompleteError`); a head that moved between the first read and the last
+  // (`StreamRevisionConflictError`); and whatever the backend rejects the transaction with, a
+  // read, a page or its completion. It writes nothing, and nothing is run again.
   async captureImageState(imageId, {
     withHistory = false,
     recordLimit = IMAGE_CAPTURE_RECORD_LIMIT,
-    pageSize = recordLimit,
+    historyLimit = IMAGE_CAPTURE_HISTORY_LIMIT,
+    pageSize = IMAGE_CAPTURE_PAGE_SIZE,
   } = {}) {
     requireLocalGuardedCreation(this, 'an Image capture');
     assertCaptureCount(recordLimit, 'capture recordLimit');
+    assertCaptureCount(historyLimit, 'capture historyLimit');
     assertCaptureCount(pageSize, 'capture pageSize');
     if (typeof withHistory !== 'boolean' && typeof withHistory !== 'function') {
       throw new TypeError('capture withHistory must be a boolean or a function of the captured entries');
     }
     const stream = history(imageId);
+    const revision = (head) => {
+      if (!Number.isSafeInteger(head) || head < 0) {
+        throw new ImageCaptureIncompleteError(imageId, 'its history head was not answered as a revision');
+      }
+      return head;
+    };
     const captured = await this.backend.transaction(async (candidate) => {
       const transaction = assertBackendTransaction(candidate);
       if (typeof transaction.scanPage !== 'function') {
         throw new BackendContractError('an Image capture requires the backend operation scanPage');
       }
-      const frontier = await transaction.streamHead(stream);
+      const frontier = revision(await transaction.streamHead(stream));
       const image = await transaction.get(IMAGE_COLLECTION, imageId);
-      if (!image) throw new TypeError(`image not found: ${imageId}`);
+      // An absent record reads as undefined on both backends.
+      if (image === undefined || image === null) throw new TypeError(`image not found: ${imageId}`);
+      if (typeof image !== 'object' || Array.isArray(image)) {
+        throw new ImageCaptureIncompleteError(imageId, 'its Image record was not answered as a record');
+      }
       const entries = await captureRecordEntries(transaction, imageId, {recordLimit, pageSize});
-      const wanted = typeof withHistory === 'function' ? withHistory(entries) === true : withHistory;
-      const events = wanted ? await transaction.readStream(stream) : null;
-      const head = await transaction.streamHead(stream);
+      const wanted = typeof withHistory === 'function' ? withHistory(entries) : withHistory;
+      if (typeof wanted !== 'boolean') throw new TypeError('capture withHistory must answer a boolean');
+      const events = wanted ? await captureHistory(transaction, imageId, stream, frontier, {historyLimit, pageSize}) : null;
+      const head = revision(await transaction.streamHead(stream));
       if (head !== frontier) {
         throw new StreamRevisionConflictError({stream, expectedRevision: frontier, actualRevision: head});
       }
       return {frontier, image, entries, events};
     });
     const {frontier, image, entries, events} = captured;
-    if (events !== null && (!Array.isArray(events) || events.length !== frontier
-      || events.some((event, index) => event?.revision !== index + 1))) {
-      throw new ImageCaptureIncompleteError(imageId, `its history is not the revisions 1 to ${frontier}`);
-    }
     return Object.freeze({
       imageId,
       frontier,

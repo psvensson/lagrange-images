@@ -1,6 +1,6 @@
 # ADR 0119: A write to an Image decides under its history head, and the collector decides from one read transaction
 
-Status: proposed (consumer design with a candidate and its tests; adoption is on hold)
+Status: proposed (consumer design with a candidate and its tests; adoption is on hold; revised after the review of 30a749b)
 
 Nothing here is adopted. This is the Images side of a design whose correctness on Lagrange Core
 rests on guarantees that Core's owner has not yet stated for the embedded `ApplicationDatabase`
@@ -16,6 +16,26 @@ Reviewed inputs: Images main `5aa54f0`, PR #438 at `32b35f7`, the diagnostic sou
 `7ac8de5`. Beads: `lagrange-images-78l3` (this work), `lagrange-images-h457`,
 `lagrange-images-wy0d` (the question to Core), `lagrange-images-ft9p`, `lagrange-images-cp48`.
 
+## Review history
+
+**The review of `30a749b`** (2026-12-27; beads `lagrange-images-j15s`, `lagrange-images-101a`):
+
+- *A page without its continuation ended the capture.* The capture read `page.next == null` as
+  the end, so a page that omitted `next` hid every later record, and the collector removed a
+  reachable record on both backends. Repaired: decision 5, "The page contract".
+- *A caught nested append failure could commit a head without its event.* The ordinary append
+  changed the head before it encoded the event and outside the accounting of `appendAfter`.
+  Repaired for every append operation, with the reentrancy of `produce` specified: decision 1.
+- *A dependency on another node read as absent.* Repaired as a refusal that says what it is:
+  "Scope".
+- *The dry run and the empty plan* (accepted by the review): the wording of the three frontiers
+  is clarified in decision 5, and a failed read of the later frontier no longer hides a
+  committed removal.
+- *The capture limit* (kept as a provisional refusal threshold): the default page no longer asks
+  for the whole threshold in one statement and the history is read in bounded pages; what is
+  still unbounded is listed in decision 5, "Bounds".
+- *Upstream*: see "What is asked of Core".
+
 ## Scope
 
 One Image on one Images backend with a fixed topology. Core may distribute or split the tables
@@ -27,6 +47,12 @@ Not covered, and each needs its own coverage before anything is claimed for it:
   head is not this one's.
 - Peer topology: a write to a record on another backend (`src/graph/remote-resolution.js`) and
   relocation (`src/graph/placement.js`). Those keep today's order.
+- A write that commits under the head and DEPENDS on a record that lives on another node (the
+  root `setRoot` names, a Shape of an unguarded batch). Its earlier check follows the locator to
+  that node; the transaction reads the home collection, where the record left a forwarding
+  marker. The marker is not an absence and the transaction cannot read the other node, so the
+  write is refused as unsupported topology (`... lives on another node ...`), never as "not
+  found". This is a change for such a write: before, the locator's read alone decided it.
 - The repair of a forwarding marker on a third node after a relocation
   (`src/graph/placement.js`, the loop that follows the source tombstone). It stores a record with
   no history event, so it moves no head and nothing decided under a head sees it.
@@ -69,6 +95,28 @@ answers at the revision taken.
   without its event.
 - It states no revision and takes one from stored state. It is therefore never run again
   (decision 6).
+
+**While `produce` runs** the revision is taken and its event is not stored. Both backends then
+behave alike:
+
+- the transaction reads the stream's head as the revision taken, and its events as those stored
+  before;
+- `produce` may use records and other streams freely, including their appends;
+- the stream itself accepts no other append of any kind: not from `produce`, not from a call
+  issued beside it, not through a transaction handle kept from elsewhere. The call is refused
+  (`BackendContractError`) and the refusal is final: the transaction cannot commit, whatever its
+  work makes of it. A handle used after its transaction ended does nothing.
+
+**Head and event are a pair for every append operation**, not only this one. After a
+transaction, a stream's head is the revision of its last event and its revisions are 1 to head.
+
+- An event that cannot be encoded fails before the head is read or changed.
+- Once an append changed the head, the transaction commits only with that revision's event
+  stored, whatever its work makes of a failure in between.
+- Appends to one stream issued together are carried out in the order issued.
+- A transaction whose work returns while an append is unfinished does not commit.
+
+Events of one stream stored one after the other, as a multi-record write does, are unchanged.
 
 Owner: the backend contract and the Lagrange adapter. The backend still knows nothing of Images.
 
@@ -158,9 +206,32 @@ again for each frontier (`reconstructImageRecordsAtFrontier`), is computed from 
 history instead.
 
 The plan is computed from what the capture answered, after the transaction completed. The
-collector then publishes as PR #438 does: one conditional publication at F, each victim at the
-version the capture read. A writer that commits between the capture and the publication refuses
-the whole collection.
+reachability owner checks that what it asked for is there (a frontier, the Image, the records,
+and the whole history where a frontier is pinned), whoever answered the capture. The collector
+then publishes as PR #438 does: one conditional publication at F, each victim at the version the
+capture read. A writer that commits between the capture and the publication refuses the whole
+collection.
+
+**Three frontiers in the receipt.**
+
+- `beforeFrontier` is the plan's: the state F the capture read. The report describes that state
+  and nothing else, also for a dry run and a plan that removes nothing. A writer that commits
+  after the capture does not refuse such a report: nothing was asked to change. A change DURING
+  the capture still refuses it, and a collection that removes something still publishes at F.
+- `committedFrontier` is the frontier the collection's own publication left, null when it
+  published nothing.
+- `afterFrontier` is an observation made after the collection, apart from both. It decides
+  nothing. When it cannot be read it is null, "not observed": a failed observation is not a
+  failure of the collection, least of all of a removal that already committed.
+
+This differs from proposed ADR 0116, step S1, which refused a dry run and an empty plan whose
+head moved during planning. There the plan was several reads and a moved head meant a mixture of
+states; here it is one capture.
+
+**The page contract.** A page answers `entries`, at most the number asked for, and `next`. `next`
+is always present: a cursor, after a page that is full, or an explicit null. Only an explicit null
+ends the collection. A page that leaves `next` out, answers it as undefined or as anything that
+is no cursor, or names a continuation without being full, is an incomplete answer.
 
 What the two guards are for:
 
@@ -177,13 +248,26 @@ truncated graph is never planned from.
 
 Paging:
 
-- Start with one bounded complete scan. The bound is a number of records, provisional until Core
-  states what a complete read may cost.
-- If pages are needed they stay in the same transaction. Paging does not enlarge the time the
-  transaction has.
-- A page continues from the last stored position the page read (the SQL id of its last row), not
-  from the last logical key after sorting and not from the last entry the caller keeps. A page
-  that holds only tombstones does not end the capture.
+- Records and history are read in pages, all in the same transaction. Paging does not enlarge
+  the time the transaction has.
+- A page of records continues from the last stored position the page read (the SQL id of its
+  last row), not from the last logical key after sorting and not from the last entry the caller
+  keeps. A page that holds only tombstones does not end the capture.
+- A page of history asks for the events after the last revision read and for no more than are
+  missing up to F. The history is complete by count against F, never because a page came back
+  short: a short page is an incomplete answer.
+
+Bounds. All are provisional and none is measured:
+
+- 50,000 records and, where the history is read, 50,000 events are REFUSAL thresholds: over one,
+  nothing is answered and nothing is truncated. A history over its threshold does not refuse a
+  capture that needs no history.
+- 256 records or events are asked for in one statement. The page size is to be chosen from a
+  measurement of the adapter's own path.
+- Not bounded yet: the bytes of a page, the bytes of a capture, its time and its memory. Core's
+  transaction budget, its bound on one result and its limits on staged writes per participant
+  are different constraints; the last applies to the publication, not to the capture. Bead
+  `lagrange-images-jgqj`.
 
 A dry run and a plan that removes nothing run the one read transaction and nothing else: zero
 mutations, no publication.
@@ -207,7 +291,28 @@ The capture refuses peer topology, as every operation at a frontier does.
 
 ## What is asked of Core
 
-Images cannot establish these. They are asked on bead `lagrange-images-wy0d`:
+**Upstream at the review of `30a749b`** (reviewed receipts; Images reran nothing). Core main was
+`f8cd5fb`. Core's barrier candidate `96d3f30` has evidence on the embedded API for the staged
+head, the read-only dependency, timeouts, a split during a range query and the collector
+ordering; its ordinary reads still let a deposed leader answer stale state. An isolated candidate
+`3ba8380` (receipt at `01d093e`) adds a read mode in which a read is certified by a quorum,
+selected as `{readConsistency: 'authoritative'}`. Neither is a supported revision yet.
+
+What follows for Images when Core names one (bead `lagrange-images-k19r`):
+
+- The Lagrange adapter selects that mode, from the first read a decision rests on: the earlier
+  checks, the reads under the head and the whole capture. A new pin alone leaves standard reads.
+- It needs positive public support and a test that fails closed. No fallback that silently
+  reads in standard mode.
+- The mode certifies each read. It is no snapshot across statements: the shared head, the two
+  reads of F and the conditional publication all stay.
+- The outcome is taken from the outer transaction's rejection. ADR 0105 stays, with no re-run
+  when a guard moves.
+- Images keeps tombstone rows where Core's evidence deletes rows, so Images tests its own
+  representation, and a lagged page that misses an edge while the victim's version and the
+  guard are unchanged.
+
+The three questions as first asked, on bead `lagrange-images-wy0d`:
 
 1. **The final rejection after a staged head update.** A transaction has staged its update of the
    head row (and waited behind another writer of it). It then reads rows in another partition
@@ -281,15 +386,28 @@ They do not show Core's waiting or what Core's reads see.
   read of it before, the event last).
 - `test/support/backend-conformance.js` (added cases, run for the mock and the adapter):
   `appendAfter` stores the event of its work at the next revision; a revision taken without its
-  event commits nothing; `scanPage` answers each stored entry once from its own cursor.
+  event commits nothing; `scanPage` answers each stored entry once from its own cursor; no head
+  without its event when an append fails and the work goes on; an append to a stream whose
+  revision is taken is refused and nothing commits, caught or not; the work of an append uses
+  other streams and reads the head as taken; calls on one stream issued together; work that
+  returns before its append has stored its event; a handle kept after its transaction.
+- `test/lagrange-backend.test.js` (added cases): a failed event statement after the head was
+  changed, for each append operation; work that returns while an append is unfinished; a head
+  read that answers without rows.
+- `test/image-commit-under-head.test.js` (added case): a root that lives on another node is
+  refused as unsupported topology and not as absent.
 - `test/image-common-head.test.js`: every mutation advances the head in the transaction that
   stores each record; every place in `src/` that issues a backend write, with the forwarding
   marker repair named as storing a record with no event.
 - `test/image-collection-capture.test.js`: one transaction through its own methods and no read
   after it; pages of any size in storage order; a page of tombstones only; a late page holding
-  the only edge to a record, and a capture cut short; a branch head on a later page; thirteen
-  ways for a capture to be incomplete, each removing nothing; the dry run and the empty plan; a
-  writer between capture and publication; peer topology.
+  the only edge to a record, and a capture cut short; a branch head on a later page; the ways
+  for a capture to be incomplete, each removing nothing (among them a page that omits its
+  continuation or answers it as undefined, a page that is not full and names one, a history
+  answered as null, and pages of history that skip, come back short or ignore the page size);
+  bounded pages and the refusal thresholds; the planner refusing a capture that lacks what it
+  asked for; a failed read of the later frontier after a committed removal; the dry run and the
+  empty plan; a writer between capture and publication; peer topology.
 - `test/lagrange-backend-transaction-retry.test.js` (added cases): a write under the head is not
   run again after an abort Core calls retry-safe; taking the head ends a declared permission; a
   refusal crosses Core's wrapping only with a completed rollback.

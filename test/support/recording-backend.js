@@ -6,8 +6,9 @@
 // the two ran under the head.
 //
 // `intercept(entry)` is asked before each operation inside a transaction and may answer
-// `{fail: error}` (the operation rejects with it) or `{answer: value}` (it answers that and the
-// wrapped backend is not asked). `failCompletion(tx)` may answer an error: the transaction's work
+// `{fail: error}` (the operation rejects with it), `{answer: value}` (it answers that and the
+// wrapped backend is not asked) or `{change: fn}` (the wrapped backend is asked and the operation
+// answers `fn(itsAnswer)`). `failCompletion(tx)` may answer an error: the transaction's work
 // returned and its completion then fails with it, so nothing of it is committed.
 const SCOPED = ['get', 'put', 'scan', 'append', 'appendAtRevision', 'appendAfter', 'readStream', 'streamHead', 'scanPage'];
 const WRITES = new Set(['put', 'append', 'appendAtRevision', 'appendAfter']);
@@ -30,6 +31,7 @@ function recordingBackend(inner, {intercept = null, failCompletion = null} = {})
         if (decision?.fail) throw decision.fail;
         if (decision && Object.hasOwn(decision, 'answer')) return decision.answer;
         const answer = await candidate[op](...args);
+        if (typeof decision?.change === 'function') return decision.change(answer);
         if (op === 'appendAfter') log.push({scope: 'tx', tx, op: 'appendAfter:stored', target: args[0], revision: answer.revision});
         return answer;
       };

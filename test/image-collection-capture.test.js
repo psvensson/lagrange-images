@@ -108,8 +108,11 @@ for (const [backendName, create] of BACKENDS) {
         const middle = operations.slice(2, -1);
         const pages = middle.filter((line) => line === `scanPage ${R}`);
         assert.equal(pages.length, 4, `${label}: eleven records in pages of three`);
-        assert.deepEqual(middle.filter((line) => line !== `scanPage ${R}`), wantsHistory ? [`readStream ${H}`] : [], `${label}: ${middle.join(' | ')}`);
-        if (wantsHistory) assert.equal(middle.at(-1), `readStream ${H}`, 'the history is read after the last page');
+        // The history, where a frontier is pinned: after the last page of records, in pages too.
+        const frontier = await images.frontier(IMAGE);
+        assert.deepEqual(middle.slice(pages.length),
+          wantsHistory ? Array.from({length: Math.ceil(frontier / 3)}, () => `readStream ${H}`) : [], `${label}: ${middle.join(' | ')}`);
+        assert.deepEqual(middle.slice(0, pages.length), pages, `${label}: the records are read before the history`);
         assert.equal(entries.at(-1).committed, true);
         assert.deepEqual(writesSince(backend.log, from), []);
         assert.deepEqual([...plan.sweptIds].sort(), ['B-upper', 'm1', 'm2', 'm3', 'm4', 'victim', 'ä-umlaut'].sort(), label);
@@ -228,15 +231,52 @@ for (const [backendName, create] of BACKENDS) {
       }))})),
       incomplete: /repeats or lacks an entry/,
     },
+    // The page contract (bead j15s): `next` is the continuation or an explicit null. A page that
+    // does not say whether more follows is not the last page. Tells apart: `page.next == null`,
+    // which ended the capture on the first page and let the collector remove `b-kept`, whose
+    // only edge is in a later page.
+    'the first page omits its continuation': {
+      intercept: () => nth('scanPage', 1, () => ({change: ({entries}) => ({entries})})), incomplete: /not answered as asked/,
+    },
+    'the first page answers its continuation as undefined': {
+      intercept: () => nth('scanPage', 1, () => ({change: ({entries}) => ({entries, next: undefined})})), incomplete: /not answered as asked/,
+    },
+    'a page answers a continuation that is no cursor': {
+      intercept: () => nth('scanPage', 1, () => ({change: ({entries}) => ({entries, next: 0})})), incomplete: /not answered as asked/,
+    },
+    'a page answers an empty continuation': {
+      intercept: () => nth('scanPage', 2, () => ({change: ({entries}) => ({entries, next: ''})})), incomplete: /not answered as asked/,
+    },
+    'a page that is not full names a continuation': {
+      intercept: () => nth('scanPage', 1, () => ({change: ({entries, next}) => ({entries: entries.slice(0, 2), next})})),
+      incomplete: /not answered as asked/,
+    },
+    'a page is no object': {intercept: () => nth('scanPage', 1, () => ({answer: null})), incomplete: /not answered as asked/},
+    'the history asked for is answered as null': {intercept: () => nth('readStream', 1, () => ({answer: null})), incomplete: /history/},
+    'the history asked for is answered as undefined': {intercept: () => nth('readStream', 1, () => ({answer: undefined})), incomplete: /history/},
+    'the head is answered as no revision, both times': {
+      intercept: () => (entry) => (entry.op === 'streamHead' ? {answer: undefined} : null), incomplete: /head/,
+    },
+    'the Image is answered as no record': {intercept: () => nth('get', 1, () => ({answer: 'image'})), incomplete: /Image record/},
     'the read of the history fails': {intercept: () => nth('readStream', 1, () => ({fail: failure('READ_REFUSED')})), code: 'READ_REFUSED'},
-    'the history has a gap': {
-      intercept: (inner) => nth('readStream', 1, () => ({answer: inner.readStream(H).then((events) => events.filter(({revision}) => revision !== 4))})),
+    // The history is read in pages of the same size and is complete by count against the head.
+    'a page of the history skips a revision': {
+      intercept: (inner) => nth('readStream', 2, (entry, [stream, {afterRevision, limit}]) => ({
+        answer: inner.readStream(stream, {afterRevision: afterRevision + 1, limit}),
+      })),
       incomplete: /history is not the revisions/,
     },
-    'the history ends before the head': {
-      intercept: (inner) => nth('readStream', 1, () => ({answer: inner.readStream(H).then((events) => events.slice(0, -1))})),
+    'a page of the history comes back short': {
+      intercept: () => nth('readStream', 2, () => ({change: (events) => events.slice(0, -1)})),
       incomplete: /history is not the revisions/,
     },
+    'a page of the history comes back empty': {
+      intercept: () => nth('readStream', 3, () => ({answer: []})), incomplete: /history is not the revisions/,
+    },
+    'the backend ignores the page size and answers the whole history': {
+      intercept: (inner) => nth('readStream', 1, () => ({answer: inner.readStream(H)})), incomplete: /history is not the revisions/,
+    },
+    'a later page of the history fails': {intercept: () => nth('readStream', 3, () => ({fail: failure('READ_REFUSED')})), code: 'READ_REFUSED'},
     'the head moved while the capture read': {
       intercept: (inner) => nth('streamHead', 2, () => ({answer: inner.streamHead(H).then((head) => head + 1)})),
       conflict: true,
@@ -269,6 +309,117 @@ for (const [backendName, create] of BACKENDS) {
       });
     });
   }
+
+  // The bounds are refusal thresholds: over one, nothing is answered. No statement asks for a
+  // whole Image or a whole history. Tells apart: a default page as large as the record limit
+  // (one statement asking for 50,001 rows), and a history read in one unbounded statement.
+  test(`${backendName}: a capture reads records and history in bounded pages and refuses what is over its thresholds`, async () => {
+    await withImage(create, async ({backend, images, inner}) => {
+      const head = await images.frontier(IMAGE);
+      let from = backend.log.length;
+      const whole = await images.captureImageState(IMAGE, {withHistory: true, pageSize: 4});
+      const reads = backend.log.slice(from).filter(({scope}) => scope === 'tx');
+      assert.deepEqual(whole.events.map(({revision}) => revision), Array.from({length: head}, (_, index) => index + 1));
+      assert.deepEqual(whole.events, await inner.readStream(H));
+      assert.equal(reads.filter(({op}) => op === 'readStream').length, Math.ceil(head / 4));
+      assert.equal(reads.filter(({op}) => op === 'scanPage').length, Math.ceil((whole.entries.length + 1) / 4));
+
+      // What the default asks of the backend in one statement.
+      const asked = [];
+      backend.hooks.intercept = (entry, args) => {
+        if (entry.op === 'scanPage' || entry.op === 'readStream') asked.push(args[1]?.limit);
+        return null;
+      };
+      await images.captureImageState(IMAGE, {withHistory: true});
+      backend.hooks.intercept = null;
+      assert.ok(asked.length >= 2 && asked.every((limit) => Number.isSafeInteger(limit) && limit <= 256), `asked for ${asked}`);
+
+      from = backend.log.length;
+      await assert.rejects(images.captureImageState(IMAGE, {withHistory: true, historyLimit: head - 1}),
+        (error) => error instanceof ImageCaptureIncompleteError && /history holds more than/.test(error.message));
+      assert.ok(!backend.log.slice(from).some(({op}) => op === 'readStream'), 'an oversized history was read');
+      assert.equal((await images.captureImageState(IMAGE, {withHistory: true, historyLimit: head})).events.length, head);
+      // A history over its threshold does not refuse a capture that needs no history.
+      assert.equal((await images.captureImageState(IMAGE, {historyLimit: 1})).events, null);
+      await assert.rejects(images.captureImageState(IMAGE, {recordLimit: whole.entries.length - 1}),
+        (error) => error instanceof ImageCaptureIncompleteError && /holds more than/.test(error.message));
+      assert.equal((await images.captureImageState(IMAGE, {recordLimit: whole.entries.length, pageSize: 4})).entries.length, whole.entries.length);
+      for (const bad of [{pageSize: 0}, {historyLimit: 0}, {recordLimit: 1.5}]) {
+        await assert.rejects(images.captureImageState(IMAGE, bad), RangeError);
+      }
+      await assert.rejects(images.captureImageState(IMAGE, {withHistory: () => 'yes'}), /must answer a boolean/);
+      // An Image that is not there is "not found", as everywhere else; it is not an incomplete capture.
+      await assert.rejects(images.captureImageState('no-such-image'), (error) => error instanceof TypeError && /image not found: no-such-image/.test(error.message));
+    });
+  });
+
+  // The reachability owner checks what it asked for, whoever answers the capture. Tells apart: a
+  // planner that reads a history it did not get as "nothing is pinned".
+  test(`${backendName}: the planner refuses a capture that lacks what it asked for`, async () => {
+    await withImage(create, async ({backend, images, inner}) => {
+      const before = await rawState(inner, IMAGE);
+      const lacking = (change) => new Proxy(images, {
+        get(target, property) {
+          if (property === 'captureImageState') return async (...args) => change(await target.captureImageState(...args));
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const cases = {
+        'no history where a frontier is pinned': [(capture) => ({...capture, events: null}), {pinnedFrontiers: [3]}],
+        'a history shorter than the frontier': [(capture) => ({...capture, events: capture.events.slice(0, -1)}), {pinnedFrontiers: [3]}],
+        'no frontier': [(capture) => ({...capture, frontier: undefined}), {}],
+        'no entries': [(capture) => ({...capture, entries: undefined}), {}],
+        'no Image': [(capture) => ({...capture, image: null}), {}],
+        'nothing': [() => undefined, {}],
+      };
+      for (const [name, [change, options]] of Object.entries(cases)) {
+        const from = backend.log.length;
+        const {images: counting, counted} = countingPublications(lacking(change));
+        const outcome = await settle(collectUnreachableImageRecords({images: counting, imageId: IMAGE, ...options}));
+        assert.equal(outcome.ok, false, `${name}: the collector answered a receipt`);
+        assert.match(outcome.error.message, /capture/, `${name}: ${outcome.error.message}`);
+        assert.equal(counted.publications, 0, name);
+        assert.deepEqual(writesSince(backend.log, from), [], name);
+      }
+      assert.deepEqual(await rawState(inner, IMAGE), before);
+    });
+  });
+
+  // `afterFrontier` is an observation made after the collection, apart from the plan (at
+  // `beforeFrontier`) and from the publication (`committedFrontier`). Where it cannot be made it
+  // is null. Tells apart: a collector whose failed observation hides a removal that committed.
+  test(`${backendName}: a failed read of the later frontier does not hide a committed removal, and a dry run stays a report`, async () => {
+    await withImage(create, async ({backend, images, inner}) => {
+      const unobservable = new Proxy(images, {
+        get(target, property) {
+          if (property === 'frontier') return async () => { throw failure('READ_REFUSED'); };
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const head = await images.frontier(IMAGE);
+      const before = await rawState(inner, IMAGE);
+      let from = backend.log.length;
+      const dry = await collectUnreachableImageRecords({images: unobservable, imageId: IMAGE, dryRun: true});
+      assert.deepEqual([dry.sweptCount, dry.beforeFrontier, dry.afterFrontier, dry.committedFrontier], [7, head, null, null]);
+      assert.deepEqual(writesSince(backend.log, from), []);
+      assert.deepEqual(await rawState(inner, IMAGE), before);
+
+      from = backend.log.length;
+      const receipt = await collectUnreachableImageRecords({images: unobservable, imageId: IMAGE});
+      assert.deepEqual([receipt.sweptCount, receipt.beforeFrontier, receipt.afterFrontier, receipt.committedFrontier], [7, head, null, head + 7]);
+      assert.equal(receipt.receipts.length, 7);
+      assert.equal(await images.frontier(IMAGE), head + 7, 'the removal committed');
+      assert.equal(await images.getObject(IMAGE, 'victim'), null);
+      assert.ok(await images.getObject(IMAGE, 'b-kept'));
+      assert.deepEqual(await danglingReferences(inner, IMAGE), []);
+
+      // Nothing left to remove: the report is still answered.
+      const empty = await collectUnreachableImageRecords({images: unobservable, imageId: IMAGE});
+      assert.deepEqual([empty.sweptCount, empty.beforeFrontier, empty.afterFrontier, empty.committedFrontier], [0, head + 7, null, null]);
+    });
+  });
 
   // The dry run and the empty plan, with the read transaction: zero mutations, no publication.
   test(`${backendName}: a dry run and a plan that removes nothing issue no mutation and no publication`, async () => {
