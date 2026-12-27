@@ -1,7 +1,7 @@
 import {StreamRevisionConflictError} from '../backend/backend-contract.js';
 import {history} from '../image/storage-layout.js';
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
-import {reconstructImageRecordsAtFrontier} from './diff.js';
+import {reconstructImageStateAtFrontier} from './diff.js';
 import {referencesOfRecord} from './references.js';
 import {isObjectRef} from '../value/scalars.js';
 
@@ -664,16 +664,16 @@ async function planCollection({
   const sortedPinnedFrontiers = [...new Set(rawFronts)].sort((a, b) => a - b);
   const pinnedFrontierIdSet = new Set();
 
+  // A pinned frontier keeps what was reachable AT that frontier, so its walk starts from the root
+  // the Image named then (ADR 0071 Q2), which the history owner derives in the same fold as the
+  // records. Today's root is the root of today's walk only: after a root change it says nothing
+  // about what an earlier frontier reached (bead lagrange-images-nfhh).
   for (const frontier of sortedPinnedFrontiers) {
-    const historicalSnapshot = await reconstructImageRecordsAtFrontier({
-      images,
-      imageId,
-      frontier,
-    });
+    const historical = await reconstructImageStateAtFrontier({images, imageId, frontier});
     const historicalClosure = computeReachableImageClosure({
-      records: Array.isArray(historicalSnapshot) ? historicalSnapshot : historicalSnapshot.records,
+      records: historical.records,
       imageId,
-      imageRootObjectId: image.rootObjectId ?? null,
+      imageRootObjectId: historical.rootObjectId,
       roots,
       includeDefaultRoots,
       preserveSystemShapes,

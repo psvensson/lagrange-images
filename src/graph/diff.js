@@ -186,12 +186,54 @@ function assertFrontierNumber(value, currentFrontier, label) {
   return num;
 }
 
-function replayHistoryEventsToFrontier(events, frontier) {
+// The history handed to a fold is not the whole prefix through the frontier that was asked for:
+// an event is missing, twice, or out of order. Nothing is derived from it. A prefix that lacks
+// its root event looks exactly like a valid prefix of an Image that had no root yet, so the
+// state it would give is not a weaker answer but a wrong one (bead lagrange-images-o840).
+class ImageHistoryIncompleteError extends Error {
+  constructor(message, {frontier = null, revision = null} = {}) {
+    super(message);
+    this.name = 'ImageHistoryIncompleteError';
+    this.frontier = frontier;
+    this.revision = revision;
+  }
+}
+
+// The events of revisions 1 to `frontier`, each once and in order, or a refusal. Events after
+// the frontier are not this prefix's concern and are not looked at.
+function wholePrefixThrough(events, frontier) {
+  for (let index = 0; index < frontier; index += 1) {
+    const revision = index + 1;
+    const found = index < events.length ? events[index]?.revision ?? events[index]?._revision : undefined;
+    if (found !== revision) {
+      throw new ImageHistoryIncompleteError(
+        `the history is not the revisions 1 to ${frontier}: ` +
+          (index < events.length ? `revision ${revision} is not where it belongs` : `it ends before revision ${revision}`),
+        {frontier, revision},
+      );
+    }
+  }
+  return events.slice(0, frontier);
+}
+
+// The state of an Image at a frontier (ADR 0071 Q2), from ONE fold of its events in revision
+// order: the records, and the root its Image record named then. The root comes from the latest
+// `image.created` / `image.root-set` at or before the frontier; a frontier before either has no
+// root. This is the only place that derives either from history: a caller that needs both takes
+// both from the same fold, so they cannot describe different revisions.
+function replayImageStateToFrontier(events, frontier) {
   const byId = new Map();
+  let rootObjectId = null;
   for (const event of events) {
     const rev = event?.revision ?? event?._revision ?? 0;
     if (rev > frontier) break;
     switch (event?.type) {
+      case 'image.created':
+        rootObjectId = event.image?.rootObjectId ?? null;
+        break;
+      case 'image.root-set':
+        rootObjectId = event.rootObjectId ?? null;
+        break;
       case 'shape.put':
         if (event.shape?.id) byId.set(event.shape.id, structuredClone(event.shape));
         break;
@@ -219,11 +261,52 @@ function replayHistoryEventsToFrontier(events, frontier) {
         break;
     }
   }
-  return Object.freeze(
-    [...byId.entries()]
-      .sort(([left], [right]) => compareText(left, right))
-      .map(([, record]) => Object.freeze(record)),
-  );
+  return Object.freeze({
+    rootObjectId,
+    records: Object.freeze(
+      [...byId.entries()]
+        .sort(([left], [right]) => compareText(left, right))
+        .map(([, record]) => Object.freeze(record)),
+    ),
+  });
+}
+
+// The records of an Image at a frontier, for every caller that needs only them: diffs, merge
+// inputs, a merge's working records, the content of a fork. The same rule as for the state with
+// its root: only the whole prefix through the frontier is folded, and anything else is refused
+// with `ImageHistoryIncompleteError` (bead lagrange-images-7tox). A history that lacks an event
+// would otherwise become a diff, a merge base or a fork that is silently wrong.
+function replayHistoryEventsToFrontier(events, frontier) {
+  if (!Array.isArray(events)) throw new TypeError('history events must be an array');
+  return replayImageStateToFrontier(wholePrefixThrough(events, frontier), frontier).records;
+}
+
+// The state of an Image at `frontier`, from history events a caller already holds. Reads
+// nothing. The events must hold the whole prefix through `frontier` (revisions 1 to `frontier`,
+// the event at the frontier included), or this refuses with `ImageHistoryIncompleteError`:
+// a collector removes records on the strength of this answer. Revision zero and a prefix before
+// the first root are whole prefixes. What follows the frontier is not checked here.
+function imageStateAtFrontierFromHistory({events, currentFrontier, frontier} = {}) {
+  if (!Array.isArray(events)) throw new TypeError('history events must be an array');
+  const targetFrontier = assertFrontierNumber(frontier, currentFrontier, 'frontier');
+  const {rootObjectId, records} = replayImageStateToFrontier(wholePrefixThrough(events, targetFrontier), targetFrontier);
+  return Object.freeze({frontier: targetFrontier, rootObjectId, records});
+}
+
+// Records and root of an Image at `frontier`, read as `reconstructImageRecordsAtFrontier` reads:
+// the head once and the history once. The frontier is checked against the head BEFORE the
+// history is read, so an invalid frontier is refused as that, whatever the history read does.
+async function reconstructImageStateAtFrontier({images, imageId, frontier} = {}) {
+  if (!images || typeof images.frontier !== 'function' || typeof images.history !== 'function') {
+    throw new TypeError('reconstructImageStateAtFrontier requires an ImageService with frontier() and history()');
+  }
+  if (typeof imageId !== 'string' || imageId.length === 0) {
+    throw new TypeError('imageId must be a non-empty string');
+  }
+  const currentFrontier = await images.frontier(imageId);
+  const targetFrontier = assertFrontierNumber(frontier, currentFrontier, 'frontier');
+  const events = await images.history(imageId);
+  return imageStateAtFrontierFromHistory({events, currentFrontier, frontier: targetFrontier});
 }
 
 async function reconstructImageRecordsAtFrontier({images, imageId, frontier} = {}) {
@@ -309,9 +392,12 @@ function diffGraphBundles(fromBundleInput, toBundleInput) {
 export {
   GRAPH_BUNDLE_DIFF_V1,
   IMAGE_RECORD_DIFF_V1,
+  ImageHistoryIncompleteError,
   diffGraphBundles,
   diffImageFrontiers,
   diffImageRecords,
+  imageStateAtFrontierFromHistory,
   normalizeRecordForDiff,
   reconstructImageRecordsAtFrontier,
+  reconstructImageStateAtFrontier,
 };
