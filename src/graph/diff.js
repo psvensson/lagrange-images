@@ -186,12 +186,24 @@ function assertFrontierNumber(value, currentFrontier, label) {
   return num;
 }
 
-function replayHistoryEventsToFrontier(events, frontier) {
+// The state of an Image at a frontier (ADR 0071 Q2), from ONE fold of its events in revision
+// order: the records, and the root its Image record named then. The root comes from the latest
+// `image.created` / `image.root-set` at or before the frontier; a frontier before either has no
+// root. This is the only place that derives either from history: a caller that needs both takes
+// both from the same fold, so they cannot describe different revisions.
+function replayImageStateToFrontier(events, frontier) {
   const byId = new Map();
+  let rootObjectId = null;
   for (const event of events) {
     const rev = event?.revision ?? event?._revision ?? 0;
     if (rev > frontier) break;
     switch (event?.type) {
+      case 'image.created':
+        rootObjectId = event.image?.rootObjectId ?? null;
+        break;
+      case 'image.root-set':
+        rootObjectId = event.rootObjectId ?? null;
+        break;
       case 'shape.put':
         if (event.shape?.id) byId.set(event.shape.id, structuredClone(event.shape));
         break;
@@ -219,11 +231,41 @@ function replayHistoryEventsToFrontier(events, frontier) {
         break;
     }
   }
-  return Object.freeze(
-    [...byId.entries()]
-      .sort(([left], [right]) => compareText(left, right))
-      .map(([, record]) => Object.freeze(record)),
-  );
+  return Object.freeze({
+    rootObjectId,
+    records: Object.freeze(
+      [...byId.entries()]
+        .sort(([left], [right]) => compareText(left, right))
+        .map(([, record]) => Object.freeze(record)),
+    ),
+  });
+}
+
+function replayHistoryEventsToFrontier(events, frontier) {
+  return replayImageStateToFrontier(events, frontier).records;
+}
+
+// The state of an Image at `frontier`, from history events a caller already holds: the whole
+// history up to `currentFrontier`. Reads nothing.
+function imageStateAtFrontierFromHistory({events, currentFrontier, frontier} = {}) {
+  if (!Array.isArray(events)) throw new TypeError('history events must be an array');
+  const targetFrontier = assertFrontierNumber(frontier, currentFrontier, 'frontier');
+  const {rootObjectId, records} = replayImageStateToFrontier(events, targetFrontier);
+  return Object.freeze({frontier: targetFrontier, rootObjectId, records});
+}
+
+// Records and root of an Image at `frontier`, read as `reconstructImageRecordsAtFrontier` reads:
+// the head once and the history once.
+async function reconstructImageStateAtFrontier({images, imageId, frontier} = {}) {
+  if (!images || typeof images.frontier !== 'function' || typeof images.history !== 'function') {
+    throw new TypeError('reconstructImageStateAtFrontier requires an ImageService with frontier() and history()');
+  }
+  if (typeof imageId !== 'string' || imageId.length === 0) {
+    throw new TypeError('imageId must be a non-empty string');
+  }
+  const currentFrontier = await images.frontier(imageId);
+  const events = await images.history(imageId);
+  return imageStateAtFrontierFromHistory({events, currentFrontier, frontier});
 }
 
 async function reconstructImageRecordsAtFrontier({images, imageId, frontier} = {}) {
@@ -312,6 +354,8 @@ export {
   diffGraphBundles,
   diffImageFrontiers,
   diffImageRecords,
+  imageStateAtFrontierFromHistory,
   normalizeRecordForDiff,
   reconstructImageRecordsAtFrontier,
+  reconstructImageStateAtFrontier,
 };
