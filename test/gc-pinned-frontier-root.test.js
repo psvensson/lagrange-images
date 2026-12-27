@@ -9,6 +9,7 @@ import test from 'node:test';
 import {LagrangeBackend, MockBackend} from '../src/backend/index.js';
 import {createBranch, deleteBranch} from '../src/graph/branches.js';
 import {
+  ImageHistoryIncompleteError,
   imageStateAtFrontierFromHistory,
   reconstructImageRecordsAtFrontier,
   reconstructImageStateAtFrontier,
@@ -51,6 +52,15 @@ async function live(images, ids) {
 }
 
 const collect = (images, options = {}) => collectUnreachableImageRecords({images, imageId: IMAGE, ...options});
+
+// The same service, with its history answered by `history`.
+const withHistory = (images, history) => new Proxy(images, {
+  get(target, key) {
+    if (key === 'history') return history;
+    const value = Reflect.get(target, key, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
+});
 
 // Every plan below is checked twice: as a dry run that writes nothing, and as the collection.
 async function dryRunWritesNothing(images, options) {
@@ -210,6 +220,132 @@ for (const [name, createBackend] of BACKENDS) {
       const events = await images.history(IMAGE);
       assert.deepEqual(imageStateAtFrontierFromHistory({events, currentFrontier: atB, frontier: atA}), await state(atA));
       assert.throws(() => imageStateAtFrontierFromHistory({events: null, currentFrontier: atB, frontier: atA}), TypeError);
+    });
+  });
+
+  // The stronger control of the review of d1f2ca6. The pin reached A → X. Today A points at Y and
+  // the root is B. The pin keeps A and X; Y stays because today's A, which the pin keeps, points
+  // at it. The two sets are checked apart: Y is retained without being pinned.
+  test(`${name}: a pin keeps what its root reached then, and today's record of a kept object keeps what it points at now`, async () => {
+    await withImage(createBackend, async (images) => {
+      await put(images, 'X');
+      const first = await put(images, 'A', 'X');
+      await put(images, 'B');
+      await put(images, 'loose');
+      await images.setRoot(IMAGE, 'A');
+      const pin = await images.frontier(IMAGE);
+      await put(images, 'Y');
+      await put(images, 'A', 'Y', {expectedVersion: first._version});
+      await images.setRoot(IMAGE, 'B');
+
+      const mine = (ids) => ids.filter((id) => ['A', 'B', 'X', 'Y', 'loose'].includes(id));
+      const receipt = await dryRunWritesNothing(images, {pinnedFrontiers: [pin]});
+      assert.deepEqual(mine(receipt.pinnedByFrontierIds), ['A', 'X']);
+      assert.deepEqual(mine(receipt.retainedIds), ['A', 'B', 'X', 'Y']);
+      assert.deepEqual(receipt.sweptIds, ['loose']);
+
+      assert.deepEqual((await collect(images, {pinnedFrontiers: [pin]})).sweptIds, ['loose']);
+      assert.deepEqual(await live(images, ['A', 'B', 'X', 'Y', 'loose']), ['A', 'B', 'X', 'Y']);
+    });
+  });
+
+  // Bead lagrange-images-o840. A history that lacks an event of the prefix through the pin can
+  // look exactly like a valid prefix without a root, and then the pin keeps nothing. Root A → X is
+  // pinned; today A → Y and A is still the root, so only the pin keeps X.
+  // Tells apart: a replay that folds whatever events it is given.
+  test(`${name}: a history that is not the whole prefix through the pin is refused before any plan or removal`, async () => {
+    await withImage(createBackend, async (images) => {
+      await put(images, 'X');
+      const first = await put(images, 'A', 'X');
+      await put(images, 'B');
+      await images.setRoot(IMAGE, 'A');
+      const pin = await images.frontier(IMAGE);
+      await put(images, 'Y');
+      await put(images, 'A', 'Y', {expectedVersion: first._version});
+      const whole = await images.history(IMAGE);
+      assert.equal(whole[pin - 1].type, 'image.root-set');
+
+      const faults = {
+        'the root event at the pin is missing, later events are there': whole.filter(({revision}) => revision !== pin),
+        'an event inside the prefix is missing': whole.filter(({revision}) => revision !== 3),
+        'an event of the prefix is there twice': [...whole.slice(0, 3), whole[2], ...whole.slice(3)],
+        'two events of the prefix are out of order': [whole[0], whole[2], whole[1], ...whole.slice(3)],
+        'the prefix is short': whole.slice(0, pin - 1),
+        'no events at all': [],
+        'the answer is not a list of events': null,
+      };
+      const head = await images.frontier(IMAGE);
+      const records = await images.listRecords(IMAGE);
+      for (const [label, events] of Object.entries(faults)) {
+        const faulty = withHistory(images, async () => events);
+        const input = {images: faulty, imageId: IMAGE, pinnedFrontiers: [pin]};
+        for (const [step, run] of [
+          ['plan', () => planImageGarbageCollection(input)],
+          ['dry run', () => collectUnreachableImageRecords({...input, dryRun: true})],
+          ['collection', () => collectUnreachableImageRecords(input)],
+        ]) {
+          const outcome = await run().then(() => null, (error) => error);
+          assert.ok(
+            outcome instanceof (events === null ? TypeError : ImageHistoryIncompleteError),
+            `${label}, ${step}: got ${outcome ? `${outcome.name}: ${outcome.message}` : 'an answer'}`,
+          );
+          if (events !== null) {
+            assert.equal(outcome.frontier, pin, `${label}, ${step}`);
+          }
+        }
+        assert.equal(await images.frontier(IMAGE), head, `${label}: something was written`);
+        assert.deepEqual(await images.listRecords(IMAGE), records, `${label}: the live records changed`);
+      }
+
+      // The whole history: only B goes. A fault AFTER the pin is outside the prefix this pin needs.
+      const laterFault = withHistory(images, async () => whole.filter(({revision}) => revision !== pin + 1));
+      for (const service of [laterFault, images]) {
+        const receipt = await collect(service, {pinnedFrontiers: [pin], dryRun: true});
+        assert.deepEqual(receipt.sweptIds, ['B']);
+        assert.deepEqual(receipt.pinnedByFrontierIds.filter((id) => ['A', 'X', 'Y'].includes(id)), ['A', 'X']);
+      }
+      assert.deepEqual((await collect(images, {pinnedFrontiers: [pin]})).sweptIds, ['B']);
+      assert.deepEqual(await live(images, ['A', 'B', 'X', 'Y']), ['A', 'X', 'Y']);
+    });
+  });
+
+  // A valid prefix without a root, and revision zero, are whole prefixes.
+  test(`${name}: revision zero and a prefix before the first root are whole prefixes`, async () => {
+    await withImage(createBackend, async (images) => {
+      await put(images, 'A');
+      const beforeRoot = await images.frontier(IMAGE);
+      await images.setRoot(IMAGE, 'A');
+      const events = await images.history(IMAGE);
+      const currentFrontier = await images.frontier(IMAGE);
+      const at = (frontier, given = events) => imageStateAtFrontierFromHistory({events: given, currentFrontier, frontier});
+      assert.deepEqual([at(0).rootObjectId, at(0).records], [null, []]);
+      assert.deepEqual([at(0, []).rootObjectId, at(0, []).records], [null, []]);
+      assert.deepEqual([at(beforeRoot).rootObjectId, at(beforeRoot).records.map(({id}) => id)], [null, ['A', 'shape']]);
+      // Exactly the prefix, without anything after it, is enough.
+      assert.deepEqual(at(beforeRoot, events.slice(0, beforeRoot)), at(beforeRoot));
+      assert.throws(() => at(beforeRoot, events.slice(0, beforeRoot - 1)), ImageHistoryIncompleteError);
+      assert.throws(() => at(beforeRoot, events.slice(1)), ImageHistoryIncompleteError);
+      for (const pin of [0, beforeRoot]) {
+        assert.deepEqual((await dryRunWritesNothing(images, {pinnedFrontiers: [pin]})).sweptIds, []);
+      }
+    });
+  });
+
+  // A pin beyond the head is refused from the head alone, before the history is read: a failing
+  // history read must not be what the caller hears about an invalid pin.
+  test(`${name}: a pin beyond the head is refused before the history is read`, async () => {
+    await withImage(createBackend, async (images) => {
+      await put(images, 'A');
+      const head = await images.frontier(IMAGE);
+      let reads = 0;
+      const failing = withHistory(images, async () => { reads += 1; throw new Error('the history read failed'); });
+      await assert.rejects(planImageGarbageCollection({images: failing, imageId: IMAGE, pinnedFrontiers: [head + 50]}), RangeError);
+      await assert.rejects(reconstructImageStateAtFrontier({images: failing, imageId: IMAGE, frontier: head + 50}), RangeError);
+      await assert.rejects(reconstructImageStateAtFrontier({images: failing, imageId: IMAGE, frontier: -1}), TypeError);
+      assert.equal(reads, 0);
+      // A valid pin does read it, and hears its failure.
+      await assert.rejects(planImageGarbageCollection({images: failing, imageId: IMAGE, pinnedFrontiers: [head]}), /the history read failed/);
+      assert.equal(reads, 1);
     });
   });
 
