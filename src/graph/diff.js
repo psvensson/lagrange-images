@@ -271,8 +271,14 @@ function replayImageStateToFrontier(events, frontier) {
   });
 }
 
+// The records of an Image at a frontier, for every caller that needs only them: diffs, merge
+// inputs, a merge's working records, the content of a fork. The same rule as for the state with
+// its root: only the whole prefix through the frontier is folded, and anything else is refused
+// with `ImageHistoryIncompleteError` (bead lagrange-images-7tox). A history that lacks an event
+// would otherwise become a diff, a merge base or a fork that is silently wrong.
 function replayHistoryEventsToFrontier(events, frontier) {
-  return replayImageStateToFrontier(events, frontier).records;
+  if (!Array.isArray(events)) throw new TypeError('history events must be an array');
+  return replayImageStateToFrontier(wholePrefixThrough(events, frontier), frontier).records;
 }
 
 // The state of an Image at `frontier`, from history events a caller already holds. Reads
