@@ -92,7 +92,7 @@ for (const [backendName, create] of BACKENDS) {
   test(`inkr ${backendName}: collectUnreachableImageRecords, with a versioned write that makes o a root committed between its plan and its sweep`, async () => {
     await withImage(create, async ({backend, images}) => {
       const write = await makeRoot(images);
-      const outcome = await interleave(backend, {imageId: IMAGE, held: collect(images), other: write});
+      const outcome = await interleave(backend, {imageId: IMAGE, held: collect(images), other: write, skip: 1});
       assert.deepEqual(await historyDifferences(backend, IMAGE), []);
       assert.equal(await slotN(images, 'o'), '42', 'a record that became a root after the plan was swept');
       await assertSecondRefused(outcome, {heldName: 'collectUnreachableImageRecords', otherName: 'the versioned write that makes o a root', backend});

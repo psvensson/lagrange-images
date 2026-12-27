@@ -227,10 +227,11 @@ test('backend failure inside the one batch leaves Shapes only and no graph or in
       return work({
         ...transaction,
         put: transaction.put.bind(transaction),
-        append: async (stream, event) => {
+        // An unguarded batch stores each event through the operation that takes the head.
+        appendAfter: async (stream, produce) => {
           appends += 1;
           if (appends === 2) { injected = true; throw new Error('injected managed-install failure'); }
-          return transaction.append(stream, event);
+          return transaction.appendAfter(stream, produce);
         },
       });
     });

@@ -258,9 +258,13 @@ for (const [backendName, create] of BACKENDS) {
     });
   }
 
-  // O: the collector's read order. Each case lets planning go on after one of its reads only once
-  // another writer has committed a change through the original service: the root moved to `a`,
-  // or an edge from the root to `a`. A held transaction cannot test this; the pause is at the read.
+  // O: a change after the collector's read. The plan has ONE read, its capture, made in one
+  // backend transaction (proposed ADR 0119), so no change can come between the root, the records
+  // and the frontier: the earlier cases "after getImage()", "after frontier()" and "after
+  // listRecords()" have no place left to happen. What a capture does when its own reads disagree
+  // is in test/image-collection-capture.test.js. Each case here lets the collection go on after
+  // the capture only once another writer has committed a change through the original service: the
+  // root moved to `a`, or an edge from the root to `a`.
   // The assertions are in order of what they establish:
   //  - nothing dangles: safety, which the current code breaks only where no later read of the
   //    plan sees the change (an edge after listRecords());
@@ -269,7 +273,7 @@ for (const [backendName, create] of BACKENDS) {
   //    it reads the frontier before all of them. Today a moved root is refused only by
   //    sweepRecords' root check, as a TypeError, and a change a later read saw is collected
   //    around, which is safe.
-  const PLAN_READS = ['getImage', 'frontier', 'listRecords'];
+  const PLAN_READS = ['captureImageState'];
   for (const read of PLAN_READS) {
     for (const [changeName, change] of Object.entries(CHANGES)) {
       test(`O ${backendName}: collectUnreachableImageRecords, with ${changeName} committed after its plan's ${read}()`, async () => {
@@ -305,27 +309,28 @@ for (const [backendName, create] of BACKENDS) {
         assert.deepEqual((await planImageGarbageCollection({images, imageId: IMAGE})).sweptIds, ['a', 's3']);
         const outcome = await interleave(backend, {imageId: IMAGE,
           held: () => collectUnreachableImageRecords({images, imageId: IMAGE}),
-          other: () => change(context)});
+          other: () => change(context), skip: 1});
         assert.equal(outcome.heldReachedTransaction, true);
         assert.equal(outcome.other.ok, true, `${changeName}: ${said(outcome.other)}`);
         assert.deepEqual(await danglingReferences(backend, IMAGE), [], `collection: ${said(outcome.held)}`);
         assert.equal(outcome.afterOther.head, frontier + events, `${changeName} wrote ${events} event(s)`);
         assertRefused(outcome.held, refusal({vA, frontier, head: outcome.afterOther.head}), 'the collection');
         assert.deepEqual(await rawState(backend, IMAGE), outcome.afterOther, 'the refused collection changed stored state');
-        assert.deepEqual([outcome.transactionCalls, outcome.transactionAttempts], [2, 2]);
+        // The capture, the change, and the publication that was refused.
+        assert.deepEqual([outcome.transactionCalls, outcome.transactionAttempts], [3, 3]);
       });
     });
   }
 
-  // C2: a branch that pins a frontier at which `a` was reachable, created during planning, after
-  // the plan listed the records. The plan did not see it, so the collection is stale.
-  test(`C2 ${backendName}: collectUnreachableImageRecords, with a branch pinning a frontier that reaches a created after its listRecords()`, async () => {
+  // C2: a branch that pins a frontier at which `a` was reachable, created after the plan's
+  // capture. The plan did not see it, so the collection is stale.
+  test(`C2 ${backendName}: collectUnreachableImageRecords, with a branch pinning a frontier that reaches a created after its capture`, async () => {
     await withImage(create, async ({backend, images, version}) => {
       await images.putObject(IMAGE, {id: 'r0', shape: ref('shape'), slots: {n: integerValue(0), next: ref('a')}}, {expectedVersion: await version('r0')});
       const reachesA = await images.frontier(IMAGE);
       await images.putObject(IMAGE, {id: 'r0', shape: ref('shape'), slots: {n: integerValue(0), next: ref('u')}}, {expectedVersion: await version('r0')});
       const frontier = await images.frontier(IMAGE);
-      const paused = await pausedAfter(images, 'listRecords', async () => {
+      const paused = await pausedAfter(images, 'captureImageState', async () => {
         const changed = await settle(createBranch({images, imageId: IMAGE, name: 'keep', frontier: reachesA}));
         return {changed, afterChange: await rawState(backend, IMAGE), calls: backend.transactionCalls};
       });
@@ -338,8 +343,9 @@ for (const [backendName, create] of BACKENDS) {
     });
   });
 
-  // C3, control: nothing to collect. No transaction, nothing changes, both frontiers the head.
-  test(`C3 control ${backendName}: a collection with nothing unreachable runs no transaction`, async () => {
+  // C3, control: nothing to collect. One read transaction, the capture, and nothing changes; both
+  // frontiers the head.
+  test(`C3 control ${backendName}: a collection with nothing unreachable runs its one read transaction and writes nothing`, async () => {
     await withImage(create, async ({backend, images}) => {
       await collectUnreachableImageRecords({images, imageId: IMAGE});
       const head = await images.frontier(IMAGE);
@@ -348,12 +354,12 @@ for (const [backendName, create] of BACKENDS) {
       assert.deepEqual([outcome.value.sweptCount, outcome.value.beforeFrontier, outcome.value.afterFrontier], [0, head, head]);
       assert.equal(outcome.value.committedFrontier, null, 'a collection that removed nothing committed at no frontier');
       assert.deepEqual(await rawState(backend, IMAGE), before);
-      assert.equal(calls, 0);
+      assert.equal(calls, 1, 'the capture is the only transaction');
     });
   });
 
   // C4, control: a dry run reports the plan and changes nothing.
-  test(`C4 control ${backendName}: a dry-run collection reports a and s3 and runs no transaction`, async () => {
+  test(`C4 control ${backendName}: a dry-run collection reports a and s3, runs its one read transaction and writes nothing`, async () => {
     await withImage(create, async ({backend, images}) => {
       const head = await images.frontier(IMAGE);
       const {outcome, before, calls} = await observe(backend, () => collectUnreachableImageRecords({images, imageId: IMAGE, dryRun: true}));
@@ -362,7 +368,7 @@ for (const [backendName, create] of BACKENDS) {
         [true, ['a', 's3'], head, head]);
       assert.equal(outcome.value.committedFrontier, null, 'a dry run committed at no frontier');
       assert.deepEqual(await rawState(backend, IMAGE), before);
-      assert.equal(calls, 0);
+      assert.equal(calls, 1, 'the capture is the only transaction');
     });
   });
 
@@ -397,39 +403,47 @@ for (const [backendName, create] of BACKENDS) {
 }
 
 // C6 and C7, for each backend: a dry run, and a plan with nothing to remove, while the head moves
-// during planning. Its report would be labelled F and built from reads made at F and after it, a
-// mixture of states. Proposed: the plan reads the head again after its last decision read and is
-// refused as stale when it moved, with no transaction and no change.
+// after the plan's capture. The report is labelled F and is built from the capture alone, which
+// read everything in one transaction and refuses a head that moved while it read (proposed
+// ADR 0119; test/image-collection-capture.test.js). So the report is of ONE state, F, and it is
+// answered: it is no longer a mixture, and there is nothing stale to refuse. `afterFrontier`
+// stays an observation made after the collection, and shows the later head. The collection
+// writes nothing and runs no transaction after its capture.
 for (const [backendName, create] of BACKENDS) {
   const MOVING = {
-    'C6: a dry run, with an edge from the root to a committed after its listRecords()': {
+    'C6: a dry run, with an edge from the root to a committed after its capture': {
       setup: async () => {},
       collect: (images) => collectUnreachableImageRecords({images, imageId: IMAGE, dryRun: true}),
       change: async ({images, version}) => images.putObject(IMAGE,
         {id: 'r0', shape: ref('shape'), slots: {n: integerValue(0), next: ref('a')}}, {expectedVersion: await version('r0')}),
     },
-    'C7: a collection with nothing to remove, with a new unreachable object committed after its listRecords()': {
+    'C7: a collection with nothing to remove, with a new unreachable object committed after its capture': {
       setup: ({images}) => collectUnreachableImageRecords({images, imageId: IMAGE}),
       collect: (images) => collectUnreachableImageRecords({images, imageId: IMAGE}),
       change: ({images}) => images.putObject(IMAGE, {id: 'z', shape: ref('shape'), slots: {n: integerValue(1), next: integerValue(0)}}),
     },
   };
   for (const [name, {setup, collect, change}] of Object.entries(MOVING)) {
-    test(`${name.slice(0, 2)} ${backendName}${name.slice(2)}: refused as stale, with no transaction`, async () => {
+    test(`${name.slice(0, 2)} ${backendName}${name.slice(2)}: the report is of the captured state, and nothing is written`, async () => {
       await withImage(create, async (context) => {
         const {backend, images} = context;
         await setup(context);
         const frontier = await images.frontier(IMAGE);
-        const paused = await pausedAfter(images, 'listRecords', async () => {
+        const expected = await planImageGarbageCollection({images, imageId: IMAGE});
+        const paused = await pausedAfter(images, 'captureImageState', async () => {
           const changed = await settle(Promise.resolve().then(() => change(context)));
           return {changed, afterChange: await rawState(backend, IMAGE), calls: backend.transactionCalls};
         });
         const outcome = await settle(collect(paused.view));
         const {changed, afterChange, calls} = paused.result() ?? {};
         assert.equal(changed?.ok, true, `the change did not commit: ${changed && said(changed)}`);
-        assertRefused(outcome, stale(frontier, afterChange.head), 'the collection');
-        assert.deepEqual(await rawState(backend, IMAGE), afterChange, 'the refused collection changed stored state');
-        assert.equal(backend.transactionCalls, calls, 'the refused collection ran a transaction');
+        assert.equal(outcome.ok, true, `the collection: ${said(outcome)}`);
+        assert.deepEqual(outcome.value.plan, expected, 'the report is the plan of the captured state');
+        assert.deepEqual([outcome.value.beforeFrontier, outcome.value.afterFrontier, outcome.value.committedFrontier],
+          [frontier, afterChange.head, null]);
+        assert.deepEqual(outcome.value.receipts, []);
+        assert.deepEqual(await rawState(backend, IMAGE), afterChange, 'the collection changed stored state');
+        assert.equal(backend.transactionCalls, calls, 'the collection ran a transaction after its capture');
       });
     });
   }

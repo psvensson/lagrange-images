@@ -1,4 +1,4 @@
-import {VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
+import {BackendContractError, VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
 
 // Stored state is JSON text, exactly as the durable Lagrange adapter keeps it (`encodePayload` /
 // `storedRecord` in lagrange-backend.js): a record is `{version, text}` and an event is
@@ -78,6 +78,21 @@ function scanFrom(state, collection, {prefix = ''} = {}) {
     .map(([key, entry]) => ({key, value: decodeRecord(entry)}));
 }
 
+// One page of a collection in the mock's storage order, which is its key order by code unit. The
+// cursor is the last key the page read.
+function scanPageFrom(state, collection, {after = null, limit} = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('scanPage limit must be a positive safe integer');
+  if (after !== null && typeof after !== 'string') throw new TypeError('scanPage cursor must be one this backend answered');
+  const keys = [...(state.collections.get(collection)?.keys() ?? [])]
+    .filter((key) => after === null || key > after)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const page = keys.slice(0, limit);
+  return {
+    entries: page.map((key) => ({key, value: getFrom(state, collection, key)})),
+    next: keys.length > limit ? page[page.length - 1] : null,
+  };
+}
+
 function appendTo(state, stream, event, expectedRevision = undefined) {
   const text = encodeRecord(event, 'revision');
   let events = state.streams.get(stream);
@@ -108,7 +123,7 @@ function streamHeadFrom(state, stream) {
   return events.length === 0 ? 0 : events[events.length - 1].revision;
 }
 
-function transactionView(state, isActive) {
+function transactionView(state, isActive, open) {
   const active = () => {
     if (!isActive()) throw new TypeError('backend transaction is no longer active');
   };
@@ -134,6 +149,20 @@ function transactionView(state, isActive) {
       active();
       return appendTo(state, stream, event, assertAppendRevision(expectedRevision));
     },
+    // The mock's form of "take the next revision, do the work, store the event" (backend
+    // contract). Its transactions run one at a time, so no other transaction can come between the
+    // head and the work; what it keeps of the operation is the order the caller sees and that a
+    // transaction in which the work failed cannot commit.
+    async appendAfter(stream, produce) {
+      active();
+      if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
+      open.revisions += 1;
+      const event = await produce();
+      active();
+      const stored = appendTo(state, stream, event);
+      open.revisions -= 1;
+      return stored;
+    },
     async readStream(stream, options = {}) {
       active();
       return readStreamFrom(state, stream, options);
@@ -141,6 +170,10 @@ function transactionView(state, isActive) {
     async streamHead(stream) {
       active();
       return streamHeadFrom(state, stream);
+    },
+    async scanPage(collection, options = {}) {
+      active();
+      return scanPageFrom(state, collection, options);
     },
   });
 }
@@ -217,10 +250,14 @@ class MockBackend {
         streams: copyStreams(this.streams),
       };
       let active = true;
-      const transaction = transactionView(draft, () => active);
+      const open = {revisions: 0};
+      const transaction = transactionView(draft, () => active, open);
 
       try {
         const result = await work(transaction);
+        if (open.revisions > 0) {
+          throw new BackendContractError('a stream revision was taken and its event was not stored');
+        }
         this.collections = draft.collections;
         this.streams = draft.streams;
         return result;

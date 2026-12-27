@@ -74,6 +74,20 @@ const PUBLICATION_NON_COMMIT_SETTLEMENT = Object.freeze({
   UNSPECIFIED: 'unspecified',
 });
 
+// `appendAfter(stream, produce)` is an explicit optional transaction capability (proposed
+// ADR 0119): ONE operation for "take the stream's next revision, let the caller do its work, store
+// the event that work answers at the revision taken". The head is advanced FIRST, with no read of
+// it before, so from that statement on every other transaction that advances the same head is
+// either committed before this one or behind it. `produce` then runs inside the same transaction
+// and answers the event. The revision is never handed out. A transaction in which a revision was
+// taken and its event not stored cannot commit, whatever its callback makes of the failure
+// (`BackendContractError`). It states no revision, so it is never run again (ADR 0105).
+//
+// `scanPage(collection, {after, limit})`, also optional and transaction-scoped, answers
+// `{entries, next}`: at most `limit` stored entries in the backend's own storage order, strictly
+// after the cursor `after` (null from the start), and the cursor to continue from, or null when
+// the collection is exhausted. The cursor is the last STORED position the page read; it is opaque
+// to the caller and does not depend on what the caller keeps of the page.
 function assertAppendRevision(revision) {
   if (!Number.isSafeInteger(revision) || revision < 0 || revision >= Number.MAX_SAFE_INTEGER) {
     throw new RangeError('expected stream revision must be a non-negative safe integer with room to append');

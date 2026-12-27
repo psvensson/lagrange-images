@@ -1,7 +1,5 @@
-import {StreamRevisionConflictError} from '../backend/backend-contract.js';
-import {history} from '../image/storage-layout.js';
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
-import {reconstructImageRecordsAtFrontier} from './diff.js';
+import {reconstructRecordsFromCapturedHistory} from './diff.js';
 import {referencesOfRecord} from './references.js';
 import {isObjectRef} from '../value/scalars.js';
 
@@ -608,12 +606,22 @@ function computeReachableImageClosure({
   });
 }
 
+const BRANCH_HEAD_SHAPE_ID = 'lagrange-branch/head-shape/v1';
+
+// The frontier a named branch head pins, or null for any other entry.
+function branchHeadFrontier(record) {
+  if (record?.kind !== 'object' || record.shape?.objectId !== BRANCH_HEAD_SHAPE_ID) return null;
+  const revision = record.slots?.['branch-revision'];
+  return revision?.kind === 'integer' ? Number(revision.value) : null;
+}
+
 // The plan and, for the collector alone, the version of each record it would remove, both from
-// one view of the Image. The frontier is read BEFORE every read the plan decides from (the root,
-// the records with their branch heads, the history of each pinned frontier) and again after the
-// last of them. A head that moved in between means some read saw a later state than the frontier
-// the plan is labelled with, so that plan is refused as stale: no report is built from a mixture
-// of states, whether or not anything would be removed (proposed ADR 0116, step S1).
+// ONE capture of the Image (`captureImageState`, proposed ADR 0119): the frontier, the root,
+// every record with the branch heads among them, and the history when a frontier is pinned, all
+// read in one transaction of the Image service's, which refuses a head that moved while it read
+// and anything it could not read whole. Everything below the capture is computed from what it
+// answered and reads nothing more, so no report is built from a mixture of states, whether or not
+// anything would be removed (proposed ADR 0116, step S1).
 async function planCollection({
   images,
   imageId,
@@ -626,14 +634,9 @@ async function planCollection({
 } = {}) {
   if (
     !images ||
-    typeof images.getImage !== 'function' ||
-    typeof images.listRecords !== 'function' ||
-    typeof images.frontier !== 'function' ||
-    typeof images.history !== 'function'
+    typeof images.captureImageState !== 'function'
   ) {
-    throw new TypeError(
-      'planImageGarbageCollection requires an ImageService with getImage(), listRecords(), frontier(), and history()',
-    );
+    throw new TypeError('planImageGarbageCollection requires an ImageService with captureImageState()');
   }
   if (typeof imageId !== 'string' || imageId.length === 0) {
     throw new TypeError('planImageGarbageCollection requires a non-empty string imageId');
@@ -642,9 +645,18 @@ async function planCollection({
     throw new TypeError('planImageGarbageCollection pinnedFrontiers must be an array');
   }
 
-  const currentFrontier = await images.frontier(imageId);
-  const image = await images.getImage(imageId);
-  const currentRecords = await images.listRecords(imageId);
+  // The history is needed only where a frontier is pinned, by the caller or by a branch head
+  // among the captured records.
+  const capture = await images.captureImageState(imageId, {
+    withHistory: (entries) => pinnedFrontiers.length > 0
+      || (preserveNamedBranches && entries.some(({value}) => branchHeadFrontier(value) !== null)),
+  });
+  const currentFrontier = capture.frontier;
+  const image = capture.image;
+  const currentRecords = capture.entries
+    .filter(({value}) => value.kind !== SWEPT_RECORD_KIND)
+    .sort(({key: left}, {key: right}) => left.localeCompare(right))
+    .map(({value}) => value);
   const currentIndex = buildImageGraphIndex(currentRecords, {imageId});
 
   const rawFronts = pinnedFrontiers.map((f) =>
@@ -652,12 +664,8 @@ async function planCollection({
   );
   if (preserveNamedBranches) {
     for (const rec of currentRecords) {
-      if (rec?.kind === 'object' && rec.shape?.objectId === 'lagrange-branch/head-shape/v1') {
-        const revSlot = rec.slots?.['branch-revision'];
-        if (revSlot?.kind === 'integer') {
-          rawFronts.push(Number(revSlot.value));
-        }
-      }
+      const pinned = branchHeadFrontier(rec);
+      if (pinned !== null) rawFronts.push(pinned);
     }
   }
 
@@ -665,9 +673,9 @@ async function planCollection({
   const pinnedFrontierIdSet = new Set();
 
   for (const frontier of sortedPinnedFrontiers) {
-    const historicalSnapshot = await reconstructImageRecordsAtFrontier({
-      images,
-      imageId,
+    const historicalSnapshot = reconstructRecordsFromCapturedHistory({
+      events: capture.events,
+      currentFrontier,
       frontier,
     });
     const historicalClosure = computeReachableImageClosure({
@@ -697,13 +705,6 @@ async function planCollection({
     includeDerivedArtifacts,
     pinnedRecordIds: pinnedByFrontierIds,
   });
-
-  const head = await images.frontier(imageId);
-  if (head !== currentFrontier) {
-    throw new StreamRevisionConflictError({
-      stream: history(imageId), expectedRevision: currentFrontier, actualRevision: head,
-    });
-  }
 
   const plan = Object.freeze({
     format: IMAGE_GC_PLAN_V1,

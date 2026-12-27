@@ -249,19 +249,20 @@ test('PREEXISTING-ID COLLISION ON LEXICAL ENVIRONMENT: occupied by another kind 
 test('INJECTED BACKEND FAILURE: fail after a transaction-local put -> zero new records/events outside the tx', async () => {
   await withRuntime(async (runtime) => {
     await runtime.images.createImage({id: 'img'});
-    // Wrap the backend so the SECOND transaction-local append throws, aborting the tx.
+    // Wrap the backend so the SECOND transaction-local event throws, aborting the tx. An unguarded
+    // batch stores each event through the one operation that takes the head (`appendAfter`).
     const realTransaction = runtime.images.backend.transaction.bind(runtime.images.backend);
     let injected = false;
     runtime.images.backend.transaction = async (work) => await realTransaction(async (candidate) => {
-      const realAppend = candidate.append.bind(candidate);
+      const realAppendAfter = candidate.appendAfter.bind(candidate);
       let appends = 0;
       const wrapped = {
         ...candidate,
         put: candidate.put.bind(candidate),
-        append: async (stream, event) => {
+        appendAfter: async (stream, produce) => {
           appends += 1;
           if (appends === 2 && !injected) { injected = true; throw new Error('injected mid-batch failure'); }
-          return realAppend(stream, event);
+          return realAppendAfter(stream, produce);
         },
       };
       return work(wrapped);

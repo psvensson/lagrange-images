@@ -226,6 +226,13 @@ function replayHistoryEventsToFrontier(events, frontier) {
   );
 }
 
+// The records of an Image at `frontier`, from history events a caller already holds: the whole
+// history up to `currentFrontier`, as one capture read it. Reads nothing.
+function reconstructRecordsFromCapturedHistory({events, currentFrontier, frontier} = {}) {
+  if (!Array.isArray(events)) throw new TypeError('captured history events must be an array');
+  return replayHistoryEventsToFrontier(events, assertFrontierNumber(frontier, currentFrontier, 'frontier'));
+}
+
 async function reconstructImageRecordsAtFrontier({images, imageId, frontier} = {}) {
   if (!images || typeof images.frontier !== 'function' || typeof images.history !== 'function') {
     throw new TypeError('reconstructImageRecordsAtFrontier requires an ImageService with frontier() and history()');
@@ -314,4 +321,5 @@ export {
   diffImageRecords,
   normalizeRecordForDiff,
   reconstructImageRecordsAtFrontier,
+  reconstructRecordsFromCapturedHistory,
 };

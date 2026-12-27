@@ -1,4 +1,5 @@
 import {
+  BackendContractError,
   PUBLICATION_NON_COMMIT_SETTLEMENT,
   StreamRevisionConflictError,
   VersionConflictError,
@@ -39,6 +40,13 @@ function decodePayload(payload) {
 
 function rows(result) {
   return Array.isArray(result?.rows) ? result.rows : [];
+}
+
+// The rows of a read that something is decided from. An answer that carries no rows at all is not
+// an answer of "no row": read as one, a read that failed would say that a record is absent.
+function answeredRows(result, what) {
+  if (!Array.isArray(result?.rows)) throw new BackendContractError(`${what} answered without rows`);
+  return result.rows;
 }
 
 function changed(result) {
@@ -123,6 +131,8 @@ const REAL_RETRY_TIMING = Object.freeze({
 class RerunRule {
   #rerun = false;
   #statedRevision = false;
+  // Revisions that `appendAfter` took and has not stored the event of.
+  #revisionsWithoutEvent = 0;
   // Why a re-run must not commit, whatever its callback makes of the error it was given.
   refusal = null;
 
@@ -133,7 +143,11 @@ class RerunRule {
   startRerun() {
     this.#rerun = true;
     this.#statedRevision = false;
+    this.#revisionsWithoutEvent = 0;
   }
+
+  revisionTaken() { this.#revisionsWithoutEvent += 1; }
+  eventStored() { this.#revisionsWithoutEvent -= 1; }
 
   // Called before a read, and before a write that takes its expectation from stored state.
   usesStoredState() {
@@ -155,6 +169,11 @@ class RerunRule {
   // The stream revision is what covers the records a re-run depends on and does not write, so a
   // re-run that compared none must not commit.
   beforeCommit() {
+    // A revision without its event would leave a gap in the stream, whatever the callback made of
+    // the failure that left it so.
+    if (this.#revisionsWithoutEvent > 0) {
+      this.refusal ??= new BackendContractError('a stream revision was taken and its event was not stored');
+    }
     if (this.#rerun && !this.#statedRevision) this.refusal ??= new UnstatedPreconditionError();
     if (this.refusal) throw this.refusal;
   }
@@ -207,7 +226,7 @@ async function selectRecord(database, target) {
     `SELECT version, payload FROM ${target.table} WHERE id = ?`,
     [target.id],
   );
-  return rows(result)[0] ?? null;
+  return answeredRows(result, 'a record read')[0] ?? null;
 }
 
 async function putRecord(database, collection, key, value, {expectedVersion} = {}, rule) {
@@ -258,10 +277,88 @@ async function scanRecords(database, collection, {prefix = ''} = {}) {
       `SELECT id, record_key, version, payload FROM ${range.table} WHERE id >= ? AND id < ? ORDER BY id`,
       [range.lower, range.upper],
     );
-  return rows(result)
+  return answeredRows(result, 'a scan')
     .map((row) => ({key: row.record_key, value: storedRecord(row)}))
     .filter(({key}) => key.startsWith(prefix))
     .sort(({key: left}, {key: right}) => left.localeCompare(right));
+}
+
+// One page of a collection in storage order, which is the order of the table's own id, not of the
+// logical key. The cursor is the id of the last ROW the statement answered, so the next page starts
+// after everything this one read, whatever the caller keeps of it.
+async function scanRecordPage(database, collection, {after = null, limit} = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('scanPage limit must be a positive safe integer');
+  if (after !== null && typeof after !== 'string') throw new TypeError('scanPage cursor must be one this backend answered');
+  const range = collectionScanRange(collection, '');
+  if (after !== null && !(after >= range.lower && after < range.upper)) {
+    throw new TypeError('scanPage cursor must be one this backend answered for this collection');
+  }
+  // One row more than the page, so that "exhausted" is something the statement said.
+  const result = after === null ?
+    await database.query(
+      `SELECT id, record_key, version, payload FROM ${range.table} WHERE id >= ? AND id < ? ORDER BY id LIMIT ?`,
+      [range.lower, range.upper, limit + 1],
+    ) :
+    await database.query(
+      `SELECT id, record_key, version, payload FROM ${range.table} WHERE id > ? AND id < ? ORDER BY id LIMIT ?`,
+      [after, range.upper, limit + 1],
+    );
+  const answered = answeredRows(result, 'a page read');
+  if (answered.length > limit + 1) throw new BackendContractError('a page read answered more rows than it asked for');
+  const page = answered.slice(0, limit);
+  for (const [index, row] of page.entries()) {
+    const previous = index === 0 ? after : page[index - 1].id;
+    if (typeof row.id !== 'string' || (previous !== null && !(row.id > previous)) || !(row.id < range.upper)) {
+      throw new BackendContractError('a page read answered rows out of storage order');
+    }
+  }
+  return {
+    entries: page.map((row) => ({key: row.record_key, value: storedRecord(row)})),
+    next: answered.length > limit ? page[page.length - 1].id : null,
+  };
+}
+
+// ONE operation for "take the stream's next revision, do the work, store the event" (backend
+// contract, proposed ADR 0119). The head row is advanced by the first statement, with no read
+// before it, so Core has not seen this transaction read the row it writes: another transaction that
+// advances the same head either committed before this statement was evaluated or waits behind
+// this one. `produce` runs next and answers the event, which is stored at the revision taken. The
+// revision is never handed out: a `produce` that fails, or a callback that goes on after this
+// operation failed, leaves a transaction that cannot commit (`RerunRule.beforeCommit`).
+async function appendAfterWork(activeDatabase, stream, produce, rule) {
+  const database = activeDatabase();
+  if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
+  // The revision comes from stored state and is compared with nothing: never run again.
+  rule.usesStoredState();
+  const route = streamRoute(stream);
+  rule.revisionTaken();
+  const advanced = await database.query(
+    `UPDATE ${LAGRANGE_IMAGE_TABLES.streamHeads} SET revision = revision + 1 WHERE id = ?`,
+    [route.id],
+  );
+  let revision = 1;
+  if (changed(advanced)) {
+    const given = answeredRows(await database.query(
+      `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
+      [route.id],
+    ), 'a stream head read')[0];
+    revision = Number(given?.revision);
+    if (!Number.isSafeInteger(revision) || revision < 1) {
+      throw new BackendContractError('the stream head advanced and its revision could not be read');
+    }
+  } else {
+    await database.query(
+      `INSERT INTO ${LAGRANGE_IMAGE_TABLES.streamHeads} (id, revision) VALUES (?, ?)`,
+      [route.id, revision],
+    );
+  }
+  const payload = encodePayload(await produce(), 'revision');
+  await activeDatabase().query(
+    `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,
+    [eventId(route.id, revision), route.id, revision, payload],
+  );
+  rule.eventStored();
+  return {...decodePayload(payload), revision};
 }
 
 async function appendEvent(database, stream, event, rule, expectedRevision = undefined) {
@@ -315,7 +412,7 @@ async function readEvents(database, stream, {afterRevision = 0} = {}) {
     `SELECT revision, payload FROM ${LAGRANGE_IMAGE_TABLES.events} WHERE id >= ? AND id < ? AND revision > ? ORDER BY id`,
     [route.lower, route.upper, afterRevision],
   );
-  return rows(result).map(storedEvent);
+  return answeredRows(result, 'a stream read').map(storedEvent);
 }
 
 // The current committed head revision of a stream: the dedicated stream-heads row
@@ -328,7 +425,7 @@ async function readStreamHead(database, stream) {
     `SELECT revision FROM ${LAGRANGE_IMAGE_TABLES.streamHeads} WHERE id = ?`,
     [route.id],
   );
-  const current = rows(result)[0] ?? null;
+  const current = answeredRows(result, 'a stream head read')[0] ?? null;
   return current ? Number(current.revision) : 0;
 }
 
@@ -366,6 +463,14 @@ function transactionView(database, isActive, rule) {
       const database = activeDatabase();
       rule.usesStoredState();
       return await readStreamHead(database, stream);
+    },
+    async appendAfter(stream, produce) {
+      return await appendAfterWork(activeDatabase, stream, produce, rule);
+    },
+    async scanPage(collection, options = {}) {
+      const database = activeDatabase();
+      rule.usesStoredState();
+      return await scanRecordPage(database, collection, options);
     },
   });
 }

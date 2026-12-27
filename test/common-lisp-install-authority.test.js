@@ -162,6 +162,7 @@ async function attempt(runtime, grants, call) {
     put: counted(tx, 'put'),
     append: counted(tx, 'append'),
     appendAtRevision: counted(tx, 'appendAtRevision'),
+    appendAfter: counted(tx, 'appendAfter'),
   }));
   try {
     const outcome = await outcomeOf(call(caller.require));

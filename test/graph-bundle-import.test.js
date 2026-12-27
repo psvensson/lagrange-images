@@ -429,10 +429,11 @@ test('20. Atomic failure: injected backend failure through createRecords -> no p
       const wrapped = {
         ...candidate,
         put: candidate.put.bind(candidate),
-        append: async (stream, event) => {
+        // An unguarded batch stores each event through the operation that takes the head.
+        appendAfter: async (stream, produce) => {
           appends += 1;
           if (appends === 3 && !injected) { injected = true; throw new Error('injected mid-import failure'); }
-          return candidate.append(stream, event);
+          return candidate.appendAfter(stream, produce);
         },
       };
       return work(wrapped);
