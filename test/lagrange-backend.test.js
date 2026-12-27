@@ -895,3 +895,62 @@ test('the SQL adapter refuses an append whose head read answered without rows', 
     await backend.stop();
   }
 });
+
+// Bead lagrange-images-octh. The answer to a head statement that was already executed arrives
+// only after the transaction has ended. Tells apart: an append that then starts its work, in
+// code of the caller's, after the rollback. Both paths: a new stream (the head INSERT) and an
+// existing one (the SELECT after the UPDATE).
+test('the SQL adapter does not start the work of an append once its transaction has ended', async () => {
+  for (const seeded of [false, true]) {
+    const sqlite = createSqliteApplicationRuntime();
+    let armed = false;
+    let entered;
+    let release;
+    const reached = new Promise((resolve) => { entered = resolve; });
+    const held = new Promise((resolve) => { release = resolve; });
+    const delayed = seeded ? /^SELECT revision FROM lagrange_images_stream_heads/ : /^INSERT INTO lagrange_images_stream_heads/;
+    const runtime = {
+      ...sqlite,
+      openApplicationDatabase(...args) {
+        const database = sqlite.openApplicationDatabase(...args);
+        return Object.freeze({
+          ...database,
+          transaction: (work) => database.transaction((session) => work(Object.freeze({
+            query: async (sql, params) => {
+              const result = await session.query(sql, params);
+              if (armed && delayed.test(sql)) {
+                entered();
+                await held;
+              }
+              return result;
+            },
+          }))),
+        });
+      },
+    };
+    const backend = new LagrangeBackend({runtime});
+    await backend.start();
+    try {
+      if (seeded) await backend.append('late', {type: 'seed'});
+      const before = [await backend.streamHead('late'), await backend.readStream('late')];
+      let produced = 0;
+      let pending = null;
+      armed = true;
+      const outcome = await backend.transaction(async (transaction) => {
+        pending = transaction.appendAfter('late', async () => { produced += 1; return {type: 'late'}; });
+        pending.catch(() => {});
+        await reached;
+        return 'returned';
+      }).then((value) => value, (error) => error);
+      armed = false;
+      assert.ok(outcome instanceof BackendContractError, `seeded ${seeded}: got ${outcome?.name ?? outcome}: ${outcome?.message}`);
+      release();
+      const late = await pending.then(() => null, (error) => error);
+      assert.match(String(late?.message), /no longer active/, `seeded ${seeded}`);
+      assert.equal(produced, 0, `seeded ${seeded}: the work ran after the transaction had ended`);
+      assert.deepEqual([await backend.streamHead('late'), await backend.readStream('late')], before, `seeded ${seeded}`);
+    } finally {
+      await backend.stop();
+    }
+  }
+});

@@ -88,7 +88,13 @@ const PUBLICATION_NON_COMMIT_SETTLEMENT = Object.freeze({
 // stored before it; other streams and records are used freely; and the stream accepts no other
 // append, of any kind, from `produce` itself, from a call issued beside it, or through a handle
 // kept from elsewhere. Such a call is refused with `BackendContractError`, and the refusal is
-// final: the transaction cannot commit, whatever its work makes of it.
+// final: the transaction cannot commit, whatever its work makes of it. The stream stays taken
+// until the event is STORED, so also while the event `produce` answered is encoded. `produce`
+// is not started once the transaction has ended.
+//
+// Not promised: when an event or a value handed to an operation is copied. A caller that changes
+// one after issuing the operation and before it settles gets what the backend happens to do.
+// Whether a copy at the call is promised is an open decision (proposed ADR 0119).
 //
 // A stream's head and its events are a pair for EVERY append operation (`append`,
 // `appendAtRevision`, `appendAfter`): after a transaction, the head is the revision of the last

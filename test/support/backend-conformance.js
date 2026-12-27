@@ -173,6 +173,17 @@ function registerBackendConformanceTests({
     return events.map(({revision, ...event}) => event);
   };
   const refusedAsHeld = (error) => error?.name === 'BackendContractError' && /next revision of stream \S+ is taken/.test(error.message);
+  // What a call was rejected with, or null; and an error that says so when it has not settled in
+  // time. A call to a held stream must be REFUSED, not left waiting behind the append that holds
+  // it: without the bound, a backend that queues it would hang the test and not fail it.
+  const SETTLE_MS = 2_000;
+  const settled = (promise, label) => {
+    let timer;
+    return Promise.race([
+      promise.then(() => null, (error) => error),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(new Error(`${label} did not settle within ${SETTLE_MS} ms`)), SETTLE_MS); }),
+    ]).finally(() => clearTimeout(timer));
+  };
 
   test(`${name} backend stores no head without its event when an append fails and the work goes on`, async () => {
     await withBackend(createBackend, async (backend) => {
@@ -206,7 +217,7 @@ function registerBackendConformanceTests({
           const outcome = await backend.transaction(async (transaction) => {
             await transaction.put('things', 'kept-out', {value: 1}, {expectedVersion: 0});
             return await transaction.appendAfter('events', async () => {
-              nested = await reenter(transaction).then(() => null, (error) => error);
+              nested = await settled(reenter(transaction), `the nested ${label}`);
               if (!swallow) throw nested;
               // The work catches the refusal and answers a valid event.
               return {type: 'outer'};
@@ -219,6 +230,27 @@ function registerBackendConformanceTests({
         });
       }
     }
+  });
+
+  // Bead lagrange-images-octh. The stream stays held until the event is STORED, so through its
+  // encoding too. Tells apart: a backend that lets go of the stream once the work has answered,
+  // so that an append issued while the event is encoded is stored before it.
+  test(`${name} backend holds the stream while the event of its work is encoded and stored`, async () => {
+    await withBackend(createBackend, async (backend) => {
+      await backend.append('events', {type: 'first'});
+      let nested = null;
+      const outcome = await backend.transaction((transaction) => transaction.appendAfter('events', async () => ({
+        // Read when the event is encoded, after the work has answered.
+        get type() {
+          nested ??= settled(transaction.append('events', {type: 'inner'}), 'the append issued while encoding');
+          return 'outer';
+        },
+      }))).then(() => null, (error) => error);
+      assert.ok(nested, 'the event was not encoded');
+      assert.ok(refusedAsHeld(await nested), `the append issued while encoding got ${(await nested)?.name}: ${(await nested)?.message}`);
+      assert.ok(refusedAsHeld(outcome), `the transaction got ${outcome?.name}: ${outcome?.message}`);
+      assert.deepEqual(await whole(backend, 'events'), [{type: 'first'}]);
+    });
   });
 
   test(`${name} backend lets the work of an append use other streams, and shows it the head as taken`, async () => {
@@ -274,7 +306,7 @@ function registerBackendConformanceTests({
         const held = new Promise((resolve) => { release = resolve; });
         const outcome = await backend.transaction(async (transaction) => {
           const first = transaction.appendAfter('events', async () => { await held; return {n: 7}; });
-          const refused = await second(transaction).then(() => null, (error) => error);
+          const refused = await settled(second(transaction), 'the second call');
           release();
           await first;
           return refused;

@@ -175,14 +175,15 @@ function transactionView(state, isActive, open) {
       issued(stream);
       open.held.add(stream);
       open.revisions += 1;
-      let event;
+      // The stream stays held until the event is stored, so through its encoding too.
+      let stored;
       try {
-        event = await produce();
+        const event = await produce();
         active();
+        stored = appendTo(state, stream, event);
       } finally {
         open.held.delete(stream);
       }
-      const stored = appendTo(state, stream, event);
       open.revisions -= 1;
       return stored;
     },

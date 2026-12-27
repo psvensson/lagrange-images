@@ -380,6 +380,9 @@ async function appendAfterWork(activeDatabase, route, produce, rule) {
       [route.id, revision],
     );
   }
+  // The work is the caller's code. It is not started once the transaction has ended: the answer
+  // to a head statement can arrive after a rollback (bead lagrange-images-octh).
+  activeDatabase();
   const payload = encodePayload(await produce(), 'revision');
   await activeDatabase().query(
     `INSERT INTO ${LAGRANGE_IMAGE_TABLES.events} (id, stream_id, revision, payload) VALUES (?, ?, ?, ?)`,

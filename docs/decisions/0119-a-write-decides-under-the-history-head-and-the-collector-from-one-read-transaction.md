@@ -36,6 +36,27 @@ Reviewed inputs: Images main `5aa54f0`, PR #438 at `32b35f7`, the diagnostic sou
   still unbounded is listed in decision 5, "Bounds".
 - *Upstream*: see "What is asked of Core".
 
+**The review of `bddbe7b`** (2026-12-27; beads `lagrange-images-octh`, `lagrange-images-nfhh`):
+
+- *The work of an append could start after its transaction had ended* (SQL adapter, when the
+  answer to an executed head statement arrived after a rollback). Nothing was stored, but code
+  of the caller's ran. Repaired: the transaction is checked to be active immediately before
+  `produce` is invoked.
+- *The mock let go of the stream before the event was stored*, so an append issued while the
+  event was encoded was stored before it. Repaired: both backends hold the stream until the
+  event is stored. Decision 1.
+- *Mutation evidence.* The mutant in which the adapter accepts an append to a held stream ended
+  in an unsettled promise and cancelled tests, which is not an explicit kill. The tests now
+  bound the nested call, and that mutant fails them explicitly.
+- *A pinned frontier is walked from today's root* (bead `nfhh`). This predates this ADR and
+  PR #438 and is repaired as its own change, not here.
+- *Open decision, for the owner of the backend contract:* whether an event or a value is copied
+  when the operation is issued. After one awaited append, an event changed between issuing a
+  second append and awaiting it is stored as issued on the mock and as changed on the SQL
+  adapter; the difference predates this ADR. Nothing is promised until that is decided. The
+  proposal is to promise the copy at the call on both backends, since a caller cannot otherwise
+  know what is stored. Bead `lagrange-images-dwbx`.
+
 ## Scope
 
 One Image on one Images backend with a fixed topology. Core may distribute or split the tables
@@ -106,6 +127,8 @@ behave alike:
   issued beside it, not through a transaction handle kept from elsewhere. The call is refused
   (`BackendContractError`) and the refusal is final: the transaction cannot commit, whatever its
   work makes of it. A handle used after its transaction ended does nothing.
+- the stream stays taken until the event is stored, so also while the event `produce` answered
+  is encoded; and `produce` is not started once the transaction has ended.
 
 **Head and event are a pair for every append operation**, not only this one. After a
 transaction, a stream's head is the revision of its last event and its revisions are 1 to head.
