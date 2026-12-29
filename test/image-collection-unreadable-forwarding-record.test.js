@@ -45,7 +45,7 @@ async function withSpreadImage(create, body) {
     await placement.relocateObject({ref: ref('u'), fromNode: 'home', toNode: 'peer'});
     // A second service on the home backend that was given no peers: it cannot reach `u`.
     const alone = new ImageService({backend: homeBackend});
-    await body({home, alone});
+    await body({home, peer, alone, homeBackend});
   } finally {
     await homeBackend.stop();
     await peerBackend.stop();
@@ -87,6 +87,45 @@ for (const [backendName, create] of BACKENDS) {
       });
     });
   }
+
+  // Having a peer is not reaching the record. Tells apart: a refusal only where no peer is
+  // registered.
+  test(`ftav ${backendName}: a plan is refused where the registered peer is not the one that holds the record`, async () => {
+    await withSpreadImage(create, async ({home, homeBackend}) => {
+      const otherBackend = create();
+      await otherBackend.start();
+      try {
+        const misled = new ImageService({backend: homeBackend});
+        misled.locator.registerPeer('other', otherBackend);
+        const before = await home.frontier(IMAGE);
+        const outcome = await settle(planImageGarbageCollection({images: misled, imageId: IMAGE}));
+        await assertUntouched(home, before);
+        assert.equal(outcome.ok, false, said(outcome));
+        assert.equal(outcome.error?.message, UNREADABLE.message);
+      } finally {
+        await otherBackend.stop();
+      }
+    });
+  });
+
+  test(`ftav ${backendName}: a plan is refused where the record was swept at the peer and its forwarding record is left`, async () => {
+    await withSpreadImage(create, async ({home, peer}) => {
+      await peer.sweepRecords(IMAGE, ['u']);
+      const outcome = await settle(planImageGarbageCollection({images: home, imageId: IMAGE}));
+      assert.equal(outcome.ok, false, said(outcome));
+      assert.equal(outcome.error?.message, UNREADABLE.message);
+      assert.notEqual(await home.getShape(IMAGE, 's2'), null);
+    });
+  });
+
+  // Control: only a caller that asks for the whole Image is refused.
+  // Tells apart: a listRecords that always refuses.
+  test(`ftav control ${backendName}: listRecords without the option leaves the unreachable record out`, async () => {
+    await withSpreadImage(create, async ({alone}) => {
+      assert.deepEqual((await alone.listRecords(IMAGE)).map(({id}) => id).sort(), ['g', 'r0', 's2', 'shape']);
+      await assert.rejects(alone.listRecords(IMAGE, {whole: true}), {name: UNREADABLE.name, message: UNREADABLE.message});
+    });
+  });
 
   // Control, which holds without the repair: the service that reaches the peer reads `u` there,
   // so its plan keeps `s2` and finds only `g`.

@@ -648,9 +648,9 @@ async function planCollection({
 
   const currentFrontier = await images.frontier(imageId);
   const image = await images.getImage(imageId);
-  // A plan decides what nothing names, so it reads the Image whole or not at all: a record that
-  // lives on a node this service cannot reach would otherwise be missing from the plan, and what
-  // only it names would be swept.
+  // A plan decides what nothing names, so a forwarding record that leads to no live record
+  // refuses it: the record behind it would otherwise be missing from the plan, and what only it
+  // names would be swept. A record on a peer with no forwarding record here is not detected.
   const currentRecords = await images.listRecords(imageId, {whole: true});
   const currentIndex = buildImageGraphIndex(currentRecords, {imageId});
 
