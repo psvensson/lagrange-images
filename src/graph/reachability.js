@@ -616,8 +616,8 @@ function computeReachableImageClosure({
 // of states, whether or not anything would be removed (proposed ADR 0116, step S1). That holds for
 // one Image on one backend: a write to a record that lives on a peer moves the peer's head, not
 // this one, so a dry run or an empty plan of an Image with peer topology is not covered. A
-// removal is refused by the publication where a peer is registered; a service that opens such an
-// Image with no peer registered is not recognized (bead lagrange-images-ftav).
+// removal is refused by the publication where a peer is registered, and any plan is refused where
+// a forwarding record leads to no live record (bead lagrange-images-ftav).
 async function planCollection({
   images,
   imageId,
@@ -648,7 +648,10 @@ async function planCollection({
 
   const currentFrontier = await images.frontier(imageId);
   const image = await images.getImage(imageId);
-  const currentRecords = await images.listRecords(imageId);
+  // A plan decides what nothing names, so a forwarding record that leads to no live record
+  // refuses it: the record behind it would otherwise be missing from the plan, and what only it
+  // names would be swept. A record on a peer with no forwarding record here is not detected.
+  const currentRecords = await images.listRecords(imageId, {whole: true});
   const currentIndex = buildImageGraphIndex(currentRecords, {imageId});
 
   const rawFronts = pinnedFrontiers.map((f) =>
