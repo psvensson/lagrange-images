@@ -1,7 +1,7 @@
 import {StreamRevisionConflictError} from '../backend/backend-contract.js';
 import {history} from '../image/storage-layout.js';
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
-import {reconstructImageRecordsAtFrontier} from './diff.js';
+import {reconstructImageStateAtFrontier} from './diff.js';
 import {referencesOfRecord} from './references.js';
 import {isObjectRef} from '../value/scalars.js';
 
@@ -613,7 +613,11 @@ function computeReachableImageClosure({
 // the records with their branch heads, the history of each pinned frontier) and again after the
 // last of them. A head that moved in between means some read saw a later state than the frontier
 // the plan is labelled with, so that plan is refused as stale: no report is built from a mixture
-// of states, whether or not anything would be removed (proposed ADR 0116, step S1).
+// of states, whether or not anything would be removed (proposed ADR 0116, step S1). That holds for
+// one Image on one backend: a write to a record that lives on a peer moves the peer's head, not
+// this one, so a dry run or an empty plan of an Image with peer topology is not covered. A
+// removal is refused by the publication where a peer is registered; a service that opens such an
+// Image with no peer registered is not recognized (bead lagrange-images-ftav).
 async function planCollection({
   images,
   imageId,
@@ -664,16 +668,16 @@ async function planCollection({
   const sortedPinnedFrontiers = [...new Set(rawFronts)].sort((a, b) => a - b);
   const pinnedFrontierIdSet = new Set();
 
+  // A pinned frontier keeps what was reachable AT that frontier, so its walk starts from the root
+  // the Image named then (ADR 0071 Q2), which the history owner derives in the same fold as the
+  // records. Today's root is the root of today's walk only: after a root change it says nothing
+  // about what an earlier frontier reached (bead lagrange-images-nfhh).
   for (const frontier of sortedPinnedFrontiers) {
-    const historicalSnapshot = await reconstructImageRecordsAtFrontier({
-      images,
-      imageId,
-      frontier,
-    });
+    const historical = await reconstructImageStateAtFrontier({images, imageId, frontier});
     const historicalClosure = computeReachableImageClosure({
-      records: Array.isArray(historicalSnapshot) ? historicalSnapshot : historicalSnapshot.records,
+      records: historical.records,
       imageId,
-      imageRootObjectId: image.rootObjectId ?? null,
+      imageRootObjectId: historical.rootObjectId,
       roots,
       includeDefaultRoots,
       preserveSystemShapes,

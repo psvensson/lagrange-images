@@ -79,8 +79,9 @@ for (const [backendName, create] of BACKENDS) {
     });
   });
 
-  // The collector sweeps what its plan chose, at the version it reads inside its transaction, so it
-  // sweeps a change it never saw. A change to o alone can make o reachable: metadata
+  // Before step S1 of proposed ADR 0116 the collector swept what its plan chose at the version it
+  // read inside its transaction, so it swept a change it never saw; now it publishes at its plan's
+  // frontier and versions. A change to o alone can make o reachable: metadata
   // {project: 'working-state'} makes an Object a root (src/graph/reachability.js:127-136).
   const collect = (images) => () => collectUnreachableImageRecords({images, imageId: IMAGE});
   const makeRoot = async (images) => {
