@@ -27,7 +27,8 @@ import {createSqliteApplicationRuntime} from './support/sqlite-application-runti
 //     is held until the frontier is compared, so a stale request is refused as stale; inside the
 //     one transaction, a change to the first victim meets the first put before any other change
 //     meets the first conditional append, and each conflict keeps its own identity.
-//  O  The collector's read order: a change committed during planning, after any one of its reads.
+//  O  The collector's read order: a change committed during planning, after any one of its reads,
+//     and after the last of them, before the collector publishes.
 //  C  The collector at its transaction (C1); a branch pin (C2); controls for no-op and dry run in
 //     sequence (C3, C4); the committed frontier apart from V1's observation (C5); and a dry run or
 //     an empty plan while the head moves (C6, C7).
@@ -179,8 +180,8 @@ for (const [backendName, create] of BACKENDS) {
 
   // P1: a collection plan, then setRoot to `a`, which the plan found unreachable. Published as it
   // stands, at the plan's frontier and at the versions read with it, the stale plan must be
-  // refused as stale. The publication refuses it as a request to sweep the root instead, because
-  // that check (graph-image-service.js:574) precedes the frontier comparison (:672).
+  // refused as stale. Tells apart: a publication that judges the root before it compares the
+  // frontier, and so refuses this as a request to sweep the root (main before step S1).
   test(`P1 ${backendName}: a stale collection plan published at its frontier is refused as stale, before any transaction`, async () => {
     await withImage(create, async ({backend, images, version}) => {
       const plan = await planImageGarbageCollection({images, imageId: IMAGE});
@@ -264,14 +265,16 @@ for (const [backendName, create] of BACKENDS) {
   // listRecords()" have no place left to happen. What a capture does when its own reads disagree
   // is in test/image-collection-capture.test.js. Each case here lets the collection go on after
   // the capture only once another writer has committed a change through the original service: the
-  // root moved to `a`, or an edge from the root to `a`.
+  // root moved to `a`, or an edge from the root to `a`. The capture is also the plan's LAST read,
+  // so these tell apart a collector that reads the frontier again after planning and publishes
+  // there: it would sweep `a` while the root names it.
   // The assertions are in order of what they establish:
-  //  - nothing dangles: safety, which the current code breaks only where no later read of the
-  //    plan sees the change (an edge after listRecords());
+  //  - nothing dangles: safety, which the collector before step S1 broke only where no later read
+  //    of the plan saw the change (an edge after listRecords());
   //  - the collection is refused as stale, at the frontier read before the change, removes
   //    nothing and runs no transaction: what step S1 must give for a change after ANY read, since
-  //    it reads the frontier before all of them. Today a moved root is refused only by
-  //    sweepRecords' root check, as a TypeError, and a change a later read saw is collected
+  //    it reads the frontier before all of them. Before it, a moved root was refused only by
+  //    sweepRecords' root check, as a TypeError, and a change a later read saw was collected
   //    around, which is safe.
   const PLAN_READS = ['captureImageState'];
   for (const read of PLAN_READS) {
@@ -297,9 +300,9 @@ for (const [backendName, create] of BACKENDS) {
     }
   }
 
-  // C1: the collector at its transaction's entry. Same classification as P4 and P5. Today
-  // sweepRecords reads each victim inside its transaction, so it tombstones a changed `a` at its
-  // new version, and it checked the root before.
+  // C1: the collector at its transaction's entry. Same classification as P4 and P5. Before step
+  // S1, sweepRecords read each victim inside its transaction, so it tombstoned a changed `a` at
+  // its new version, and it had checked the root before.
   for (const [changeName, {change, events, refusal}] of Object.entries(PAST_PREFLIGHT)) {
     test(`C1 ${backendName}: collectUnreachableImageRecords, with ${changeName} committed at its transaction's entry`, async () => {
       await withImage(create, async (context) => {
@@ -450,7 +453,7 @@ for (const [backendName, create] of BACKENDS) {
 }
 
 // A view of the service that, after the first call of `read` has answered, runs `meanwhile` once
-// before planning goes on. `result()` answers what `meanwhile` returned, or null if it never ran.
+// before its caller goes on. `result()` answers what `meanwhile` returned, or null if it never ran.
 async function pausedAfter(images, read, meanwhile) {
   let result = null;
   const view = new Proxy(images, {
