@@ -674,3 +674,23 @@ evidence is in `~/.cache/lagrange-images/research/adr0116-baseline-1e518fd-20261
 - A collection that has something to remove now refuses an Image with peer topology, as the
   publication does. Collecting such an Image is not pursued for now (D3).
 - Core's handling of overlap, and read completeness on Core, are as bounded above.
+
+### After the merge with main (2026-12-29)
+
+The results above are of the candidate over `5aa54f0`. The branch has since merged main `231b673`
+(#444 and #445: a pinned frontier is walked from the root the Image named then, and an incomplete
+history is refused). At that merge, `35b0bc4`, all six exact-head CI checks passed, the ordinary
+suite and the real lane among them.
+
+**A gap in the falsifiers, closed.** No case told the plan's frontier from one read again after
+planning: every O, C2, C6 and C7 case paused before the plan's last head read, and every C1 case
+after the collector had asked for its publication. A collector that reads the frontier again and
+publishes there sweeps a record that a writer in between made reachable, which is the defect S1
+repairs. Two O cases on each backend now commit the change after the plan's LAST read.
+
+| Mutation | Cases that go red | Other changes |
+|---|---|---|
+| The collector publishes at a frontier read again after planning | the two O cases after the plan's last read, on both backends | none (145 of 149 green, none cancelled; 149 of 149 without the mutation) |
+
+**Still not established.** The real lane covers overlapping publications; it does not run the
+collector, so S1's own proof on the real lane is still owed.
