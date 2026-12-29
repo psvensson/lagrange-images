@@ -190,9 +190,10 @@ for (const phase of [1, 2]) {
           const transaction = backend.transaction.bind(backend);
           backend.transaction = async (work) => await transaction(async (tx) => {
             let appends = 0;
-            return await work({...tx, append: async (...args) => {
+            // An unguarded batch stores each event through the operation that takes the head.
+            return await work({...tx, appendAfter: async (...args) => {
               if (++appends === 2) throw original;
-              return await tx.append(...args);
+              return await tx.appendAfter(...args);
             }});
           });
           try { return await images.createRecords(id, inputs); }

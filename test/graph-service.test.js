@@ -114,7 +114,8 @@ test('graph service rolls state back when its history append fails', async () =>
       return await super.transaction(async (transaction) => {
         return await work(Object.freeze({
           ...transaction,
-          async append() {
+          // The service stores its history event through the one operation that takes the head.
+          async appendAfter() {
             throw new Error('history unavailable');
           },
         }));

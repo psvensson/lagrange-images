@@ -419,9 +419,10 @@ test('14. Import publication failure -> no installation, no partial target graph
       const wrapped = {
         ...candidate,
         put: candidate.put.bind(candidate),
-        append: async (stream, event) => {
+        // An unguarded batch stores each event through the operation that takes the head.
+        appendAfter: async (stream, produce) => {
           if (!injected) { injected = true; throw new Error('injected install publication failure'); }
-          return candidate.append(stream, event);
+          return candidate.appendAfter(stream, produce);
         },
       };
       return work(wrapped);

@@ -1,4 +1,4 @@
-import {VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
+import {BackendContractError, VersionConflictError, StreamRevisionConflictError, assertAppendRevision} from './backend-contract.js';
 
 // Stored state is JSON text, exactly as the durable Lagrange adapter keeps it (`encodePayload` /
 // `storedRecord` in lagrange-backend.js): a record is `{version, text}` and an event is
@@ -78,6 +78,21 @@ function scanFrom(state, collection, {prefix = ''} = {}) {
     .map(([key, entry]) => ({key, value: decodeRecord(entry)}));
 }
 
+// One page of a collection in the mock's storage order, which is its key order by code unit. The
+// cursor is the last key the page read.
+function scanPageFrom(state, collection, {after = null, limit} = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('scanPage limit must be a positive safe integer');
+  if (after !== null && typeof after !== 'string') throw new TypeError('scanPage cursor must be one this backend answered');
+  const keys = [...(state.collections.get(collection)?.keys() ?? [])]
+    .filter((key) => after === null || key > after)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const page = keys.slice(0, limit);
+  return {
+    entries: page.map((key) => ({key, value: getFrom(state, collection, key)})),
+    next: keys.length > limit ? page[page.length - 1] : null,
+  };
+}
+
 function appendTo(state, stream, event, expectedRevision = undefined) {
   const text = encodeRecord(event, 'revision');
   let events = state.streams.get(stream);
@@ -95,9 +110,12 @@ function appendTo(state, stream, event, expectedRevision = undefined) {
   return decodeEvent(stored);
 }
 
-function readStreamFrom(state, stream, {afterRevision = 0} = {}) {
-  const events = state.streams.get(stream) ?? [];
-  return events.filter((entry) => entry.revision > afterRevision).map(decodeEvent);
+function readStreamFrom(state, stream, {afterRevision = 0, limit = undefined} = {}) {
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new RangeError('readStream limit must be a positive safe integer');
+  }
+  const events = (state.streams.get(stream) ?? []).filter((entry) => entry.revision > afterRevision);
+  return (limit === undefined ? events : events.slice(0, limit)).map(decodeEvent);
 }
 
 // The current committed head revision of a stream: the last appended event's
@@ -108,9 +126,20 @@ function streamHeadFrom(state, stream) {
   return events.length === 0 ? 0 : events[events.length - 1].revision;
 }
 
-function transactionView(state, isActive) {
+function transactionView(state, isActive, open) {
   const active = () => {
     if (!isActive()) throw new TypeError('backend transaction is no longer active');
+  };
+  // A stream whose next revision `appendAfter` holds accepts no other append until the event of
+  // that revision is stored (backend contract). The refusal is final for the transaction.
+  const issued = (stream) => {
+    active();
+    if (open.held.has(stream)) {
+      open.refusal ??= new BackendContractError(
+        `the next revision of stream ${stream} is taken: nothing else is appended to it until its event is stored`,
+      );
+      throw open.refusal;
+    }
   };
 
   return Object.freeze({
@@ -127,12 +156,36 @@ function transactionView(state, isActive) {
       return scanFrom(state, collection, options);
     },
     async append(stream, event) {
-      active();
+      issued(stream);
       return appendTo(state, stream, event);
     },
     async appendAtRevision(stream, expectedRevision, event) {
+      const stated = assertAppendRevision(expectedRevision);
+      issued(stream);
+      return appendTo(state, stream, event, stated);
+    },
+    // The mock's form of "take the next revision, do the work, store the event" (backend
+    // contract). Its transactions run one at a time, so no other transaction can come between the
+    // head and the work; what it keeps of the operation is what the caller sees: the head reads
+    // as taken while the work runs, the stream accepts no other append meanwhile, and a
+    // transaction in which the work failed cannot commit.
+    async appendAfter(stream, produce) {
       active();
-      return appendTo(state, stream, event, assertAppendRevision(expectedRevision));
+      if (typeof produce !== 'function') throw new TypeError('appendAfter requires the work that answers the event');
+      issued(stream);
+      open.held.add(stream);
+      open.revisions += 1;
+      // The stream stays held until the event is stored, so through its encoding too.
+      let stored;
+      try {
+        const event = await produce();
+        active();
+        stored = appendTo(state, stream, event);
+      } finally {
+        open.held.delete(stream);
+      }
+      open.revisions -= 1;
+      return stored;
     },
     async readStream(stream, options = {}) {
       active();
@@ -140,7 +193,11 @@ function transactionView(state, isActive) {
     },
     async streamHead(stream) {
       active();
-      return streamHeadFrom(state, stream);
+      return streamHeadFrom(state, stream) + (open.held.has(stream) ? 1 : 0);
+    },
+    async scanPage(collection, options = {}) {
+      active();
+      return scanPageFrom(state, collection, options);
     },
   });
 }
@@ -217,10 +274,21 @@ class MockBackend {
         streams: copyStreams(this.streams),
       };
       let active = true;
-      const transaction = transactionView(draft, () => active);
+      const open = {revisions: 0, held: new Set(), refusal: null};
+      const transaction = transactionView(draft, () => active, open);
 
       try {
-        const result = await work(transaction);
+        let result;
+        try {
+          result = await work(transaction);
+        } catch (error) {
+          // A refusal that is final for the transaction is its answer, whatever the work threw.
+          throw open.refusal ?? error;
+        }
+        if (open.refusal) throw open.refusal;
+        if (open.revisions > 0) {
+          throw new BackendContractError('a stream revision was taken and its event was not stored');
+        }
         this.collections = draft.collections;
         this.streams = draft.streams;
         return result;

@@ -790,3 +790,85 @@ test('a call does not start an attempt on a backend that has begun to stop', asy
   release();
   await stopped;
 });
+
+// Proposed ADR 0119, bead lagrange-images-78l3. A commit under the history head takes its revision
+// from stored state and states none, so ADR 0105 is unchanged by it: it is never run again, by
+// the adapter or by anyone else, whatever Core says of the abort. `createRecordsAtFrontier` stays
+// the one operation that qualifies.
+test('a write under the history head is not run again after an abort Core calls retry-safe', async () => {
+  for (const [label, step] of Object.entries({
+    ...RETRY_SAFE_ABORTS,
+    'a partition split at the first statement': {at: 'statement', code: 'STALE_PARTITION_EPOCH'},
+    'an abort at commit': {at: 'commit'},
+  })) {
+    await started([], {}, async ({backend, script, log}) => {
+      const {images, imageId, numbered} = await creationFixture(backend);
+      const writes = {
+        putObject: () => images.putObject(imageId, numbered('new', 1)),
+        setRoot: () => images.setRoot(imageId, 'kept'),
+        putObjects: () => images.putObjects(imageId, [numbered('p1', 1), numbered('p2', 2)]),
+        createRecords: () => images.createRecords(imageId, [numbered('c1', 1)]),
+        sweepRecords: () => images.sweepRecords(imageId, ['kept']),
+      };
+      for (const [name, write] of Object.entries(writes)) {
+        const before = {callbacks: log.callbacks, attempts: log.attempts, head: await images.frontier(imageId)};
+        script(step);
+        const error = await rejection(write());
+        assert.equal(error, log.rejections.at(-1), `${label}, ${name}: Core's rejection is surfaced unchanged`);
+        assert.notEqual(backend.nonCommitSettlement(error), null, `${label}, ${name}: Core confirms that nothing was committed`);
+        assert.deepEqual([log.attempts - before.attempts, log.callbacks - before.callbacks], [1, step.at === 'begin' ? 0 : 1], `${label}, ${name}: one attempt`);
+        assert.deepEqual(log.waits, [], `${label}, ${name}: no wait for a re-run`);
+        assert.equal(await images.frontier(imageId), before.head, `${label}, ${name}: the head did not move`);
+      }
+      assert.equal(backend.transactionRetryStats().reruns, 0);
+    });
+  }
+});
+
+test('taking the head ends the permission to run again, even for a caller that declared its preconditions', async () => {
+  await started([{at: 'commit'}], {}, async ({backend, log}) => {
+    let runs = 0;
+    const error = await rejection(declared(backend, async (tx) => {
+      runs += 1;
+      await tx.put('things', 'one', {value: 1}, {expectedVersion: 0});
+      await tx.appendAfter('events', async () => ({type: 'thing.created'}));
+    }));
+    assert.equal(error, log.rejections[0]);
+    assert.deepEqual([runs, log.attempts], [1, 1]);
+    assert.equal(await backend.streamHead('events'), 0);
+  });
+});
+
+// The refusal of a check made under the head is thrown inside the transaction, and Core's session
+// wraps what a callback throws (PR #442 measured QUERY_FAILED). It is the caller's answer only
+// where Core settled a completed rollback; otherwise Core's rejection stands with what it says of
+// the outcome. Nothing is unwrapped for a failed statement.
+test('a refusal under the head is answered as itself only where Core settled a completed rollback', async () => {
+  const cases = {
+    'a completed rollback': [null, true],
+    'an abort whose cleanup is pending': [{transactionSettlement: CORE_SETTLEMENT.ABORT_DECIDED_CLEANUP_PENDING}, false],
+    'an outcome Core could not settle': [
+      {transactionOutcome: CORE_OUTCOME.UNKNOWN, transactionSettlement: CORE_SETTLEMENT.UNRESOLVED, storageRetrySafe: false}, false,
+    ],
+  };
+  for (const [label, [fields, answersRefusal]] of Object.entries(cases)) {
+    await started([], {}, async ({backend, script, hooks, log}) => {
+      const {images, imageId} = await creationFixture(backend);
+      await images.putShape(imageId, {id: 'unused', slots: [{id: 'n', name: 'n'}]});
+      // The Shape is swept after the write's own check and before its transaction's first statement.
+      if (fields) script({at: 'rollback', fields});
+      hooks.onAttempt = () => images.sweepRecords(imageId, ['unused']);
+      const error = await rejection(images.putObject(imageId, {
+        id: 'late', shape: objectRef(imageId, 'unused'), slots: {n: integerValue(1)},
+      }));
+      if (answersRefusal) {
+        assert.ok(error instanceof TypeError && /shape not found/.test(error.message), `${label}: got ${error?.name}: ${error?.message}`);
+      } else {
+        assert.equal(error, log.rejections.at(-1), `${label}: Core's rejection stands`);
+        assert.notEqual(backend.nonCommitSettlement(error), PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK, label);
+      }
+      assert.equal(await images.getObject(imageId, 'late'), null, label);
+      assert.equal(backend.transactionRetryStats().reruns, 0, label);
+    });
+  }
+});

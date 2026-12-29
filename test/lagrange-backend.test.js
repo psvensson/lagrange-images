@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BackendContractError,
   LAGRANGE_IMAGE_TABLES,
   LagrangeBackend,
   PUBLICATION_NON_COMMIT_SETTLEMENT,
@@ -745,5 +746,211 @@ test('SQL adapter binds nonCommitSettlement and confirmsNoCommit strictly to err
   } finally {
     await backendA.stop();
     await backendB.stop();
+  }
+});
+
+// Bead lagrange-images-101a. The adapter's own statements: once the head row of a stream was
+// changed, the transaction can commit only with the event of that revision stored. Tells apart:
+// the ordinary append, which changed the head and then failed without the transaction knowing.
+test('the SQL adapter commits no head whose event statement failed, whatever the work makes of the failure', async () => {
+  const appends = {
+    append: (transaction) => transaction.append('events', {type: 'lost'}),
+    appendAtRevision: (transaction) => transaction.appendAtRevision('events', 1, {type: 'lost'}),
+    appendAfter: (transaction) => transaction.appendAfter('events', async () => ({type: 'lost'})),
+  };
+  for (const [name, append] of Object.entries(appends)) {
+    const sqlite = createSqliteApplicationRuntime();
+    let failEvent = false;
+    const runtime = {
+      ...sqlite,
+      openApplicationDatabase(...args) {
+        const database = sqlite.openApplicationDatabase(...args);
+        return Object.freeze({
+          ...database,
+          transaction: (work) => database.transaction((session) => work(Object.freeze({
+            query: async (sql, params) => {
+              if (failEvent && /^INSERT INTO lagrange_images_events /.test(sql)) {
+                failEvent = false;
+                throw new Error('the event statement failed');
+              }
+              return await session.query(sql, params);
+            },
+          }))),
+        });
+      },
+    };
+    const backend = new LagrangeBackend({runtime});
+    await backend.start();
+    try {
+      await backend.append('events', {type: 'first'});
+      failEvent = true;
+      const outcome = await backend.transaction(async (transaction) => {
+        await append(transaction).catch(() => {});
+        // The work goes on and stores a valid event.
+        await transaction.append('events', {type: 'after'});
+        return 'returned';
+      }).then(() => null, (error) => error);
+      assert.ok(outcome instanceof BackendContractError, `${name}: got ${outcome?.name}: ${outcome?.message}`);
+      assert.match(outcome.message, /revision was taken and its event was not stored/, name);
+      assert.deepEqual(await backend.readStream('events'), [{type: 'first', revision: 1}], name);
+      assert.equal(await backend.streamHead('events'), 1, name);
+    } finally {
+      await backend.stop();
+    }
+  }
+});
+
+// The work of a transaction awaits what it issued. Here the append has issued only its read of
+// the head when the work returns, so no revision is taken yet: what refuses the commit is that an
+// append is unfinished. Tells apart: a commit that goes through and drops the append silently.
+test('the SQL adapter commits nothing when its work returns while an append is unfinished', async () => {
+  for (const issue of [
+    (transaction) => transaction.append('events', {type: 'late'}),
+    (transaction) => transaction.appendAtRevision('events', 1, {type: 'late'}),
+  ]) {
+    const sqlite = createSqliteApplicationRuntime();
+    let held = null;
+    const runtime = {
+      ...sqlite,
+      openApplicationDatabase(...args) {
+        const database = sqlite.openApplicationDatabase(...args);
+        return Object.freeze({
+          ...database,
+          transaction: (work) => database.transaction((session) => work(Object.freeze({
+            query: async (sql, params) => {
+              if (held && /^SELECT revision FROM lagrange_images_stream_heads/.test(sql)) {
+                // Answered only after the transaction has ended, and then without the session.
+                await held;
+                return {rows: [{revision: 1}]};
+              }
+              return await session.query(sql, params);
+            },
+          }))),
+        });
+      },
+    };
+    const backend = new LagrangeBackend({runtime});
+    await backend.start();
+    try {
+      await backend.append('events', {type: 'first'});
+      let release;
+      held = new Promise((resolve) => { release = resolve; });
+      let pending = null;
+      const outcome = await backend.transaction(async (transaction) => {
+        await transaction.put('things', 'one', {value: 1}, {expectedVersion: 0});
+        pending = issue(transaction);
+        pending.catch(() => {});
+        return 'returned';
+      }).then((value) => value, (error) => error);
+      assert.ok(outcome instanceof BackendContractError, `got ${outcome?.name ?? outcome}: ${outcome?.message}`);
+      assert.match(outcome.message, /returned while an append was unfinished/);
+      release();
+      held = null;
+      await pending.then(() => assert.fail('the late event was stored'), () => {});
+      assert.deepEqual(await backend.readStream('events'), [{type: 'first', revision: 1}]);
+      assert.equal(await backend.streamHead('events'), 1);
+      assert.equal(await backend.get('things', 'one'), undefined);
+    } finally {
+      await backend.stop();
+    }
+  }
+});
+
+// A head read that carries no rows is not "this stream has no head": read as one, the append
+// would start the stream again at revision 1.
+test('the SQL adapter refuses an append whose head read answered without rows', async () => {
+  const sqlite = createSqliteApplicationRuntime();
+  let answerNothing = false;
+  const runtime = {
+    ...sqlite,
+    openApplicationDatabase(...args) {
+      const database = sqlite.openApplicationDatabase(...args);
+      return Object.freeze({
+        ...database,
+        transaction: (work) => database.transaction((session) => work(Object.freeze({
+          query: async (sql, params) => (answerNothing && /^SELECT revision FROM lagrange_images_stream_heads/.test(sql)
+            ? {success: true} : await session.query(sql, params)),
+        }))),
+      });
+    },
+  };
+  const backend = new LagrangeBackend({runtime});
+  await backend.start();
+  try {
+    await backend.append('events', {type: 'first'});
+    for (const append of [
+      (transaction) => transaction.append('events', {type: 'second'}),
+      (transaction) => transaction.appendAtRevision('events', 1, {type: 'second'}),
+      (transaction) => transaction.appendAfter('events', async () => ({type: 'second'})),
+    ]) {
+      answerNothing = true;
+      const outcome = await backend.transaction(append).then(() => null, (error) => error);
+      answerNothing = false;
+      assert.ok(outcome instanceof BackendContractError, `got ${outcome?.name}: ${outcome?.message}`);
+      assert.match(outcome.message, /answered without rows/);
+      assert.deepEqual(await backend.readStream('events'), [{type: 'first', revision: 1}]);
+      assert.equal(await backend.streamHead('events'), 1);
+    }
+  } finally {
+    await backend.stop();
+  }
+});
+
+// Bead lagrange-images-octh. The answer to a head statement that was already executed arrives
+// only after the transaction has ended. Tells apart: an append that then starts its work, in
+// code of the caller's, after the rollback. Both paths: a new stream (the head INSERT) and an
+// existing one (the SELECT after the UPDATE).
+test('the SQL adapter does not start the work of an append once its transaction has ended', async () => {
+  for (const seeded of [false, true]) {
+    const sqlite = createSqliteApplicationRuntime();
+    let armed = false;
+    let entered;
+    let release;
+    const reached = new Promise((resolve) => { entered = resolve; });
+    const held = new Promise((resolve) => { release = resolve; });
+    const delayed = seeded ? /^SELECT revision FROM lagrange_images_stream_heads/ : /^INSERT INTO lagrange_images_stream_heads/;
+    const runtime = {
+      ...sqlite,
+      openApplicationDatabase(...args) {
+        const database = sqlite.openApplicationDatabase(...args);
+        return Object.freeze({
+          ...database,
+          transaction: (work) => database.transaction((session) => work(Object.freeze({
+            query: async (sql, params) => {
+              const result = await session.query(sql, params);
+              if (armed && delayed.test(sql)) {
+                entered();
+                await held;
+              }
+              return result;
+            },
+          }))),
+        });
+      },
+    };
+    const backend = new LagrangeBackend({runtime});
+    await backend.start();
+    try {
+      if (seeded) await backend.append('late', {type: 'seed'});
+      const before = [await backend.streamHead('late'), await backend.readStream('late')];
+      let produced = 0;
+      let pending = null;
+      armed = true;
+      const outcome = await backend.transaction(async (transaction) => {
+        pending = transaction.appendAfter('late', async () => { produced += 1; return {type: 'late'}; });
+        pending.catch(() => {});
+        await reached;
+        return 'returned';
+      }).then((value) => value, (error) => error);
+      armed = false;
+      assert.ok(outcome instanceof BackendContractError, `seeded ${seeded}: got ${outcome?.name ?? outcome}: ${outcome?.message}`);
+      release();
+      const late = await pending.then(() => null, (error) => error);
+      assert.match(String(late?.message), /no longer active/, `seeded ${seeded}`);
+      assert.equal(produced, 0, `seeded ${seeded}: the work ran after the transaction had ended`);
+      assert.deepEqual([await backend.streamHead('late'), await backend.readStream('late')], before, `seeded ${seeded}`);
+    } finally {
+      await backend.stop();
+    }
   }
 });

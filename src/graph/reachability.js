@@ -1,7 +1,5 @@
-import {StreamRevisionConflictError} from '../backend/backend-contract.js';
-import {history} from '../image/storage-layout.js';
 import {RELOCATED_RECORD_KIND, SWEPT_RECORD_KIND} from './locator.js';
-import {reconstructImageStateAtFrontier} from './diff.js';
+import {imageStateAtFrontierFromHistory} from './diff.js';
 import {referencesOfRecord} from './references.js';
 import {isObjectRef} from '../value/scalars.js';
 
@@ -608,16 +606,22 @@ function computeReachableImageClosure({
   });
 }
 
+const BRANCH_HEAD_SHAPE_ID = 'lagrange-branch/head-shape/v1';
+
+// The frontier a named branch head pins, or null for any other entry.
+function branchHeadFrontier(record) {
+  if (record?.kind !== 'object' || record.shape?.objectId !== BRANCH_HEAD_SHAPE_ID) return null;
+  const revision = record.slots?.['branch-revision'];
+  return revision?.kind === 'integer' ? Number(revision.value) : null;
+}
+
 // The plan and, for the collector alone, the version of each record it would remove, both from
-// one view of the Image. The frontier is read BEFORE every read the plan decides from (the root,
-// the records with their branch heads, the history of each pinned frontier) and again after the
-// last of them. A head that moved in between means some read saw a later state than the frontier
-// the plan is labelled with, so that plan is refused as stale: no report is built from a mixture
-// of states, whether or not anything would be removed (proposed ADR 0116, step S1). That holds for
-// one Image on one backend: a write to a record that lives on a peer moves the peer's head, not
-// this one, so a dry run or an empty plan of an Image with peer topology is not covered. A
-// removal is refused by the publication where a peer is registered; a service that opens such an
-// Image with no peer registered is not recognized (bead lagrange-images-ftav).
+// ONE capture of the Image (`captureImageState`, proposed ADR 0119): the frontier, the root,
+// every record with the branch heads among them, and the history when a frontier is pinned, all
+// read in one transaction of the Image service's, which refuses a head that moved while it read
+// and anything it could not read whole. Everything below the capture is computed from what it
+// answered and reads nothing more, so no report is built from a mixture of states, whether or not
+// anything would be removed (proposed ADR 0116, step S1).
 async function planCollection({
   images,
   imageId,
@@ -630,14 +634,9 @@ async function planCollection({
 } = {}) {
   if (
     !images ||
-    typeof images.getImage !== 'function' ||
-    typeof images.listRecords !== 'function' ||
-    typeof images.frontier !== 'function' ||
-    typeof images.history !== 'function'
+    typeof images.captureImageState !== 'function'
   ) {
-    throw new TypeError(
-      'planImageGarbageCollection requires an ImageService with getImage(), listRecords(), frontier(), and history()',
-    );
+    throw new TypeError('planImageGarbageCollection requires an ImageService with captureImageState()');
   }
   if (typeof imageId !== 'string' || imageId.length === 0) {
     throw new TypeError('planImageGarbageCollection requires a non-empty string imageId');
@@ -646,9 +645,28 @@ async function planCollection({
     throw new TypeError('planImageGarbageCollection pinnedFrontiers must be an array');
   }
 
-  const currentFrontier = await images.frontier(imageId);
-  const image = await images.getImage(imageId);
-  const currentRecords = await images.listRecords(imageId);
+  // The history is needed only where a frontier is pinned, by the caller or by a branch head
+  // among the captured records.
+  const capture = await images.captureImageState(imageId, {
+    withHistory: (entries) => pinnedFrontiers.length > 0
+      || (preserveNamedBranches && entries.some(({value}) => branchHeadFrontier(value) !== null)),
+  });
+  // What was asked for must be there, whoever answered the capture: a plan is never made from
+  // part of an Image, and a history that is missing is not "nothing is pinned".
+  const lacks = (what) => new TypeError(`planImageGarbageCollection: the capture of image ${imageId} lacks ${what}`);
+  if (capture === null || typeof capture !== 'object') throw lacks('everything');
+  if (!Number.isSafeInteger(capture.frontier) || capture.frontier < 0) throw lacks('its frontier');
+  if (capture.image === null || typeof capture.image !== 'object') throw lacks('its Image record');
+  if (!Array.isArray(capture.entries)
+    || capture.entries.some((entry) => typeof entry?.key !== 'string' || !entry.value || typeof entry.value !== 'object')) {
+    throw lacks('its records');
+  }
+  const currentFrontier = capture.frontier;
+  const image = capture.image;
+  const currentRecords = capture.entries
+    .filter(({value}) => value.kind !== SWEPT_RECORD_KIND)
+    .sort(({key: left}, {key: right}) => left.localeCompare(right))
+    .map(({value}) => value);
   const currentIndex = buildImageGraphIndex(currentRecords, {imageId});
 
   const rawFronts = pinnedFrontiers.map((f) =>
@@ -656,24 +674,27 @@ async function planCollection({
   );
   if (preserveNamedBranches) {
     for (const rec of currentRecords) {
-      if (rec?.kind === 'object' && rec.shape?.objectId === 'lagrange-branch/head-shape/v1') {
-        const revSlot = rec.slots?.['branch-revision'];
-        if (revSlot?.kind === 'integer') {
-          rawFronts.push(Number(revSlot.value));
-        }
-      }
+      const pinned = branchHeadFrontier(rec);
+      if (pinned !== null) rawFronts.push(pinned);
     }
   }
 
   const sortedPinnedFrontiers = [...new Set(rawFronts)].sort((a, b) => a - b);
   const pinnedFrontierIdSet = new Set();
+  if (sortedPinnedFrontiers.length > 0 && (!Array.isArray(capture.events)
+    || capture.events.length !== currentFrontier
+    || capture.events.some((event, index) => event?.revision !== index + 1))) {
+    throw lacks(`its history, the revisions 1 to ${currentFrontier}, which a pinned frontier needs`);
+  }
 
   // A pinned frontier keeps what was reachable AT that frontier, so its walk starts from the root
   // the Image named then (ADR 0071 Q2), which the history owner derives in the same fold as the
   // records. Today's root is the root of today's walk only: after a root change it says nothing
-  // about what an earlier frontier reached (bead lagrange-images-nfhh).
+  // about what an earlier frontier reached (bead lagrange-images-nfhh). Every pin is folded from
+  // the history the ONE capture read, checked whole above: a pin reads nothing, and a pin beyond
+  // the captured head is refused here, after the capture and from it alone.
   for (const frontier of sortedPinnedFrontiers) {
-    const historical = await reconstructImageStateAtFrontier({images, imageId, frontier});
+    const historical = imageStateAtFrontierFromHistory({events: capture.events, currentFrontier, frontier});
     const historicalClosure = computeReachableImageClosure({
       records: historical.records,
       imageId,
@@ -701,13 +722,6 @@ async function planCollection({
     includeDerivedArtifacts,
     pinnedRecordIds: pinnedByFrontierIds,
   });
-
-  const head = await images.frontier(imageId);
-  if (head !== currentFrontier) {
-    throw new StreamRevisionConflictError({
-      stream: history(imageId), expectedRevision: currentFrontier, actualRevision: head,
-    });
-  }
 
   const plan = Object.freeze({
     format: IMAGE_GC_PLAN_V1,
@@ -747,6 +761,9 @@ async function collectUnreachableImageRecords({
   reason = 'unreachable',
   dryRun = false,
 } = {}) {
+  if (typeof images?.frontier !== 'function') {
+    throw new TypeError('collectUnreachableImageRecords requires images.frontier()');
+  }
   const {plan, versionOf} = await planCollection({
     images,
     imageId,
@@ -772,10 +789,19 @@ async function collectUnreachableImageRecords({
     committedFrontier = published.frontier;
   }
 
-  // `afterFrontier` is an observation, read after the collection: another writer may already have
-  // moved the head past it. `committedFrontier` is the frontier this collection's own publication
-  // left, or null when it committed nothing.
-  const afterFrontier = await images.frontier(imageId);
+  // Three frontiers, three meanings. `beforeFrontier` is the plan's: the state the capture read
+  // and the report describes, also for a dry run and a plan that removes nothing, whatever
+  // commits afterwards. `committedFrontier` is the frontier this collection's own publication
+  // left, or null when it published nothing. `afterFrontier` is an observation, read after the
+  // collection and apart from both: another writer may already have moved the head past it. It
+  // decides nothing, so a read of it that fails is not a failure of the collection, least of all
+  // of a removal that has already committed: it is then null, "not observed".
+  let afterFrontier = null;
+  try {
+    afterFrontier = await images.frontier(imageId);
+  } catch {
+    afterFrontier = null;
+  }
   return Object.freeze({
     format: IMAGE_GC_RECEIPT_V1,
     imageId,

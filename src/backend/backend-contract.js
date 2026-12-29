@@ -74,6 +74,48 @@ const PUBLICATION_NON_COMMIT_SETTLEMENT = Object.freeze({
   UNSPECIFIED: 'unspecified',
 });
 
+// `appendAfter(stream, produce)` is an explicit optional transaction capability (proposed
+// ADR 0119): ONE operation for "take the stream's next revision, let the caller do its work, store
+// the event that work answers at the revision taken". The head is advanced FIRST, with no read of
+// it before, so from that statement on every other transaction that advances the same head is
+// either committed before this one or behind it. `produce` then runs inside the same transaction
+// and answers the event. The revision is never handed out. A transaction in which a revision was
+// taken and its event not stored cannot commit, whatever its callback makes of the failure
+// (`BackendContractError`). It states no revision, so it is never run again (ADR 0105).
+//
+// While `produce` runs, the stream's revision is TAKEN and its event is not stored yet. In that
+// time the transaction reads the stream's head as the revision taken and its events as those
+// stored before it; other streams and records are used freely; and the stream accepts no other
+// append, of any kind, from `produce` itself, from a call issued beside it, or through a handle
+// kept from elsewhere. Such a call is refused with `BackendContractError`, and the refusal is
+// final: the transaction cannot commit, whatever its work makes of it. The stream stays taken
+// until the event is STORED, so also while the event `produce` answered is encoded. `produce`
+// is not started once the transaction has ended.
+//
+// Not promised: when an event or a value handed to an operation is copied. A caller that changes
+// one after issuing the operation and before it settles gets what the backend happens to do.
+// Whether a copy at the call is promised is an open decision (proposed ADR 0119).
+//
+// A stream's head and its events are a pair for EVERY append operation (`append`,
+// `appendAtRevision`, `appendAfter`): after a transaction, the head is the revision of the last
+// event and the revisions are 1..head. An event that cannot be encoded fails before the head is
+// read or changed. Once an append has changed the head, the transaction commits only with that
+// revision's event stored. Appends to one stream issued together are carried out in the order
+// issued. The work of a transaction awaits what it issued: one that returns while an append is
+// unfinished does not commit.
+//
+// `scanPage(collection, {after, limit})`, also optional and transaction-scoped, answers
+// `{entries, next}`: at most `limit` stored entries in the backend's own storage order, strictly
+// after the cursor `after` (null from the start), and `next`, which is always present: the cursor
+// to continue from, a non-empty string, after a page of exactly `limit` entries, or an explicit
+// null when the collection is exhausted. A caller reads nothing else as the end. The cursor is
+// the last STORED position the page read; it is opaque to the caller and does not depend on what
+// the caller keeps of the page.
+//
+// `readStream(stream, {afterRevision, limit})`: `limit`, optional, bounds the events answered, in
+// revision order, so a long stream is read in pages that continue from the last revision read. A
+// caller that needs a whole stream establishes that by count against the head, never by a page
+// that came back short.
 function assertAppendRevision(revision) {
   if (!Number.isSafeInteger(revision) || revision < 0 || revision >= Number.MAX_SAFE_INTEGER) {
     throw new RangeError('expected stream revision must be a non-negative safe integer with room to append');

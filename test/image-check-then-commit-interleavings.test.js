@@ -112,8 +112,9 @@ function assertSafe(outcome, {heldName, otherName}) {
     assert.equal(outcome.held.ok, false, `${heldName} committed second over a state it did not check, and was told ok`);
     assert.ok(CONFLICTS.has(outcome.held.error?.name), `${heldName} was refused with ${outcome.held.error?.name}: ${outcome.held.error?.message}`);
     assert.deepEqual(await rawState(backend, IMAGE), outcome.afterOther, `the refused ${heldName} changed stored state`);
-    assert.equal(outcome.transactionCalls, 2, 'each writer ran its transaction once');
-    assert.equal(outcome.transactionAttempts, 2, 'each transaction ran its work once');
+    // The collector's capture, its publication and the other writer's transaction.
+    assert.equal(outcome.transactionCalls, 3, 'the capture, the publication and the writer each ran once');
+    assert.equal(outcome.transactionAttempts, 3, 'each transaction ran its work once');
   };
 }
 
@@ -166,7 +167,7 @@ for (const [backendName, create] of BACKENDS) {
     test(`ft9p ${backendName}: collectUnreachableImageRecords, with ${writerName} committed between its plan and its sweep`, async () => {
       await withImage(create, async (context) => {
         const write = await prepare(context);
-        const outcome = await interleave(context.backend, {imageId: IMAGE, held: collect(context.images), other: write});
+        const outcome = await interleave(context.backend, {imageId: IMAGE, held: collect(context.images), other: write, skip: 1});
         await assertSafe(outcome, {heldName: 'collectUnreachableImageRecords', otherName: writerName})(context.backend);
       });
     });
@@ -211,11 +212,11 @@ for (const [backendName, create] of BACKENDS) {
         const expectedVersion = await context.version('u');
         const update = () => context.images.putObject(IMAGE, {id: 'u', shape: ref('s2'), slots: {n: integerValue(2)}}, {expectedVersion});
         const outcome = await interleave(context.backend, heldIsUpdate
-          ? {held: update, other: collect(context.images)} : {held: collect(context.images), other: update});
+          ? {held: update, other: collect(context.images)} : {held: collect(context.images), other: update, skip: 1});
         assert.equal(outcome.heldReachedTransaction, true);
         assert.deepEqual(await historyDifferences(context.backend, IMAGE), []);
         assert.deepEqual(await danglingReferences(context.backend, IMAGE), []);
-        assert.equal(outcome.transactionCalls, 2);
+        assert.equal(outcome.transactionCalls, 3, 'the update, and the collector\'s capture and publication');
         if (heldIsUpdate) assert.equal(outcome.held.error?.name, 'VersionConflictError');
       });
     });

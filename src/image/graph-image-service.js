@@ -62,6 +62,98 @@ function assertNoTransientIdentity(collection, key, value, {keyIsObjectId}) {
   }
 }
 
+const isLiveRecord = (entry) =>
+  Boolean(entry) && entry.kind !== RELOCATED_RECORD_KIND && entry.kind !== SWEPT_RECORD_KIND;
+
+// The ONE owner of "a commit that decides under the Image's history head" (proposed ADR 0119).
+// Every transaction that changes an Image advances that Image's history head. This one advances
+// it FIRST, through the backend's one operation for it (`appendAfter`), and only then does `body`
+// run: so whatever `body` reads of this Image is read after every commit that came before this
+// one, and no other commit to the Image can come between those reads and this commit.
+//
+// `body({transaction, reads, decide})` stages the writes and answers `{result, events}`, the
+// history events of what it stored, in order and at least one. `reads.get`, `reads.live` and
+// `reads.dependency` read
+// through the transaction. A check whose answer the commit depends on runs inside `decide`: what
+// it throws is this commit's REFUSAL, unless it is the failure of a read, which is never a
+// verdict about what is stored.
+//
+// A refusal is the caller's answer only where it is established that nothing was committed: the
+// backend rejected with the refusal itself, or it confirms a completed rollback
+// (`nonCommitSettlement`, ADR 0109). Otherwise the backend's own rejection stands, and with it
+// what it says of the outcome. Nothing is run again here (ADR 0105).
+async function commitUnderHead(backend, stream, body) {
+  let refusal = null;
+  try {
+    return await backend.transaction(async (candidate) => {
+      const transaction = assertBackendTransaction(candidate);
+      if (typeof transaction.appendAfter !== 'function') {
+        throw new BackendContractError('a commit under the history head requires the backend operation appendAfter');
+      }
+      let failedRead = null;
+      const get = async (collection, key) => {
+        try {
+          return await transaction.get(collection, key);
+        } catch (error) {
+          failedRead = error;
+          throw error;
+        }
+      };
+      const reads = Object.freeze({
+        get,
+        // The live record a reference names, in its Image's home collection, or null.
+        live: async (ref) => {
+          const entry = await get(records(ref.imageId), ref.objectId);
+          return isLiveRecord(entry) ? entry : null;
+        },
+        // The same, for a record a check DEPENDS on. A forwarding marker says the record lives on
+        // another node. That is not an absence, and this transaction cannot read it there: the
+        // write is refused for what it is, unsupported peer topology, never as "not found".
+        dependency: async (ref) => {
+          const entry = await get(records(ref.imageId), ref.objectId);
+          if (entry?.kind === RELOCATED_RECORD_KIND) {
+            throw new TypeError(
+              `${ref.imageId}/${ref.objectId} lives on another node: a commit under the history head `
+              + 'decides only what its own backend stores (peer topology is not supported here)',
+            );
+          }
+          return isLiveRecord(entry) ? entry : null;
+        },
+      });
+      const decide = async (check) => {
+        try {
+          return await check();
+        } catch (error) {
+          if (error !== failedRead) refusal = error;
+          throw error;
+        }
+      };
+      let staged = null;
+      await transaction.appendAfter(stream, async () => {
+        staged = await body({transaction, reads, decide});
+        if (!Array.isArray(staged?.events) || staged.events.length === 0) {
+          throw new BackendContractError('a commit under the history head stores at least one event');
+        }
+        return staged.events[0];
+      });
+      // The head is this transaction's from the first statement on, so these follow it directly.
+      for (const event of staged.events.slice(1)) await transaction.appendAfter(stream, () => event);
+      return staged.result;
+    });
+  } catch (error) {
+    if (refusal !== null && error !== refusal
+      && backend.nonCommitSettlement?.(error) === PUBLICATION_NON_COMMIT_SETTLEMENT.ROLLED_BACK) {
+      throw refusal;
+    }
+    throw error;
+  }
+}
+
+// One record and its history event, under the head. In order: `occupant`, what is stored at the
+// record's own id where a check needs it; the put, at the version the CALLER expected, never one
+// read here, so a write that states a version is refused for its version first; `check`, the
+// checks this write made before its transaction, made again on what the transaction reads; the
+// event, built from the stored record.
 async function putWithHistory(backend, {
   collection,
   key,
@@ -73,14 +165,26 @@ async function putWithHistory(backend, {
   // applies. Default false so a new caller has to say so deliberately rather than inherit a
   // restriction on whatever its keys happen to mean.
   keyIsObjectId = false,
+  occupant = null,
+  check = null,
 }) {
   assertNoTransientIdentity(collection, key, value, {keyIsObjectId});
-  return await backend.transaction(async (candidate) => {
-    const transaction = assertBackendTransaction(candidate);
+  return await commitUnderHead(backend, stream, async ({transaction, reads, decide}) => {
+    const existing = occupant ? await occupant(reads) : null;
     const stored = await transaction.put(collection, key, value, {expectedVersion});
-    await transaction.append(stream, event(stored));
-    return stored;
+    if (check) await decide(() => check(reads, existing));
+    return {result: stored, events: [event(stored)]};
   });
+}
+
+// `validateCandidateRecord`'s resolver over what a transaction reads. `overlay` holds what the
+// same transaction leaves at ids it writes itself.
+function resolverUnderHead(reads, imageId = null, overlay = null) {
+  const resolve = async (ref) => {
+    if (overlay && ref.imageId === imageId && overlay.has(ref.objectId)) return overlay.get(ref.objectId);
+    return await reads.dependency(ref);
+  };
+  return {resolve, resolveKind: async (ref) => (await resolve(ref))?.kind ?? null};
 }
 
 async function writeRecordWithResidency(service, imageId, record, {expectedVersion, at}) {
@@ -108,6 +212,19 @@ async function writeRecordWithResidency(service, imageId, record, {expectedVersi
     expectedVersion,
     stream: history(imageId),
     event: (saved) => putEventForRecord(saved, at),
+    // What is stored at the record's own id, read before the put replaces it: the one check that
+    // concerns it is an environment's layout.
+    occupant: record.kind === 'lexical-environment'
+      ? (reads) => reads.live(objectRef(imageId, record.id))
+      : null,
+    // The validation the caller ran, on what the transaction reads: an Object's Shape, a code
+    // artifact's dependencies, an environment's parent and layout, a Block's code and environment.
+    // References stored as identities (slots, indexed, behavior, content, derivedFrom, bindings)
+    // are not read, so a forward reference stays legal (bead cp48 is not decided here). A
+    // dependency in another Image is read too, but that Image's head is not this one's.
+    check: async (reads, existing) => {
+      await validateCandidateRecord(record, {...resolverUnderHead(reads), existing});
+    },
   });
 }
 //
@@ -156,12 +273,27 @@ function putEventForRecord(saved, at) {
 // everything the batch depends on with what the caller observed, and the backend may run the
 // transaction again after an abort (ADR 0105). It is called at the start of every run, to check
 // again what no frontier covers.
-async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null, closedAtFrontier = null} = {}) {
+//
+// Without `expectedFrontier` the batch commits under the head (`commitUnderHead`): every put first,
+// each at its expected version, then `underHead(reads)`, the checks the batch made before its
+// transaction made again on what the transaction reads, then the events.
+async function commitRecordChanges(backend, imageId, changes, {expectedFrontier, onStage = null, closedAtFrontier = null, underHead = null} = {}) {
+  if (expectedFrontier === undefined) {
+    return await commitUnderHead(backend, history(imageId), async ({transaction, reads, decide}) => {
+      const results = [];
+      for (const {value, expectedVersion} of changes) {
+        assertNoTransientIdentity(records(imageId), value.id, value, {keyIsObjectId: true});
+        if (results.length === 0 && onStage) onStage();
+        results.push(await transaction.put(records(imageId), value.id, value, {expectedVersion}));
+      }
+      if (underHead) await decide(() => underHead(reads));
+      return {result: results, events: changes.map(({event}, index) => event(results[index]))};
+    });
+  }
   return await backend.transaction(async (candidate) => {
     const transaction = assertBackendTransaction(candidate);
-    const guarded = expectedFrontier !== undefined;
     closedAtFrontier?.();
-    if (guarded && typeof transaction.appendAtRevision !== 'function') {
+    if (typeof transaction.appendAtRevision !== 'function') {
       throw new BackendContractError('guarded publication requires backend conditional append capability');
     }
     const results = [];
@@ -169,11 +301,7 @@ async function commitRecordChanges(backend, imageId, changes, {expectedFrontier,
       assertNoTransientIdentity(records(imageId), value.id, value, {keyIsObjectId: true});
       if (results.length === 0 && onStage) onStage();
       const stored = await transaction.put(records(imageId), value.id, value, {expectedVersion});
-      if (guarded) {
-        await transaction.appendAtRevision(history(imageId), expectedFrontier + results.length, event(stored));
-      } else {
-        await transaction.append(history(imageId), event(stored));
-      }
+      await transaction.appendAtRevision(history(imageId), expectedFrontier + results.length, event(stored));
       results.push(stored);
     }
     return results;
@@ -183,12 +311,12 @@ async function commitRecordChanges(backend, imageId, changes, {expectedFrontier,
 // N prepared candidate records at one uniform expected version: the creation batches' use of the
 // commit owner above. expectedVersion is insert-only 0 unless a caller deliberately overrides
 // (the ADR 0067 batch's CAS-retry contract).
-async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier, closedAtFrontier = null} = {}) {
+async function commitCandidateRecords(backend, imageId, candidates, {at, expectedVersion = 0, expectedFrontier, closedAtFrontier = null, underHead = null} = {}) {
   return await commitRecordChanges(
     backend,
     imageId,
     candidates.map((record) => ({value: record, expectedVersion, event: (stored) => putEventForRecord(stored, at)})),
-    {expectedFrontier, closedAtFrontier},
+    {expectedFrontier, closedAtFrontier, underHead},
   );
 }
 
@@ -217,9 +345,6 @@ function sweptEventForRecord(id, current, saved, {reason, at}) {
     reason,
   };
 }
-
-const isLiveRecord = (entry) =>
-  Boolean(entry) && entry.kind !== RELOCATED_RECORD_KIND && entry.kind !== SWEPT_RECORD_KIND;
 
 // The field whitelist each kind's write seam enforces (identical to the single-record
 // put methods). One definition so the batch cannot drift.
@@ -438,6 +563,14 @@ async function createRecordBatch(service, imageId, inputs, expectedFrontier = un
     expectedVersion: 0,
     expectedFrontier,
     closedAtFrontier: guarded ? () => requireLocalGuardedCreation(service) : null,
+    // An unguarded batch states no frontier, so it makes its relational validation again under the
+    // head, over the same overlay. A guarded one has its own protocol: the frontier it states.
+    underHead: guarded ? null : async (reads) => {
+      const resolver = resolverUnderHead(reads, imageId, byId);
+      for (const candidate of candidates) {
+        await validateCandidateRecord(candidate, {...resolver, existing: null});
+      }
+    },
   });
 }
 
@@ -513,6 +646,94 @@ const isBackendContractConflict = (error) =>
 // The record kinds whose single-record put may replace what is stored at their id (`putObject`,
 // `putLexicalEnvironment`). Shapes, CodeArtifacts and Blocks are insert-only there and stay so in
 // a publication.
+// What an Image capture could not establish (proposed ADR 0119). A capture answers everything it
+// was asked for, read in one transaction, or it fails: it never answers part of an Image.
+class ImageCaptureIncompleteError extends Error {
+  constructor(imageId, reason) {
+    super(`the capture of image ${imageId} is incomplete: ${reason}`);
+    this.name = 'ImageCaptureIncompleteError';
+    this.imageId = imageId;
+    this.reason = reason;
+  }
+}
+
+// The bounds of one capture. All three are PROVISIONAL refusal thresholds and page sizes, not
+// measured ones: Core's budgets for a transaction (time, the size of one result, the size of a
+// merged plan) are different constraints, and the bytes, time and memory of a capture are not
+// bounded here yet (bead lagrange-images-jgqj). An Image or a history over its threshold is
+// refused, never truncated.
+// The most records one capture reads.
+const IMAGE_CAPTURE_RECORD_LIMIT = 50_000;
+// The most history events one capture reads, where a frontier is pinned.
+const IMAGE_CAPTURE_HISTORY_LIMIT = 50_000;
+// The most records, and the most events, asked of the backend in one statement.
+const IMAGE_CAPTURE_PAGE_SIZE = 256;
+
+function assertCaptureCount(value, label) {
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${label} must be a positive safe integer`);
+  return value;
+}
+
+// A page as the backend contract states it: `entries`, at most the number asked for, and `next`,
+// which is PRESENT and is either the cursor to continue from or an explicit null. Only an
+// explicit null ends a collection. A page that does not say whether more follows, or that names a
+// continuation without being full, is not a last page: read as one, the records after it would
+// be missing from the capture and everything only they name would be planned for removal.
+function assertCapturePage(imageId, page, limit) {
+  const answered = page !== null && typeof page === 'object' && Array.isArray(page.entries)
+    && page.entries.length <= limit && Object.hasOwn(page, 'next')
+    && (page.next === null
+      || (typeof page.next === 'string' && page.next.length > 0 && page.entries.length === limit));
+  if (!answered) throw new ImageCaptureIncompleteError(imageId, 'a page of records was not answered as asked');
+}
+
+// Every stored entry of the Image's record collection, tombstones included, page by page inside
+// the transaction. Each page continues from the cursor the backend answered for the one before.
+async function captureRecordEntries(transaction, imageId, {recordLimit, pageSize}) {
+  const entries = [];
+  const seen = new Set();
+  let after = null;
+  for (;;) {
+    const limit = Math.min(pageSize, recordLimit - entries.length);
+    if (limit < 1) throw new ImageCaptureIncompleteError(imageId, `it holds more than ${recordLimit} records`);
+    const page = await transaction.scanPage(records(imageId), {after, limit});
+    assertCapturePage(imageId, page, limit);
+    for (const entry of page.entries) {
+      if (typeof entry?.key !== 'string' || !entry.value || typeof entry.value !== 'object' || seen.has(entry.key)) {
+        throw new ImageCaptureIncompleteError(imageId, 'a page of records repeats or lacks an entry');
+      }
+      if (entry.value.kind === RELOCATED_RECORD_KIND) {
+        throw new ImageCaptureIncompleteError(imageId, `record ${entry.key} lives on another node`);
+      }
+      seen.add(entry.key);
+      entries.push(Object.freeze({key: entry.key, value: entry.value}));
+    }
+    if (page.next === null) return entries;
+    after = page.next;
+  }
+}
+
+// The whole history of the Image, revisions 1 to `frontier` exactly, in bounded pages inside the
+// transaction. Each page asks for the events after the last revision read and for no more than
+// are missing, so completeness is established by count against the head and never by a page
+// that came back short: such a page is an incomplete answer.
+async function captureHistory(transaction, imageId, stream, frontier, {historyLimit, pageSize}) {
+  if (frontier > historyLimit) {
+    throw new ImageCaptureIncompleteError(imageId, `its history holds more than ${historyLimit} events`);
+  }
+  const events = [];
+  while (events.length < frontier) {
+    const limit = Math.min(pageSize, frontier - events.length);
+    const page = await transaction.readStream(stream, {afterRevision: events.length, limit});
+    if (!Array.isArray(page) || page.length !== limit
+      || page.some((event, index) => event?.revision !== events.length + index + 1)) {
+      throw new ImageCaptureIncompleteError(imageId, `its history is not the revisions 1 to ${frontier}`);
+    }
+    events.push(...page);
+  }
+  return events;
+}
+
 const REPLACEABLE_RECORD_KINDS = new Set(['object', 'lexical-environment']);
 
 const PUBLICATION = 'publishRecordChangesAtFrontier';
@@ -850,21 +1071,30 @@ class ImageService {
     if (uniqueIds.length === 0) return Object.freeze([]);
 
     const at = this.now();
-    const swept = await this.backend.transaction(async (candidate) => {
-      const transaction = assertBackendTransaction(candidate);
-      const receipts = [];
-      for (const id of uniqueIds) {
-        const current = await transaction.get(records(imageId), id);
-        if (!isLiveRecord(current)) {
-          throw new TypeError(`record not found for sweep: ${imageId}/${id}`);
+    // Under the head: the root is read again there, so a root set before this commit refuses the
+    // sweep of the object it names, and each record is read where it is replaced.
+    const swept = await commitUnderHead(this.backend, history(imageId), async ({transaction, reads, decide}) => {
+      const rooted = await reads.get(IMAGE_COLLECTION, imageId);
+      await decide(() => {
+        if (!rooted) throw new TypeError(`image not found: ${imageId}`);
+        if (rooted.rootObjectId && uniqueIds.includes(rooted.rootObjectId)) {
+          throw new TypeError(`cannot sweep image rootObjectId: ${imageId}/${rooted.rootObjectId}`);
         }
+      });
+      const receipts = [];
+      const events = [];
+      for (const id of uniqueIds) {
+        const current = await reads.get(records(imageId), id);
+        await decide(() => {
+          if (!isLiveRecord(current)) throw new TypeError(`record not found for sweep: ${imageId}/${id}`);
+        });
         const saved = await transaction.put(records(imageId), id, sweepTombstone(imageId, id, current, {reason, at}), {
           expectedVersion: current._version,
         });
-        await transaction.append(history(imageId), sweptEventForRecord(id, current, saved, {reason, at}));
+        events.push(sweptEventForRecord(id, current, saved, {reason, at}));
         receipts.push(Object.freeze(saved));
       }
-      return receipts;
+      return {result: receipts, events};
     });
 
     for (const id of uniqueIds) {
@@ -914,7 +1144,15 @@ class ImageService {
       prepared.push(object);
     }
     // Phase 4: the SAME atomic commit owner as the heterogeneous batch.
-    return await commitCandidateRecords(this.backend, imageId, prepared, {at, expectedVersion});
+    return await commitCandidateRecords(this.backend, imageId, prepared, {
+      at,
+      expectedVersion,
+      underHead: async (reads) => {
+        for (const object of prepared) {
+          await validateCandidateRecord(object, {...resolverUnderHead(reads), existing: null});
+        }
+      },
+    });
   }
 
   // The ONE owner of "N prepared candidate records + N history events -> one
@@ -1062,6 +1300,10 @@ class ImageService {
       expectedVersion: expectedVersion ?? image._version,
       stream: history(imageId),
       event: (saved) => ({type: 'image.root-set', at, rootObjectId, imageVersion: saved._version}),
+      check: async (reads) => {
+        const named = await reads.dependency(objectRef(imageId, rootObjectId));
+        if (named?.kind !== 'object') throw new TypeError(`root object not found: ${rootObjectId}`);
+      },
     });
     return stored;
   }
@@ -1084,6 +1326,73 @@ class ImageService {
   async frontier(imageId) {
     await this.getImage(imageId);
     return await this.backend.streamHead(history(imageId));
+  }
+
+  // ONE view of a local Image, read in ONE backend transaction through that transaction's own
+  // methods and nothing else (proposed ADR 0119): the history head F, the Image record, every
+  // stored entry of its record collection (tombstones included) in pages, its whole history in
+  // pages when `withHistory` asks for it (true, or a function of the captured entries that
+  // answers a boolean), and the head again, last. Answers `{imageId, frontier, image, entries,
+  // events}` only after the transaction completed, with `events` null when, and only when, no
+  // history was asked for.
+  //
+  // Refused with nothing answered: an Image with peer topology or a record on another node; more
+  // records than `recordLimit` or, where the history is asked for, more events than
+  // `historyLimit`; a head or an Image record that is not one; a page not answered as asked
+  // (`assertCapturePage`); a history that is not exactly the revisions 1..F
+  // (`ImageCaptureIncompleteError`); a head that moved between the first read and the last
+  // (`StreamRevisionConflictError`); and whatever the backend rejects the transaction with, a
+  // read, a page or its completion. It writes nothing, and nothing is run again.
+  async captureImageState(imageId, {
+    withHistory = false,
+    recordLimit = IMAGE_CAPTURE_RECORD_LIMIT,
+    historyLimit = IMAGE_CAPTURE_HISTORY_LIMIT,
+    pageSize = IMAGE_CAPTURE_PAGE_SIZE,
+  } = {}) {
+    requireLocalGuardedCreation(this, 'an Image capture');
+    assertCaptureCount(recordLimit, 'capture recordLimit');
+    assertCaptureCount(historyLimit, 'capture historyLimit');
+    assertCaptureCount(pageSize, 'capture pageSize');
+    if (typeof withHistory !== 'boolean' && typeof withHistory !== 'function') {
+      throw new TypeError('capture withHistory must be a boolean or a function of the captured entries');
+    }
+    const stream = history(imageId);
+    const revision = (head) => {
+      if (!Number.isSafeInteger(head) || head < 0) {
+        throw new ImageCaptureIncompleteError(imageId, 'its history head was not answered as a revision');
+      }
+      return head;
+    };
+    const captured = await this.backend.transaction(async (candidate) => {
+      const transaction = assertBackendTransaction(candidate);
+      if (typeof transaction.scanPage !== 'function') {
+        throw new BackendContractError('an Image capture requires the backend operation scanPage');
+      }
+      const frontier = revision(await transaction.streamHead(stream));
+      const image = await transaction.get(IMAGE_COLLECTION, imageId);
+      // An absent record reads as undefined on both backends.
+      if (image === undefined || image === null) throw new TypeError(`image not found: ${imageId}`);
+      if (typeof image !== 'object' || Array.isArray(image)) {
+        throw new ImageCaptureIncompleteError(imageId, 'its Image record was not answered as a record');
+      }
+      const entries = await captureRecordEntries(transaction, imageId, {recordLimit, pageSize});
+      const wanted = typeof withHistory === 'function' ? withHistory(entries) : withHistory;
+      if (typeof wanted !== 'boolean') throw new TypeError('capture withHistory must answer a boolean');
+      const events = wanted ? await captureHistory(transaction, imageId, stream, frontier, {historyLimit, pageSize}) : null;
+      const head = revision(await transaction.streamHead(stream));
+      if (head !== frontier) {
+        throw new StreamRevisionConflictError({stream, expectedRevision: frontier, actualRevision: head});
+      }
+      return {frontier, image, entries, events};
+    });
+    const {frontier, image, entries, events} = captured;
+    return Object.freeze({
+      imageId,
+      frontier,
+      image,
+      entries: Object.freeze(entries),
+      events: events === null ? null : Object.freeze(events),
+    });
   }
 
   async snapshot(imageId, {id = randomUUID(), label = null} = {}) {
@@ -1120,6 +1429,7 @@ function sanitizePublicationFailureError(error) {
 }
 
 export {
+  ImageCaptureIncompleteError,
   ImageService,
   RecordPublicationNotCommittedError,
   RecordPublicationOutcomeUnknownError,

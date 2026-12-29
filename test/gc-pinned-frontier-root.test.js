@@ -3,6 +3,11 @@
 //
 // Each case tells apart a collector that walks a pinned frontier from today's root: after a root
 // change such a collector removes what the pin reached, or keeps what it did not.
+//
+// Here the collector reads its Image in ONE capture (proposed ADR 0119), so it never asks the
+// Image service for its history: a fault in the history is injected where the capture's
+// transaction answers `readStream`, or in the answer of the capture, and each case says that the
+// fault fired. The standalone readings of the history owner are tested as they are on main.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -15,11 +20,14 @@ import {
   reconstructImageStateAtFrontier,
 } from '../src/graph/diff.js';
 import {collectUnreachableImageRecords, planImageGarbageCollection} from '../src/graph/reachability.js';
-import {ImageService} from '../src/image/graph-image-service.js';
+import {ImageCaptureIncompleteError, ImageService} from '../src/image/graph-image-service.js';
+import {history} from '../src/image/storage-layout.js';
 import {integerValue, objectRef} from '../src/value/index.js';
+import {operationsOf, recordingBackend, writesSince} from './support/recording-backend.js';
 import {createSqliteApplicationRuntime} from './support/sqlite-application-runtime.js';
 
 const IMAGE = 'switched';
+const H = history(IMAGE);
 const ref = (id) => objectRef(IMAGE, id);
 
 const BACKENDS = [
@@ -27,16 +35,19 @@ const BACKENDS = [
   ['SQLite-backed SQL adapter', () => new LagrangeBackend({runtime: createSqliteApplicationRuntime()})],
 ];
 
+// `body` also gets the backend, which records every operation issued through it and can change
+// or fail what a transaction answers (`backend.hooks.intercept`).
 async function withImage(createBackend, body) {
-  const backend = createBackend();
-  await backend.start();
+  const inner = createBackend();
+  await inner.start();
   try {
+    const backend = recordingBackend(inner);
     const images = new ImageService({backend});
     await images.createImage({id: IMAGE});
     await images.putShape(IMAGE, {id: 'shape', slots: [{id: 'next', name: 'next'}]});
-    await body(images);
+    await body(images, backend);
   } finally {
-    await backend.stop();
+    await inner.stop();
   }
 }
 
@@ -53,14 +64,38 @@ async function live(images, ids) {
 
 const collect = (images, options = {}) => collectUnreachableImageRecords({images, imageId: IMAGE, ...options});
 
-// The same service, with its history answered by `history`.
-const withHistory = (images, history) => new Proxy(images, {
+// The same service, with one of its methods replaced.
+const withMethod = (images, name, method) => new Proxy(images, {
   get(target, key) {
-    if (key === 'history') return history;
+    if (key === name) return method(target);
     const value = Reflect.get(target, key, target);
     return typeof value === 'function' ? value.bind(target) : value;
   },
 });
+// With its history answered by `answer`: what the standalone readings of the history owner hear.
+const withHistory = (images, answer) => withMethod(images, 'history', () => answer);
+// With the answer of its capture passed through `change`: what the planner hears.
+const withCapture = (images, change) => withMethod(
+  images, 'captureImageState', (target) => async (...args) => change(await target.captureImageState(...args)),
+);
+// With every history page a capture's transaction reads passed through `change`.
+function withHistoryPages(backend, change) {
+  const fault = {fired: 0};
+  backend.hooks.intercept = (entry) => (entry.op === 'readStream' && entry.target === H
+    ? {change: (page) => { fault.fired += 1; return change(page); }}
+    : null);
+  return fault;
+}
+// Counts the publications a collector asks for.
+function countingPublications(images) {
+  const counted = {publications: 0};
+  const service = withMethod(images, 'publishRecordChangesAtFrontier', (target) => (...args) => {
+    counted.publications += 1;
+    return target.publishRecordChangesAtFrontier(...args);
+  });
+  return {service, counted};
+}
+const transactionsOf = (entries) => [...new Set(entries.filter(({scope}) => scope === 'tx').map(({tx}) => tx))];
 
 // Every plan below is checked twice: as a dry run that writes nothing, and as the collection.
 async function dryRunWritesNothing(images, options) {
@@ -249,12 +284,17 @@ for (const [name, createBackend] of BACKENDS) {
     });
   });
 
-  // Bead lagrange-images-o840. A history that lacks an event of the prefix through the pin can
-  // look exactly like a valid prefix without a root, and then the pin keeps nothing. Root A → X is
-  // pinned; today A → Y and A is still the root, so only the pin keeps X.
-  // Tells apart: a replay that folds whatever events it is given.
-  test(`${name}: a history that is not the whole prefix through the pin is refused before any plan or removal`, async () => {
-    await withImage(createBackend, async (images) => {
+  // Bead lagrange-images-o840, for a collector that reads ONE capture. A history that lacks an
+  // event of the prefix through the pin can look exactly like a valid prefix without a root, and
+  // then the pin keeps nothing. Root A → X is pinned; today A → Y and A is still the root, so only
+  // the pin keeps X. Three owners refuse a history that is not whole, each at its own boundary:
+  //  - the capture, a history page that is not the revisions it asked for, anywhere up to the head;
+  //  - the planner, a capture ANSWER whose history is not the revisions 1 to its frontier;
+  //  - the history owner's fold, events that are not the whole prefix through the pin (below, and
+  //    in the standalone tests: nothing that passed the planner's check can fail it).
+  // Tells apart: a capture or a planner that folds whatever events it is given.
+  test(`${name}: a history that is not whole is refused at the capture and by the planner, before any plan or removal`, async () => {
+    await withImage(createBackend, async (images, backend) => {
       await put(images, 'X');
       const first = await put(images, 'A', 'X');
       await put(images, 'B');
@@ -263,9 +303,11 @@ for (const [name, createBackend] of BACKENDS) {
       await put(images, 'Y');
       await put(images, 'A', 'Y', {expectedVersion: first._version});
       const whole = await images.history(IMAGE);
+      const head = await images.frontier(IMAGE);
       assert.equal(whole[pin - 1].type, 'image.root-set');
+      assert.equal(head, pin + 2);
 
-      const faults = {
+      const inThePrefix = {
         'the root event at the pin is missing, later events are there': whole.filter(({revision}) => revision !== pin),
         'an event inside the prefix is missing': whole.filter(({revision}) => revision !== 3),
         'an event of the prefix is there twice': [...whole.slice(0, 3), whole[2], ...whole.slice(3)],
@@ -274,11 +316,29 @@ for (const [name, createBackend] of BACKENDS) {
         'no events at all': [],
         'the answer is not a list of events': null,
       };
-      const head = await images.frontier(IMAGE);
+      // After the pin, at or before the head: the fold for the pin alone takes these.
+      const afterThePin = {
+        'an event after the pin is missing': whole.filter(({revision}) => revision !== pin + 1),
+        'an event after the pin is another event': whole.map((event) => (event.revision === pin + 1 ? whole[pin + 1] : event)),
+      };
+      const atThePin = imageStateAtFrontierFromHistory({events: whole, currentFrontier: head, frontier: pin});
+      assert.deepEqual([atThePin.rootObjectId, atThePin.records.map(({id}) => id)], ['A', ['A', 'B', 'X', 'shape']]);
+      for (const [label, events] of Object.entries(afterThePin)) {
+        assert.deepEqual(imageStateAtFrontierFromHistory({events, currentFrontier: head, frontier: pin}), atThePin, label);
+      }
+      for (const [label, events] of Object.entries(inThePrefix)) {
+        assert.throws(
+          () => imageStateAtFrontierFromHistory({events, currentFrontier: head, frontier: pin}),
+          events === null ? TypeError : ImageHistoryIncompleteError, label,
+        );
+      }
+
       const records = await images.listRecords(IMAGE);
-      for (const [label, events] of Object.entries(faults)) {
-        const faulty = withHistory(images, async () => events);
-        const input = {images: faulty, imageId: IMAGE, pinnedFrontiers: [pin]};
+      // Each fault three times: a plan, a dry run and a collection. `refusal` judges the error.
+      const refusedThrice = async (label, service, refusal) => {
+        const {service: counting, counted} = countingPublications(service);
+        const from = backend.log.length;
+        const input = {images: counting, imageId: IMAGE, pinnedFrontiers: [pin]};
         for (const [step, run] of [
           ['plan', () => planImageGarbageCollection(input)],
           ['dry run', () => collectUnreachableImageRecords({...input, dryRun: true})],
@@ -286,24 +346,42 @@ for (const [name, createBackend] of BACKENDS) {
         ]) {
           const outcome = await run().then(() => null, (error) => error);
           assert.ok(
-            outcome instanceof (events === null ? TypeError : ImageHistoryIncompleteError),
+            outcome !== null && refusal(outcome),
             `${label}, ${step}: got ${outcome ? `${outcome.name}: ${outcome.message}` : 'an answer'}`,
           );
-          if (events !== null) {
-            assert.equal(outcome.frontier, pin, `${label}, ${step}`);
-          }
         }
-        assert.equal(await images.frontier(IMAGE), head, `${label}: something was written`);
+        assert.equal(counted.publications, 0, `${label}: a publication was asked for`);
+        assert.deepEqual(writesSince(backend.log, from), [], `${label}: something was written`);
+        assert.equal(await images.frontier(IMAGE), head, `${label}: the head moved`);
         assert.deepEqual(await images.listRecords(IMAGE), records, `${label}: the live records changed`);
+      };
+
+      // The capture: the fault is in the page its transaction answers.
+      for (const [label, events] of Object.entries({...inThePrefix, ...afterThePin})) {
+        const fault = withHistoryPages(backend, () => events);
+        try {
+          await refusedThrice(`a page, ${label}`, images, (error) => error instanceof ImageCaptureIncompleteError);
+        } finally {
+          backend.hooks.intercept = null;
+        }
+        assert.equal(fault.fired, 3, `${label}: the fault did not fire once for each attempt`);
       }
 
-      // The whole history: only B goes. A fault AFTER the pin is outside the prefix this pin needs.
-      const laterFault = withHistory(images, async () => whole.filter(({revision}) => revision !== pin + 1));
-      for (const service of [laterFault, images]) {
-        const receipt = await collect(service, {pinnedFrontiers: [pin], dryRun: true});
-        assert.deepEqual(receipt.sweptIds, ['B']);
-        assert.deepEqual(receipt.pinnedByFrontierIds.filter((id) => ['A', 'X', 'Y'].includes(id)), ['A', 'X']);
+      // The planner: the fault is in what the capture answered, whoever answered it.
+      for (const [label, events] of Object.entries({...inThePrefix, ...afterThePin})) {
+        let answered = 0;
+        const service = withCapture(images, (capture) => { answered += 1; return {...capture, events}; });
+        await refusedThrice(
+          `a capture answer, ${label}`, service,
+          (error) => error instanceof TypeError && /the capture of image switched lacks its history/.test(error.message),
+        );
+        assert.equal(answered, 3, `${label}: the fault did not fire once for each attempt`);
       }
+
+      // The whole history: only B goes.
+      const receipt = await collect(images, {pinnedFrontiers: [pin], dryRun: true});
+      assert.deepEqual(receipt.sweptIds, ['B']);
+      assert.deepEqual(receipt.pinnedByFrontierIds.filter((id) => ['A', 'X', 'Y'].includes(id)), ['A', 'X']);
       assert.deepEqual((await collect(images, {pinnedFrontiers: [pin]})).sweptIds, ['B']);
       assert.deepEqual(await live(images, ['A', 'B', 'X', 'Y']), ['A', 'X', 'Y']);
     });
@@ -331,45 +409,107 @@ for (const [name, createBackend] of BACKENDS) {
     });
   });
 
-  // A pin beyond the head is refused from the head alone, before the history is read: a failing
-  // history read must not be what the caller hears about an invalid pin.
-  test(`${name}: a pin beyond the head is refused before the history is read`, async () => {
-    await withImage(createBackend, async (images) => {
+  // The standalone reading checks a pin against the head BEFORE it reads the history: a failing
+  // history read must not be what its caller hears about an invalid pin. The collector has no head
+  // before its capture: head, records and history are read in the one transaction, and each pin is
+  // judged against the captured head after it. So the collector refuses an invalid pin as that
+  // from ONE capture and no other read, and a capture that fails is what its caller hears,
+  // whatever the pin.
+  test(`${name}: a pin beyond the head is refused before the standalone history read, and by the collector from its one capture`, async () => {
+    await withImage(createBackend, async (images, backend) => {
       await put(images, 'A');
       const head = await images.frontier(IMAGE);
       let reads = 0;
       const failing = withHistory(images, async () => { reads += 1; throw new Error('the history read failed'); });
-      await assert.rejects(planImageGarbageCollection({images: failing, imageId: IMAGE, pinnedFrontiers: [head + 50]}), RangeError);
       await assert.rejects(reconstructImageStateAtFrontier({images: failing, imageId: IMAGE, frontier: head + 50}), RangeError);
       await assert.rejects(reconstructImageStateAtFrontier({images: failing, imageId: IMAGE, frontier: -1}), TypeError);
       assert.equal(reads, 0);
-      // A valid pin does read it, and hears its failure.
-      await assert.rejects(planImageGarbageCollection({images: failing, imageId: IMAGE, pinnedFrontiers: [head]}), /the history read failed/);
+      // A valid frontier does read it, and hears its failure.
+      await assert.rejects(reconstructImageStateAtFrontier({images: failing, imageId: IMAGE, frontier: head}), /the history read failed/);
       assert.equal(reads, 1);
+
+      const input = {images, imageId: IMAGE, pinnedFrontiers: [head + 50]};
+      for (const [step, run] of [
+        ['plan', () => planImageGarbageCollection(input)],
+        ['dry run', () => collectUnreachableImageRecords({...input, dryRun: true})],
+        ['collection', () => collectUnreachableImageRecords(input)],
+      ]) {
+        const from = backend.log.length;
+        await assert.rejects(run(), RangeError, step);
+        const entries = backend.log.slice(from);
+        assert.equal(transactionsOf(entries).length, 1, `${step}: one capture`);
+        assert.deepEqual(entries.filter(({scope}) => scope === 'backend'), [], `${step}: a read outside the capture`);
+        assert.deepEqual(writesSince(backend.log, from), [], step);
+      }
+
+      // The history read of the capture fails: that is heard, for a valid pin and for an invalid one.
+      let fired = 0;
+      backend.hooks.intercept = (entry) => {
+        if (entry.op !== 'readStream' || entry.target !== H) return null;
+        fired += 1;
+        return {fail: new Error('the history read failed')};
+      };
+      try {
+        for (const pin of [head, head + 50]) {
+          const from = backend.log.length;
+          await assert.rejects(planImageGarbageCollection({images, imageId: IMAGE, pinnedFrontiers: [pin]}), /the history read failed/);
+          assert.equal(transactionsOf(backend.log.slice(from)).length, 1);
+        }
+      } finally {
+        backend.hooks.intercept = null;
+      }
+      assert.equal(fired, 2);
     });
   });
 
-  // The repair reads no more than the plan read before it: per pin, the head and the history once.
-  // The third head read is the plan's own: it reads the head before its first read and again after
-  // its last, and refuses a plan whose head moved in between (proposed ADR 0116, step S1).
-  test(`${name}: a plan with a pin reads the head and the history once for that pin, and nothing more`, async () => {
-    await withImage(createBackend, async (images) => {
+  // One capture, however many frontiers are pinned: the plan asks the Image service for one capture
+  // and for nothing else, the capture is one transaction, and three pins read exactly the
+  // operations one pin reads. The pins still decide: each keeps the reach of its own root.
+  test(`${name}: a plan with several pins reads one capture, and nothing more for three pins than for one`, async () => {
+    await withImage(createBackend, async (images, backend) => {
       await put(images, 'A');
       await images.setRoot(IMAGE, 'A');
-      const pin = await images.frontier(IMAGE);
-      const calls = {};
-      const counted = new Proxy(images, {
-        get(target, key) {
-          const value = target[key];
-          if (typeof value !== 'function') return value;
-          return (...args) => {
-            calls[key] = (calls[key] ?? 0) + 1;
-            return value.apply(target, args);
-          };
-        },
-      });
-      await planImageGarbageCollection({images: counted, imageId: IMAGE, pinnedFrontiers: [pin], preserveNamedBranches: false});
-      assert.deepEqual(calls, {getImage: 1, frontier: 3, listRecords: 1, history: 1});
+      const first = await images.frontier(IMAGE);
+      await put(images, 'B');
+      await images.setRoot(IMAGE, 'B');
+      const second = await images.frontier(IMAGE);
+      await put(images, 'C');
+      await images.setRoot(IMAGE, 'C');
+      const third = await images.frontier(IMAGE);
+      await put(images, 'D');
+      await images.setRoot(IMAGE, 'D');
+
+      const planned = async (pinnedFrontiers) => {
+        const calls = {};
+        const counted = new Proxy(images, {
+          get(target, key) {
+            const value = target[key];
+            if (typeof value !== 'function') return value;
+            return (...args) => {
+              calls[key] = (calls[key] ?? 0) + 1;
+              return value.apply(target, args);
+            };
+          },
+        });
+        const from = backend.log.length;
+        const plan = await planImageGarbageCollection({images: counted, imageId: IMAGE, pinnedFrontiers, preserveNamedBranches: false});
+        const entries = backend.log.slice(from);
+        assert.deepEqual(calls, {captureImageState: 1});
+        assert.deepEqual(entries.filter(({scope}) => scope === 'backend'), [], 'a read outside the capture');
+        const transactions = transactionsOf(entries);
+        assert.equal(transactions.length, 1, 'one transaction');
+        return {plan, operations: operationsOf(backend.log, transactions[0])};
+      };
+      const mine = (ids) => ids.filter((id) => ['A', 'B', 'C', 'D'].includes(id));
+      const one = await planned([first]);
+      const three = await planned([first, second, third]);
+      assert.deepEqual(three.operations, one.operations);
+      assert.equal(one.operations.filter((line) => line === `readStream ${H}`).length, 1, one.operations.join(' | '));
+      assert.deepEqual(three.plan.pinnedFrontiers, [first, second, third]);
+      assert.deepEqual(mine(one.plan.pinnedByFrontierIds), ['A']);
+      assert.deepEqual(mine(one.plan.sweptIds), ['B', 'C']);
+      assert.deepEqual(mine(three.plan.pinnedByFrontierIds), ['A', 'B', 'C']);
+      assert.deepEqual(mine(three.plan.sweptIds), []);
     });
   });
 }

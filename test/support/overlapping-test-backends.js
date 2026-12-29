@@ -80,7 +80,7 @@ function blockingBackend() {
       return inner;
     };
     const view = {};
-    for (const name of [...READS, 'put', 'append', 'appendAtRevision']) {
+    for (const name of [...READS, 'put', 'append', 'appendAtRevision', 'appendAfter', 'scanPage']) {
       view[name] = async (...args) => (await open())[name](...args);
     }
     let value;

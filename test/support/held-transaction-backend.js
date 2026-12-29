@@ -3,7 +3,9 @@ import {IMAGE_COLLECTION, history, records} from '../../src/image/storage-layout
 
 // Test-only (beads lagrange-images-ft9p, lagrange-images-inkr). A backend that holds the next
 // `transaction()` call until the test releases it, so a test can commit another writer exactly
-// between a writer's checks, which it makes before its transaction, and its commit. Nothing else
+// between a writer's checks, which it makes before its transaction, and its commit. With `skip`
+// it lets that many transaction() calls through first: the collector's first transaction is its
+// capture, which writes nothing, and its second is its publication. Nothing else
 // changes: every other member is the wrapped backend's own, bound to it. It counts the
 // `transaction()` calls it sees, so a test can tell that no writer ran its transaction again.
 function heldTransactionBackend(inner) {
@@ -12,8 +14,13 @@ function heldTransactionBackend(inner) {
   let attempts = 0;
   async function transaction(work, options) {
     calls += 1;
-    const hold = pending;
-    pending = null;
+    let hold = pending;
+    if (hold && hold.skip > 0) {
+      hold.skip -= 1;
+      hold = null;
+    } else {
+      pending = null;
+    }
     if (hold) {
       hold.reached();
       await hold.released;
@@ -25,12 +32,12 @@ function heldTransactionBackend(inner) {
       return work(candidate);
     }, options);
   }
-  function holdNextTransaction() {
+  function holdNextTransaction({skip = 0} = {}) {
     let reached;
     let release;
     const reachedPromise = new Promise((resolve) => { reached = resolve; });
     const released = new Promise((resolve) => { release = resolve; });
-    pending = {reached, released};
+    pending = {reached, released, skip};
     return {reached: reachedPromise, release};
   }
   return new Proxy(inner, {
@@ -63,10 +70,10 @@ async function rawState(backend, imageId) {
 // A `held` writer that settles before reaching a transaction is reported, not waited for.
 // With `imageId`, it also answers `afterOther`: that Image's raw state once `other` has finished
 // and before `held` goes on, so a test can require that a refused `held` changed nothing.
-async function interleave(backend, {held, other, imageId = null}) {
+async function interleave(backend, {held, other, imageId = null, skip = 0}) {
   const callsBefore = backend.transactionCalls;
   const attemptsBefore = backend.transactionAttempts;
-  const hold = backend.holdNextTransaction();
+  const hold = backend.holdNextTransaction({skip});
   const heldOutcome = settle(Promise.resolve().then(held));
   const first = await Promise.race([hold.reached.then(() => 'reached'), heldOutcome.then(() => 'settled')]);
   if (first === 'settled') {
