@@ -143,6 +143,20 @@ function isIntrinsicRootRecord(record, {imageRootObjectId = null, preserveSystem
   return false;
 }
 
+// The entry of one of the index's tables, or undefined. The tables are ordinary objects keyed by
+// names users choose (record ids, logical paths, representations), so an absent `constructor`
+// or `toString` would otherwise answer what every object inherits.
+function entryOf(table, key) {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+// A table of the index from its entries: an ordinary object, its public and serialized shape.
+// `Object.fromEntries` defines each entry as the table's own; assigning one named `__proto__`
+// would replace the table's prototype instead and lose the entry (bead lagrange-images-q2fn).
+function indexTable(entries) {
+  return Object.freeze(Object.fromEntries(entries));
+}
+
 function buildImageGraphIndex(records, {imageId = null} = {}) {
   if (!Array.isArray(records)) {
     throw new TypeError('buildImageGraphIndex requires an array of records');
@@ -176,33 +190,29 @@ function buildImageGraphIndex(records, {imageId = null} = {}) {
   }
 
   const sortedIds = [...recordsByIdMap.keys()].sort(compareText);
-  const recordsById = {};
-  for (const id of sortedIds) {
-    recordsById[id] = recordsByIdMap.get(id);
-  }
 
   const recordIdsByKind = {};
   for (const kind of DURABLE_RECORD_KINDS) {
     recordIdsByKind[kind] = dedupeSortedStrings(byKindBuckets.get(kind));
   }
 
-  const outgoingRefsById = {};
-  const outgoingLocalIdsById = {};
-  const outgoingExternalRefsById = {};
+  const outgoingRefsById = new Map();
+  const outgoingLocalIdsById = new Map();
+  const outgoingExternalRefsById = new Map();
   const incomingLocalSets = new Map(sortedIds.map((id) => [id, new Set()]));
 
-  const derivedFromByArtifactId = {};
+  const derivedFromByArtifactId = new Map();
   const dependentsOfSourceSets = new Map();
-  const dependenciesByArtifactId = {};
+  const dependenciesByArtifactId = new Map();
   const reverseDependencyLists = new Map();
   const logicalPathSets = new Map();
   const representationSets = new Map();
   const blocksByCodeArtifactSets = new Map();
 
   for (const id of sortedIds) {
-    const record = recordsById[id];
+    const record = recordsByIdMap.get(id);
     const refs = dedupeSortedObjectRefs(referencesOfRecord(record));
-    outgoingRefsById[id] = refs;
+    outgoingRefsById.set(id, refs);
 
     const localTargets = [];
     const externalTargets = [];
@@ -215,8 +225,8 @@ function buildImageGraphIndex(records, {imageId = null} = {}) {
         externalTargets.push(ref);
       }
     }
-    outgoingLocalIdsById[id] = dedupeSortedStrings(localTargets);
-    outgoingExternalRefsById[id] = Object.freeze(externalTargets);
+    outgoingLocalIdsById.set(id, dedupeSortedStrings(localTargets));
+    outgoingExternalRefsById.set(id, Object.freeze(externalTargets));
 
     if (record.kind === 'code-artifact') {
       const derivedSources = [];
@@ -228,7 +238,7 @@ function buildImageGraphIndex(records, {imageId = null} = {}) {
         }
         dependentsOfSourceSets.get(sourceRef.objectId).add(id);
       }
-      derivedFromByArtifactId[id] = dedupeSortedStrings(derivedSources);
+      derivedFromByArtifactId.set(id, dedupeSortedStrings(derivedSources));
 
       const depEntries = [];
       for (const dep of record.dependencies ?? []) {
@@ -255,7 +265,7 @@ function buildImageGraphIndex(records, {imageId = null} = {}) {
         if (roleOrder !== 0) return roleOrder;
         return compareText(left.artifactId, right.artifactId);
       });
-      dependenciesByArtifactId[id] = Object.freeze(depEntries);
+      dependenciesByArtifactId.set(id, Object.freeze(depEntries));
 
       if (typeof record.logicalPath === 'string' && record.logicalPath.length > 0) {
         if (!logicalPathSets.has(record.logicalPath)) {
@@ -281,39 +291,39 @@ function buildImageGraphIndex(records, {imageId = null} = {}) {
     }
   }
 
-  const incomingLocalIdsById = {};
+  const incomingLocalIdsById = new Map();
   for (const id of sortedIds) {
-    incomingLocalIdsById[id] = dedupeSortedStrings(incomingLocalSets.get(id));
+    incomingLocalIdsById.set(id, dedupeSortedStrings(incomingLocalSets.get(id)));
   }
 
-  const dependentsOfSourceByArtifactId = {};
+  const dependentsOfSourceByArtifactId = new Map();
   for (const [sourceId, set] of [...dependentsOfSourceSets.entries()].sort(([a], [b]) => compareText(a, b))) {
-    dependentsOfSourceByArtifactId[sourceId] = dedupeSortedStrings(set);
+    dependentsOfSourceByArtifactId.set(sourceId, dedupeSortedStrings(set));
   }
 
-  const reverseDependenciesByArtifactId = {};
+  const reverseDependenciesByArtifactId = new Map();
   for (const [targetId, list] of [...reverseDependencyLists.entries()].sort(([a], [b]) => compareText(a, b))) {
     const sorted = [...list].sort((left, right) => {
       const roleOrder = compareText(left.role, right.role);
       if (roleOrder !== 0) return roleOrder;
       return compareText(left.dependentArtifactId, right.dependentArtifactId);
     });
-    reverseDependenciesByArtifactId[targetId] = Object.freeze(sorted);
+    reverseDependenciesByArtifactId.set(targetId, Object.freeze(sorted));
   }
 
-  const artifactsByLogicalPath = {};
+  const artifactsByLogicalPath = new Map();
   for (const [logicalPath, set] of [...logicalPathSets.entries()].sort(([a], [b]) => compareText(a, b))) {
-    artifactsByLogicalPath[logicalPath] = dedupeSortedStrings(set);
+    artifactsByLogicalPath.set(logicalPath, dedupeSortedStrings(set));
   }
 
-  const artifactsByRepresentation = {};
+  const artifactsByRepresentation = new Map();
   for (const [rep, set] of [...representationSets.entries()].sort(([a], [b]) => compareText(a, b))) {
-    artifactsByRepresentation[rep] = dedupeSortedStrings(set);
+    artifactsByRepresentation.set(rep, dedupeSortedStrings(set));
   }
 
-  const blocksByCodeArtifactId = {};
+  const blocksByCodeArtifactId = new Map();
   for (const [codeId, set] of [...blocksByCodeArtifactSets.entries()].sort(([a], [b]) => compareText(a, b))) {
-    blocksByCodeArtifactId[codeId] = dedupeSortedStrings(set);
+    blocksByCodeArtifactId.set(codeId, dedupeSortedStrings(set));
   }
 
   return Object.freeze({
@@ -321,19 +331,19 @@ function buildImageGraphIndex(records, {imageId = null} = {}) {
     imageId: resolvedImageId,
     recordCount: sortedIds.length,
     recordIds: Object.freeze(sortedIds),
-    recordsById: Object.freeze(recordsById),
+    recordsById: indexTable(sortedIds.map((id) => [id, recordsByIdMap.get(id)])),
     recordIdsByKind: Object.freeze(recordIdsByKind),
-    outgoingRefsById: Object.freeze(outgoingRefsById),
-    outgoingLocalIdsById: Object.freeze(outgoingLocalIdsById),
-    outgoingExternalRefsById: Object.freeze(outgoingExternalRefsById),
-    incomingLocalIdsById: Object.freeze(incomingLocalIdsById),
-    derivedFromByArtifactId: Object.freeze(derivedFromByArtifactId),
-    dependentsOfSourceByArtifactId: Object.freeze(dependentsOfSourceByArtifactId),
-    dependenciesByArtifactId: Object.freeze(dependenciesByArtifactId),
-    reverseDependenciesByArtifactId: Object.freeze(reverseDependenciesByArtifactId),
-    artifactsByLogicalPath: Object.freeze(artifactsByLogicalPath),
-    artifactsByRepresentation: Object.freeze(artifactsByRepresentation),
-    blocksByCodeArtifactId: Object.freeze(blocksByCodeArtifactId),
+    outgoingRefsById: indexTable(outgoingRefsById),
+    outgoingLocalIdsById: indexTable(outgoingLocalIdsById),
+    outgoingExternalRefsById: indexTable(outgoingExternalRefsById),
+    incomingLocalIdsById: indexTable(incomingLocalIdsById),
+    derivedFromByArtifactId: indexTable(derivedFromByArtifactId),
+    dependentsOfSourceByArtifactId: indexTable(dependentsOfSourceByArtifactId),
+    dependenciesByArtifactId: indexTable(dependenciesByArtifactId),
+    reverseDependenciesByArtifactId: indexTable(reverseDependenciesByArtifactId),
+    artifactsByLogicalPath: indexTable(artifactsByLogicalPath),
+    artifactsByRepresentation: indexTable(artifactsByRepresentation),
+    blocksByCodeArtifactId: indexTable(blocksByCodeArtifactId),
   });
 }
 
@@ -365,9 +375,9 @@ function findOutgoingReferences(indexOrRecords, sourceId, {transitive = false} =
   }
   const index = ensureGraphIndex(indexOrRecords);
   if (!transitive) {
-    return index.outgoingLocalIdsById[sourceId] ?? Object.freeze([]);
+    return entryOf(index.outgoingLocalIdsById, sourceId) ?? Object.freeze([]);
   }
-  return traverseAdjacency([sourceId], (id) => index.outgoingLocalIdsById[id]);
+  return traverseAdjacency([sourceId], (id) => entryOf(index.outgoingLocalIdsById, id));
 }
 
 function findIncomingReferences(indexOrRecords, targetId, {transitive = false} = {}) {
@@ -376,9 +386,9 @@ function findIncomingReferences(indexOrRecords, targetId, {transitive = false} =
   }
   const index = ensureGraphIndex(indexOrRecords);
   if (!transitive) {
-    return index.incomingLocalIdsById[targetId] ?? Object.freeze([]);
+    return entryOf(index.incomingLocalIdsById, targetId) ?? Object.freeze([]);
   }
-  return traverseAdjacency([targetId], (id) => index.incomingLocalIdsById[id]);
+  return traverseAdjacency([targetId], (id) => entryOf(index.incomingLocalIdsById, id));
 }
 
 function findDerivedArtifacts(indexOrRecords, sourceArtifactId, {transitive = true} = {}) {
@@ -387,14 +397,14 @@ function findDerivedArtifacts(indexOrRecords, sourceArtifactId, {transitive = tr
   }
   const index = ensureGraphIndex(indexOrRecords);
   const artifactIds = transitive
-    ? traverseAdjacency([sourceArtifactId], (id) => index.dependentsOfSourceByArtifactId[id])
-    : index.dependentsOfSourceByArtifactId[sourceArtifactId] ?? Object.freeze([]);
+    ? traverseAdjacency([sourceArtifactId], (id) => entryOf(index.dependentsOfSourceByArtifactId, id))
+    : entryOf(index.dependentsOfSourceByArtifactId, sourceArtifactId) ?? Object.freeze([]);
   const artifacts = Object.freeze(
-    artifactIds.map((id) => index.recordsById[id]).filter(Boolean),
+    artifactIds.map((id) => entryOf(index.recordsById, id)).filter(Boolean),
   );
   const blockIds = [];
   for (const id of artifactIds) {
-    for (const blockId of index.blocksByCodeArtifactId[id] ?? []) {
+    for (const blockId of entryOf(index.blocksByCodeArtifactId, id) ?? []) {
       blockIds.push(blockId);
     }
   }
@@ -412,10 +422,10 @@ function findArtifactSources(indexOrRecords, artifactId, {transitive = true} = {
   }
   const index = ensureGraphIndex(indexOrRecords);
   const sourceArtifactIds = transitive
-    ? traverseAdjacency([artifactId], (id) => index.derivedFromByArtifactId[id])
-    : index.derivedFromByArtifactId[artifactId] ?? Object.freeze([]);
+    ? traverseAdjacency([artifactId], (id) => entryOf(index.derivedFromByArtifactId, id))
+    : entryOf(index.derivedFromByArtifactId, artifactId) ?? Object.freeze([]);
   const sourceArtifacts = Object.freeze(
-    sourceArtifactIds.map((id) => index.recordsById[id]).filter(Boolean),
+    sourceArtifactIds.map((id) => entryOf(index.recordsById, id)).filter(Boolean),
   );
   return Object.freeze({
     artifactId,
@@ -430,12 +440,12 @@ function findArtifactDependents(indexOrRecords, targetArtifactId, {transitive = 
   }
   const index = ensureGraphIndex(indexOrRecords);
   const directNeighbors = (id) =>
-    (index.reverseDependenciesByArtifactId[id] ?? []).map((entry) => entry.dependentArtifactId);
+    (entryOf(index.reverseDependenciesByArtifactId, id) ?? []).map((entry) => entry.dependentArtifactId);
   const dependentArtifactIds = transitive
     ? traverseAdjacency([targetArtifactId], directNeighbors)
     : dedupeSortedStrings(directNeighbors(targetArtifactId));
   const dependentArtifacts = Object.freeze(
-    dependentArtifactIds.map((id) => index.recordsById[id]).filter(Boolean),
+    dependentArtifactIds.map((id) => entryOf(index.recordsById, id)).filter(Boolean),
   );
   return Object.freeze({
     targetArtifactId,
@@ -449,9 +459,9 @@ function findArtifactsByLogicalPath(indexOrRecords, logicalPath) {
     throw new TypeError('findArtifactsByLogicalPath requires a non-empty string logicalPath');
   }
   const index = ensureGraphIndex(indexOrRecords);
-  const artifactIds = index.artifactsByLogicalPath[logicalPath] ?? Object.freeze([]);
+  const artifactIds = entryOf(index.artifactsByLogicalPath, logicalPath) ?? Object.freeze([]);
   const artifacts = Object.freeze(
-    artifactIds.map((id) => index.recordsById[id]).filter(Boolean),
+    artifactIds.map((id) => entryOf(index.recordsById, id)).filter(Boolean),
   );
   return Object.freeze({
     logicalPath,
@@ -467,7 +477,7 @@ function discoverDefaultImageRoots(
   const index = ensureGraphIndex(indexOrRecords, {imageId});
   const roots = [];
   for (const id of index.recordIds) {
-    const record = index.recordsById[id];
+    const record = entryOf(index.recordsById, id);
     if (isIntrinsicRootRecord(record, {imageRootObjectId, preserveSystemShapes})) {
       roots.push(id);
     }
@@ -494,7 +504,7 @@ function normalizeRootId(entry, imageId) {
 function groupIdsByKind(ids, recordsById) {
   const buckets = new Map(DURABLE_RECORD_KINDS.map((kind) => [kind, []]));
   for (const id of ids) {
-    const record = recordsById[id];
+    const record = entryOf(recordsById, id);
     if (record && buckets.has(record.kind)) {
       buckets.get(record.kind).push(id);
     }
@@ -562,14 +572,14 @@ function computeReachableImageClosure({
 
   while (queue.length > 0) {
     const currentId = queue.shift();
-    for (const targetId of index.outgoingLocalIdsById[currentId] ?? []) {
+    for (const targetId of entryOf(index.outgoingLocalIdsById, currentId) ?? []) {
       if (!reachableSet.has(targetId)) {
         reachableSet.add(targetId);
         queue.push(targetId);
       }
     }
     if (includeDerivedArtifacts) {
-      for (const derivedId of index.dependentsOfSourceByArtifactId[currentId] ?? []) {
+      for (const derivedId of entryOf(index.dependentsOfSourceByArtifactId, currentId) ?? []) {
         if (Object.hasOwn(index.recordsById, derivedId) && !reachableSet.has(derivedId)) {
           reachableSet.add(derivedId);
           queue.push(derivedId);
@@ -585,7 +595,7 @@ function computeReachableImageClosure({
 
   const externalRefs = [];
   for (const id of reachableIds) {
-    for (const ref of index.outgoingExternalRefsById[id] ?? []) {
+    for (const ref of entryOf(index.outgoingExternalRefsById, id) ?? []) {
       externalRefs.push(ref);
     }
   }
@@ -601,8 +611,8 @@ function computeReachableImageClosure({
     unreachableIds,
     reachableByKind: groupIdsByKind(reachableIds, index.recordsById),
     unreachableByKind: groupIdsByKind(unreachableIds, index.recordsById),
-    reachableRecords: Object.freeze(reachableIds.map((id) => index.recordsById[id])),
-    unreachableRecords: Object.freeze(unreachableIds.map((id) => index.recordsById[id])),
+    reachableRecords: Object.freeze(reachableIds.map((id) => entryOf(index.recordsById, id))),
+    unreachableRecords: Object.freeze(unreachableIds.map((id) => entryOf(index.recordsById, id))),
     externalRefs: dedupeSortedObjectRefs(externalRefs),
     index,
   });
@@ -727,7 +737,7 @@ async function planCollection({
     sweptByKind: closure.unreachableByKind,
     externalRefs: closure.externalRefs,
   });
-  return {plan, versionOf: (id) => currentIndex.recordsById[id]?._version};
+  return {plan, versionOf: (id) => entryOf(currentIndex.recordsById, id)?._version};
 }
 
 async function planImageGarbageCollection(options = {}) {
