@@ -108,12 +108,13 @@ async function freePorts(count) {
 }
 
 // The one configuration of every node in the formation. Only identity, listeners and data
-// directory differ; replication, logging and workers are the lane's unchanged settings.
-function nodeConfiguration({id, dataDir, ports: [restApiPort, wsPort, websocketPort]}) {
+// directory differ; replication, logging and workers are the lane's unchanged settings. Only the
+// diagnostic Core observation (fixtures/real-lagrange-core-observation.js) passes another level.
+function nodeConfiguration({id, dataDir, ports: [restApiPort, wsPort, websocketPort], logLevel = 'error'}) {
   mkdirSync(dataDir, {recursive: true});
   return {
     admin: {websocketPort},
-    logging: {level: 'error', prettyPrint: false},
+    logging: {level: logLevel, prettyPrint: false},
     messageGroup: {replicaCount: 3},
     node: {id, address: `localhost:${restApiPort}`, hostId: HOST_ID, restApiPort, wsPort},
     partition: {defaultReplicaCount: 3},
@@ -125,11 +126,12 @@ function nodeConfiguration({id, dataDir, ports: [restApiPort, wsPort, websocketP
 // A fresh node joins only through SEED_NODE_ADDRESS in the environment Core snapshots at
 // createEmbeddedLagrange (src/entrypoint-runtime-join-decision.js:396-397; config
 // node.seedNodeAddress does not decide it), so the seed must not inherit one.
-async function startCorePeer({role, configuration, seedNodeAddress = null, lagrangeSpecifier}) {
+async function startCorePeer({role, configuration, seedNodeAddress = null, lagrangeSpecifier, environment = null}) {
   installExitHook();
   const env = {...process.env};
   delete env.SEED_NODE_ADDRESS;
   if (seedNodeAddress) env.SEED_NODE_ADDRESS = seedNodeAddress;
+  if (environment) Object.assign(env, environment);
   const child = fork(PEER_PATH, [JSON.stringify(configuration), lagrangeSpecifier], {
     env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -268,23 +270,30 @@ function describeCoreSource() {
 // lagrangeSpecifier is the module the peers enter; only the composition's own unit test replaces the
 // public package with a stub (test/real-lagrange-core-peer.test.js), and the application node always
 // enters the adapter's default.
-export async function composeCoreFormation({dataDir, applicationNodeId, lagrangeSpecifier = 'lagrange-server'}) {
+// `observation` is the DIAGNOSTIC Core observation's input and is absent everywhere else: a logging
+// level for all three nodes (null keeps 'error') and `environmentFor(role)`, the extra environment
+// of each Core process (the application process's own is set beside SEED_NODE_ADDRESS below).
+export async function composeCoreFormation({dataDir, applicationNodeId, lagrangeSpecifier = 'lagrange-server',
+  observation = null}) {
   const ports = await freePorts(9);
+  const logLevel = observation?.logLevel || 'error';
   const seedConfiguration = {
-    ...nodeConfiguration({id: PEER_NODE_IDS.seed, dataDir: join(dataDir, 'core-seed'), ports: ports.slice(0, 3)}),
+    ...nodeConfiguration({id: PEER_NODE_IDS.seed, dataDir: join(dataDir, 'core-seed'), ports: ports.slice(0, 3),
+      logLevel}),
     formation: {declaredHostCount: DECLARED_HOST_COUNT},
   };
   const joinerConfiguration = nodeConfiguration({
-    id: PEER_NODE_IDS.joiner, dataDir: join(dataDir, 'core-joiner'), ports: ports.slice(3, 6)});
+    id: PEER_NODE_IDS.joiner, dataDir: join(dataDir, 'core-joiner'), ports: ports.slice(3, 6), logLevel});
   const applicationConfiguration = nodeConfiguration({
-    id: applicationNodeId, dataDir: join(dataDir, 'application'), ports: ports.slice(6, 9)});
+    id: applicationNodeId, dataDir: join(dataDir, 'application'), ports: ports.slice(6, 9), logLevel});
   const seedNodeAddress = seedConfiguration.node.address;
   const peers = [];
   let readiness;
   try {
-    peers.push(await startCorePeer({role: 'seed', configuration: seedConfiguration, lagrangeSpecifier}));
+    peers.push(await startCorePeer({role: 'seed', configuration: seedConfiguration, lagrangeSpecifier,
+      environment: observation?.environmentFor('seed') ?? null}));
     peers.push(await startCorePeer({role: 'joiner', configuration: joinerConfiguration, seedNodeAddress,
-      lagrangeSpecifier}));
+      lagrangeSpecifier, environment: observation?.environmentFor('joiner') ?? null}));
     readiness = await waitForPeerFormation(peers[0], peers.map(({nodeId}) => nodeId));
   } catch (error) {
     pendingReadiness = null;
@@ -297,6 +306,8 @@ export async function composeCoreFormation({dataDir, applicationNodeId, lagrange
     throw error;
   }
   process.env.SEED_NODE_ADDRESS = seedNodeAddress;
+  // Before the application process creates its embedded runtime, which snapshots the environment.
+  if (observation) Object.assign(process.env, observation.environmentFor('application'));
   const topology = {
     processes: 3,
     physicalHosts: 1,

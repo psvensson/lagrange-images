@@ -115,7 +115,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      # Integration proof pin: released Lagrange v0.4.4 at dee0bcb7 (lagrange-server 0.4.4). The
+      # DIAGNOSTIC ONLY, never merged: Lagrange main at f3357df (2026-12-24), not a release and not
+      # a qualified pin; main keeps released v0.4.4 at dee0bcb7. The
       # lane forms three Core processes on this one runner with its truthful host identity
       # (fixtures/real-lagrange-core-peer.js): a seed and a joiner peer, observed ready through
       # Core's own two-node formation facts, then the application process joining last through the
@@ -129,7 +130,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: psvensson/lagrange
-          ref: dee0bcb700d79db489044571a6c3a0cd1120ff71
+          ref: f3357df385eadb912277f972c6f7bf76c113e755
           path: .integration/lagrange
       - uses: actions/setup-node@v7
         with:
@@ -147,6 +148,57 @@ jobs:
         run: node --test test/lagrange-backend-real.test.js
         env:
           LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
+
+  # DIAGNOSTIC ONLY, never merged. The application witness: native Life published through the
+  # guarded seam, run, tested through its own native Project test and read back by a reopened
+  # Images runtime, over the same three-process formation and Core revision as
+  # lagrange-backend-integration (test/lagrange-application-real.test.js keeps the pins equal).
+  # Its own runner; continue-on-error keeps a red result from failing the workflow run. Scope:
+  # three processes on one hosted runner, source checkout; not physical multi-host, not an
+  # installed package, not distributed recovery. One run is one observation, not a qualification.
+  lagrange-application-witness:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # 35 min: the required lane's 15-minute setup allowance plus the witness's 920 s parent bound
+    # (fixtures/real-lagrange-suite.js), so its own phase watchdogs always report first.
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: psvensson/lagrange
+          ref: f3357df385eadb912277f972c6f7bf76c113e755
+          path: .integration/lagrange
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts
+      - run: npm ci --omit=dev
+        working-directory: .integration/lagrange
+      - name: Link the public Lagrange package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p node_modules
+          ln -s ../.integration/lagrange node_modules/lagrange-server
+      - name: Publish, run, test and recover native Life on real Lagrange
+        run: node --test test/lagrange-application-real.test.js
+        env:
+          LAGRANGE_IMAGES_REAL_LAGRANGE: '1'
+          # Per-process Core log files, public-API topology snapshots and the session observer
+          # (fixtures/real-lagrange-core-observation.js); Core logs at info.
+          LAGRANGE_IMAGES_CORE_OBSERVATION_DIR: ${{ runner.temp }}/lagrange-core-observation
+          LAGRANGE_IMAGES_CORE_OBSERVATION_LOG_LEVEL: info
+      # A diagnostic artifact, not a proof receipt. On a passed or failed witness; a cancelled run
+      # uploads nothing.
+      - name: Upload the Core observation
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lagrange-core-observation-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lagrange-core-observation
+          if-no-files-found: warn
+          retention-days: 7
 
   # The Cargo/rustc OCI boundary's only real proof (ADR 0077). Everything else about that provider
   # is tested through a fake runner, so without this job nothing in CI shows that a real compiler
