@@ -350,6 +350,8 @@ for (const [name, createBackend] of BACKENDS) {
   });
 
   // The repair reads no more than the plan read before it: per pin, the head and the history once.
+  // The third head read is the plan's own: it reads the head before its first read and again after
+  // its last, and refuses a plan whose head moved in between (proposed ADR 0116, step S1).
   test(`${name}: a plan with a pin reads the head and the history once for that pin, and nothing more`, async () => {
     await withImage(createBackend, async (images) => {
       await put(images, 'A');
@@ -367,7 +369,7 @@ for (const [name, createBackend] of BACKENDS) {
         },
       });
       await planImageGarbageCollection({images: counted, imageId: IMAGE, pinnedFrontiers: [pin], preserveNamedBranches: false});
-      assert.deepEqual(calls, {getImage: 1, frontier: 2, listRecords: 1, history: 1});
+      assert.deepEqual(calls, {getImage: 1, frontier: 3, listRecords: 1, history: 1});
     });
   });
 }
