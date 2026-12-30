@@ -420,7 +420,11 @@ async function createProjectWorkItem({
   return readProjectWorkItem({images, imageId, projectId, workItemId});
 }
 
-async function readProjectWorkItem({images, imageId, projectId = null, workItemId = null, objectId = null} = {}) {
+// ONE observation of a work item: the stored record, and the public fields projected from that
+// same record. An update takes both what it keeps and the version it writes at from here, so
+// nothing committed between two reads can be replaced (bead lagrange-images-inkr). The record,
+// and so its version, stays inside this module.
+async function observeProjectWorkItem({images, imageId, projectId = null, workItemId = null, objectId = null}) {
   requiredText(imageId, 'imageId');
   const id = objectId
     ? requiredText(objectId, 'objectId')
@@ -432,7 +436,7 @@ async function readProjectWorkItem({images, imageId, projectId = null, workItemI
   ) {
     return null;
   }
-  return deepFreeze({
+  const item = deepFreeze({
     workItemId: record.slots[WORK_ITEM_SLOT.workItemId]?.value ?? workItemId ?? id,
     projectId: record.slots[WORK_ITEM_SLOT.projectId]?.value ?? projectId ?? '',
     title: record.slots[WORK_ITEM_SLOT.title]?.value ?? '',
@@ -443,6 +447,11 @@ async function readProjectWorkItem({images, imageId, projectId = null, workItemI
     relatedTargets: [...(record.indexed ?? [])],
     target: objectRef(imageId, id),
   });
+  return {id, record, item};
+}
+
+async function readProjectWorkItem({images, imageId, projectId = null, workItemId = null, objectId = null} = {}) {
+  return (await observeProjectWorkItem({images, imageId, projectId, workItemId, objectId}))?.item ?? null;
 }
 
 async function updateProjectWorkItem({
@@ -457,12 +466,11 @@ async function updateProjectWorkItem({
   assignee,
   relatedTargets,
 } = {}) {
-  const current = await readProjectWorkItem({images, imageId, projectId, workItemId});
-  if (!current) {
+  const observed = await observeProjectWorkItem({images, imageId, projectId, workItemId});
+  if (!observed) {
     throw new TypeError(`Project work item not found: ${workItemId} in Project ${projectId}`);
   }
-  const id = projectWorkItemObjectId(projectId, workItemId);
-  const record = await images.getObject(imageId, id);
+  const {id, record, item: current} = observed;
   const nextTitle = title !== undefined ? requiredText(title, 'work item title') : current.title;
   const nextDesc = description !== undefined ? optionalText(description, 'description', '') : current.description;
   const nextStatus = status !== undefined ? assertWorkItemStatus(status) : current.status;
