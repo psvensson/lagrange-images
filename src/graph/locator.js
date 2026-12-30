@@ -1,5 +1,6 @@
 import {assertBackend} from '../backend/backend-contract.js';
 import {IMAGE_COLLECTION, records} from '../image/storage-layout.js';
+import {TupleMap} from '../support/tuple-map.js';
 import {isObjectRef} from '../value/scalars.js';
 
 const WHOLE_IMAGE_RESIDENCY = 'whole-image/v1';
@@ -34,7 +35,9 @@ function isRemoteResidency(residency) {
 
 class ObjectLocator {
   #residencies = new Map();
-  #objectResidencies = new Map();
+  // Keyed by the identity tuple [imageId, objectId], never a joined string: both ids are arbitrary
+  // text, so no separator keeps two distinct pairs apart (bead lagrange-images-najk).
+  #objectResidencies = new TupleMap(2);
   #peers = new Map();
 
   constructor({backend, peers = {}} = {}) {
@@ -82,7 +85,7 @@ class ObjectLocator {
       return;
     }
     if (!isObjectRef(ref)) throw new TypeError('object locator invalidate requires an ObjectRef');
-    this.#objectResidencies.delete(`${ref.imageId}\0${ref.objectId}`);
+    this.#objectResidencies.delete([ref.imageId, ref.objectId]);
     this.#residencies.delete(ref.imageId);
   }
 
@@ -120,7 +123,7 @@ class ObjectLocator {
       return await this.locateImage(ref.imageId);
     }
 
-    const key = `${ref.imageId}\0${ref.objectId}`;
+    const key = [ref.imageId, ref.objectId];
     const cachedObject = this.#objectResidencies.get(key);
     if (cachedObject) return cachedObject;
 
