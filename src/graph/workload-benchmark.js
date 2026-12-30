@@ -438,7 +438,8 @@ async function evaluateImagePartitioningAndIndexing({
       for (const valRef of collectObjectValueRefs(sourceRec)) {
         if (valRef.imageId !== imgId) continue;
         const targetPart = partitionById.get(valRef.objectId);
-        const targetRec = index.recordsById[valRef.objectId];
+        // An absent record named like an inherited property (`constructor`) is absent.
+        const targetRec = Object.hasOwn(index.recordsById, valRef.objectId) ? index.recordsById[valRef.objectId] : undefined;
         if (targetPart === 'mutable-domain') {
           mutableDomainInternalObjectEdges += 1;
         } else if (targetRec && isSharedLanguageOrKernelObject(targetRec)) {
