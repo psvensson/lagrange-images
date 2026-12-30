@@ -1,19 +1,13 @@
 import {createBackend} from './backend/create-backend.js';
 import {getDefaultCryptoProvider, setDefaultCryptoProvider} from './support/default-crypto.js';
 import {createNodeCryptoProvider} from './support/node-crypto-provider.js';
-import {createSmalltalkTemporaryInitializer} from './language/smalltalk-kernel.js';
 import {
-  SMALLTALK_KERNEL_PRIMITIVE_V1,
-  createSmalltalkKernelPrimitiveV1Executor,
-} from './language/smalltalk-primitives.js';
-import {
-  CompilationService,
-  createDefaultCodeCompilerRegistry,
-  createDefaultCompilationGroupCompilerRegistry,
-} from './compilation/index.js';
-import {DispatchRegistry, InvocationService} from './dispatch/invocation-service.js';
-import {ActivationExecutor, createDefaultCodeExecutorRegistry} from './execution/executor.js';
-import {createAuthorityService} from './authority/index.js';
+  composeCompilation,
+  composeDispatch,
+  composeExecution,
+  composeImages,
+} from './runtime-composition.js';
+import {createDefaultCodeExecutorRegistry} from './execution/executor.js';
 import {ComponentHostImportRegistry} from './callable/host-import-registry.js';
 import {
   ForeignRuntimeDefinitionBindingRegistry,
@@ -25,12 +19,6 @@ import {
 import {
   ImageService, RecordPublicationNotCommittedError, RecordPublicationOutcomeUnknownError,
 } from './image/graph-image-service.js';
-import {
-  MethodDictionaryValidationCache,
-  SYMMETRIC_SMALLTALK_ID,
-  createDefaultLanguagePlatform,
-  createSymmetricSmalltalkDispatcher,
-} from './language/index.js';
 import {ToolchainProviderRegistry, ToolchainService} from './toolchain/index.js';
 
 // The Node composition root installs the Node reference crypto provider exactly once,
@@ -44,33 +32,16 @@ try {
   setDefaultCryptoProvider(createNodeCryptoProvider());
 }
 
+// The stages this root shares with the portable root (images, compilation, dispatch, execution)
+// come from `src/runtime-composition.js`, the one implementation of them (bead
+// lagrange-images-2n9x). What is Node-specific stays here and explicit: the auto-selecting backend
+// default, the toolchain, foreign-runtime and Component host-import services, the full default
+// executor registry, and shutdown.
 async function createRuntime(options = {}) {
   const backend = await createBackend(options.backend ?? {});
   await backend.start();
-  const images = new ImageService({
-    backend,
-    clock: options.clock,
-    locator: options.locator,
-    remoteResolution: options.remoteResolution,
-    peers: options.peers,
-  });
-  const languages = createDefaultLanguagePlatform();
-
-  const codeCompilers = createDefaultCodeCompilerRegistry();
-  for (const entry of options.codeCompilers ?? []) {
-    if (!Array.isArray(entry) || entry.length !== 3) {
-      throw new TypeError('codeCompilers entries must be [sourceRepresentation, targetRepresentation, compiler]');
-    }
-    codeCompilers.register(entry[0], entry[1], entry[2]);
-  }
-  const groupCompilers = createDefaultCompilationGroupCompilerRegistry();
-  for (const entry of options.groupCompilers ?? []) {
-    if (!Array.isArray(entry) || entry.length !== 3) {
-      throw new TypeError('groupCompilers entries must be [policyId, targetRepresentation, compiler]');
-    }
-    groupCompilers.register(entry[0], entry[1], entry[2]);
-  }
-  const compilation = new CompilationService({images, compilers: codeCompilers, groupCompilers});
+  const {images, languages} = composeImages(backend, options);
+  const {codeCompilers, groupCompilers, compilation} = composeCompilation(images, options);
 
   const toolchainProviders = new ToolchainProviderRegistry();
   for (const entry of options.toolchainProviders ?? []) {
@@ -104,21 +75,10 @@ async function createRuntime(options = {}) {
     bindings: foreignRuntimeDefinitionBindings,
   });
 
-  // ADR 0049 decision 5a. Shared across the runtime's Symmetric Smalltalk dispatcher and its
-  // kernel-primitive executor so `super` sends and ordinary sends validate a MethodDictionary
-  // once per `_version` rather than once per `super` send.
-  const smalltalkValidationCache = new MethodDictionaryValidationCache();
-  const dispatchers = new DispatchRegistry();
-  for (const [languageId, dispatcher] of Object.entries(options.dispatchers ?? {})) {
-    dispatchers.register(languageId, dispatcher);
-  }
-  if (!dispatchers.has(SYMMETRIC_SMALLTALK_ID)) {
-    dispatchers.register(
-      SYMMETRIC_SMALLTALK_ID,
-      createSymmetricSmalltalkDispatcher({validationCache: smalltalkValidationCache}),
-    );
-  }
-  const invocations = new InvocationService({images, dispatchers});
+  // The dispatch stage result also carries the runtime's one MethodDictionary validation cache
+  // (ADR 0049 decision 5a) on to `composeExecution`; this root never names it.
+  const dispatch = composeDispatch(images, options);
+  const {dispatchers, invocations} = dispatch;
 
   // Runtime-local: the durable binding says which host interfaces a program may import;
   // this says which implementation satisfies them in this deployment.
@@ -140,40 +100,11 @@ async function createRuntime(options = {}) {
     // Smalltalk allocation lane uses (a test has to be able to force a collision).
     creationObjectIds: options.smalltalkObjectIds,
   });
-  // ADR 0046 decision 2a. A language-owned executor is registered here, by the composition root, and
-  // never inside `createDefaultCodeExecutorRegistry` — `src/language` already imports
-  // `src/execution`, so registering it there would close a dependency cycle that the `export *`
-  // barrel turns into an import-time failure naming neither file. This is the same route ADR 0044
-  // decision 8's `temporaryInitializer` takes just below: language-owned execution policy enters
-  // through composition, so execution never depends on language.
-  for (const [representation, executor] of Object.entries(options.codeExecutors ?? {})) {
-    codeExecutors.register(representation, executor);
-  }
-  // Registered only if the embedder did not supply their own, the same way the Symmetric Smalltalk
-  // dispatcher is registered above. Registering unconditionally would make an explicit override a
-  // hard `ExecutorRegistrationError` from `createRuntime` itself rather than a supported choice.
-  if (!codeExecutors.has(SMALLTALK_KERNEL_PRIMITIVE_V1)) {
-    codeExecutors.register(
-      SMALLTALK_KERNEL_PRIMITIVE_V1,
-      createSmalltalkKernelPrimitiveV1Executor({
-        // Object identity is runtime machinery rather than durable class semantics, so it is
-        // injectable — a test has to be able to force a collision.
-        ...(options.smalltalkObjectIds === undefined ? {} : {newObjectId: options.smalltalkObjectIds}),
-        validationCache: smalltalkValidationCache,
-      }),
-    );
-  }
-  // The authority service is a control-plane surface: the embedder may issue and revoke
-  // contexts through `runtime.authority`, and executors never see it.
-  const authority = options.authority ?? createAuthorityService();
-  const executor = new ActivationExecutor({
-    images,
-    executors: codeExecutors,
-    invocations,
-    authority,
-    // ADR 0044 decision 8. The policy is the language's; the mechanism is the execution layer's.
-    temporaryInitializer: createSmalltalkTemporaryInitializer(),
-  });
+  // Embedder executor overrides, then the language-owned kernel-primitive executor (ADR 0046
+  // decision 2a) and the Smalltalk temporary initializer (ADR 0044 decision 8), the authority
+  // service and the activation executor: the shared execution stage, after every executor this
+  // root registers itself.
+  const {authority, executor} = composeExecution({images, dispatch, codeExecutors, options});
 
   return {
     backend,
